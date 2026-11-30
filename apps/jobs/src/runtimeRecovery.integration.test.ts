@@ -36,7 +36,7 @@ import {
 } from "@azx-pbc/shared/telemetry";
 
 import { type DiagnosticJobInput } from "./diagnostics.js";
-import { JOBS_INTAKE_QUALIFIED, JOBS_SCHEMA } from "./policy.js";
+import { JOBS_INTAKE_QUALIFIED, JOBS_PGBOSS_SCHEMA, JOBS_SCHEMA } from "./policy.js";
 import {
   createLiveApp,
   serviceLaunch,
@@ -1036,20 +1036,56 @@ describe("runtime recovery of the jobs plane, through the real stack", () => {
     "closed intake: new work answers 503 jobs_disabled while reads, the health body and drain evidence stay honest",
     { timeout: 180_000 },
     async () => {
-      // Full readiness can lag the boot: a closed intake reads degraded until
-      // the first cleanup evidence, so start to the listener and wait for the
-      // intake check's own honest reading.
+      // Intake and cleanup can finish before the independent compatibility
+      // probe. Hold its version-table read to exercise that startup ordering
+      // deterministically: an ok intake check alone cannot authorize requests.
       stack.setServiceEnv("jobs", { JOBS_ACCEPTING: "false" });
       await stack.stop("jobs");
-      await stack.start("jobs", { until: "listener" });
+      const compatibilityBlocker = await jobsDb.connect();
+      try {
+        await compatibilityBlocker.query("BEGIN");
+        await compatibilityBlocker.query(
+          `LOCK TABLE ${JOBS_PGBOSS_SCHEMA}.version IN ACCESS EXCLUSIVE MODE`,
+        );
+        await stack.start("jobs", { until: "listener" });
+
+        const intakeOnly = await waitFor(
+          stack,
+          "closed intake and drain evidence while compatibility is blocked",
+          { timeoutMs: 120_000 },
+          async () => {
+            const body = await healthOf("jobs");
+            const intake = check(body, JOBS_INTAKE_CHECK);
+            return intake.status === "ok" &&
+              intake.metrics?.unfinishedServer !== undefined &&
+              intake.metrics?.retainedServer !== undefined
+              ? body
+              : undefined;
+          },
+        );
+        expect(check(intakeOnly, JOBS_DATABASE_CHECK).status).toBe("error");
+        const unavailable = await submitOnce(
+          sessions.modes,
+          SUBMIT_PATH_DIAGNOSTIC,
+          { steps: 1, stepDelayMs: 0 } satisfies DiagnosticJobInput,
+          `rr-${randomUUID()}`,
+        );
+        expect(unavailable.status, unavailable.text).toBe(503);
+        expect(JobRequestErrorSchema.parse(unavailable.json()).code).toBe("jobs_unavailable");
+      } finally {
+        await compatibilityBlocker.query("ROLLBACK");
+        compatibilityBlocker.release();
+      }
 
       await waitFor(
         stack,
-        "the closed intake to be applied with fresh drain evidence",
+        "compatible storage and closed intake with fresh drain evidence",
         { timeoutMs: 120_000 },
         async () => {
-          const intake = check(await healthOf("jobs"), JOBS_INTAKE_CHECK);
-          return intake.status === "ok" &&
+          const body = await healthOf("jobs");
+          const intake = check(body, JOBS_INTAKE_CHECK);
+          return check(body, JOBS_DATABASE_CHECK).status === "ok" &&
+            intake.status === "ok" &&
             intake.metrics?.unfinishedServer !== undefined &&
             intake.metrics?.retainedServer !== undefined
             ? intake
