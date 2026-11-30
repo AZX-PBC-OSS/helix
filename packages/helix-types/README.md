@@ -34,3 +34,9 @@ typecheck does not prove that a capability is enabled.
 Maintainers run `pnpm app-types` after contract changes and commit the output.
 Release notes must identify the platform source revision and compatibility
 changes. The package follows independent semantic versioning.
+
+Run `pnpm --filter @azx-pbc/helix-types check` for generated-file freshness,
+and `pnpm --filter @azx-pbc/helix-types test:package` for packed-consumer checks.
+The latter accepts `--out /path/to/helix-types.tgz` to retain the validated tarball.
+The full local gate runs both; CI separates freshness from its `pack types`
+artifact job, and the release workflow publishes the validated tarball.

@@ -1,6 +1,6 @@
 name: CI
 
-# The same gate as ./check-and-lint.sh, followed by CLI packaging and images.
+# The same gate as ./check-and-lint.sh, followed by package artifacts and images.
 # Static checks, the browser lane and every test matrix entry start together.
 # Package and images require all of them to pass.
 #
@@ -482,6 +482,35 @@ jobs:
         with:
           name: helix-cli-tarball
           path: ${{ env.TARBALL }}
+
+  package-types:
+    name: pack types
+    runs-on: ubuntu-latest
+    needs: [static, test, browser-lane]
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11.5.3
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Pack and check types
+        run: pnpm --filter @azx-pbc/helix-types test:package --out "$RUNNER_TEMP/helix-types.tgz"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: helix-types-tarball
+          path: ${{ runner.temp }}/helix-types.tgz
+          if-no-files-found: error
 
   images:
     name: build ${{ matrix.app }} image

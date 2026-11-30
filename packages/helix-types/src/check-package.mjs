@@ -1,9 +1,11 @@
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
+import { parseArgs } from "node:util";
 import Ajv2020 from "ajv/dist/2020.js";
+const { values } = parseArgs({ options: { out: { type: "string" } } });
 const require = createRequire(import.meta.url);
 const dir = mkdtempSync(join(tmpdir(), "helix-types-"));
 try {
@@ -61,6 +63,8 @@ if (window.helix) window.helix.connect("provider");
       { cwd: dir, stdio: "inherit" },
     );
   }
+  // Retain the exact checked bytes for CI artifacts and publishing.
+  if (values.out) copyFileSync(join(dir, "package.tgz"), values.out);
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

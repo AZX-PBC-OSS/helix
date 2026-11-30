@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Run typecheck, lint, formatting, the OpenAPI spec check, docs build, and tests. Run every selected step
+# Run typecheck, lint, formatting, the OpenAPI spec check, types packaging, docs build, and tests. Run every selected step
 # even if one fails, then report timings and exit non-zero on any failure.
 #
 # Usage:
@@ -17,7 +17,7 @@ set -uo pipefail
 
 cd "$(dirname "$0")"
 
-ALL_STEPS=(typecheck lint refs format openapi docs test)
+ALL_STEPS=(typecheck lint refs format openapi pack-types docs test)
 
 FIX=0
 STEPS=()
@@ -121,6 +121,8 @@ wants format && run_step "format" pnpm format:check
 # The committed OpenAPI documents must match what the route contracts generate
 # (ADR-0054). `--fix` regenerates them; this step only compares.
 wants openapi && run_step "openapi" pnpm openapi:check
+# Validate the published types artifact locally; CI runs this in its own job.
+wants pack-types && run_step "pack-types" pnpm --filter @azx-pbc/helix-types test:package
 # The VitePress build fails on a dead internal link or an unrenderable page,
 # so a broken docs change goes red here instead of at the Pages deploy after
 # merge. Needs no services, so CI gates it with the static steps.

@@ -22,7 +22,7 @@
   },
   "scripts": {
     "generate": "tsx src/generate.ts",
-    "check": "tsx src/generate.ts --check && node src/check-package.mjs",
+    "check": "tsx src/generate.ts --check",
     "typecheck": "tsc",
     "test:package": "node src/check-package.mjs"
   },

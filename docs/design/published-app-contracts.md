@@ -9,9 +9,12 @@ manifest update input and manifest read output come from shared Zod contracts.
 Generation emits standalone declarations and the manifest update JSON Schema.
 The global augmentation is opt-in and reflects conditional helper injection.
 
-The OpenAPI CI step also checks declaration freshness and compiles the packed
-package outside the workspace under NodeNext and bundler resolution. Generated
-files are committed. Contract edits regenerate them in the same change.
+The OpenAPI CI step checks declaration freshness. A separate `pack types` job
+compiles consumers of the packed package outside the workspace under NodeNext
+and bundler resolution, then uploads the checked tarball. The local gate includes
+the same packaging check as its `pack-types` step. Generated files are committed;
+contract edits regenerate them in the same change. The release workflow publishes
+the exact tarball checked by this packaging command.
 
 The package releases independently on `helix-types-v*` tags using npm trusted
 publishing. Before the first release, register the package's trusted publisher

@@ -20,9 +20,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: test "${GITHUB_REF_NAME#helix-types-v}" = "$(node -p "require('./packages/helix-types/package.json').version")"
       - run: pnpm --filter @azx-pbc/helix-types check
-      - run: pnpm --filter @azx-pbc/helix-types test:package
+      - run: pnpm --filter @azx-pbc/helix-types test:package --out "$RUNNER_TEMP/helix-types.tgz"
       - run: npm install -g npm@latest
-      - working-directory: packages/helix-types
-        run: |
-          pnpm pack --out /tmp/helix-types.tgz
-          npm publish /tmp/helix-types.tgz --access public --provenance
+      - run: npm publish "$RUNNER_TEMP/helix-types.tgz" --access public --provenance

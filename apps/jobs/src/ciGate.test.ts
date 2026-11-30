@@ -50,10 +50,10 @@ function steps(block: string): string[] {
 describe("the CI jobs together run the whole local gate", () => {
   // CI invokes ./check-and-lint.sh by step name, so the gate a developer runs
   // and the gate CI runs stay one script. The flip side: a step added to the
-  // script but named in neither job runs locally and never in CI. This pin
+  // script but named in no CI job runs locally and never in CI. This pin
   // makes that a red test instead of a silent gap, and refuses the soft-fail
   // forms (`|| true`, continue-on-error) that would green a failing gate step.
-  it("runs every local step except test in static, and test sharded", () => {
+  it("runs static checks, dedicated types packaging, and sharded tests", () => {
     const all =
       GATE_SCRIPT.match(/ALL_STEPS=\(([^\n]*)\)/)?.[1]
         ?.trim()
@@ -71,7 +71,24 @@ describe("the CI jobs together run the whole local gate", () => {
         .match(/^ {8}run: \.\/check-and-lint\.sh (.+)$/m)?.[1]
         ?.trim()
         .split(/\s+/) ?? [];
-    expect(staticNamed).toEqual(all.filter((name) => name !== "test"));
+    expect(staticNamed).toEqual(all.filter((name) => name !== "test" && name !== "pack-types"));
+    expect(all).toContain("pack-types");
+    const packageSteps = steps(jobBlock("package-types"));
+    const packageCommand = GATE_SCRIPT.match(
+      /^wants pack-types && run_step "pack-types" (.+)$/m,
+    )?.[1];
+    expect(packageCommand).toBeDefined();
+    const packageRun = packageSteps.find((step) =>
+      step.includes(`run: ${packageCommand} --out "$RUNNER_TEMP/helix-types.tgz"`),
+    );
+    expect(packageRun, "the types job must run the local packaging check").toBeDefined();
+    expect(packageRun).not.toContain("|| true");
+    expect(jobBlock("package-types")).not.toContain("continue-on-error");
+    const upload = packageSteps.find((step) => step.includes("actions/upload-artifact@"));
+    expect(upload).toContain("name: helix-types-tarball");
+    expect(upload).toContain("path: ${{ runner.temp }}/helix-types.tgz");
+    expect(upload).toContain("if-no-files-found: error");
+    expect(packageSteps.indexOf(upload!)).toBeGreaterThan(packageSteps.indexOf(packageRun!));
 
     const testSteps = steps(jobBlock("test"));
     const testRun = testSteps.find((step) => step.includes("./check-and-lint.sh"));
@@ -304,7 +321,7 @@ describe("infrastructure validation stays in delivery", () => {
   });
 
   it("has package and images wait on every gate job", () => {
-    for (const name of ["package", "images"]) {
+    for (const name of ["package", "package-types", "images"]) {
       expect(jobBlock(name), `the ${name} job does not wait on the whole gate`).toMatch(
         /^ {4}needs: \[static, test, browser-lane\]$/m,
       );
@@ -316,7 +333,15 @@ describe("every job has a bound", () => {
   // A hung suite or image build otherwise burns the 6h runner default. The
   // test job's bound must also leave room for fault-injection polling deadlines.
   it("declares timeout-minutes on every gate job, the test job's at least 30", () => {
-    for (const name of ["static", "test", "browser-lane", "bicep", "package", "images"]) {
+    for (const name of [
+      "static",
+      "test",
+      "browser-lane",
+      "bicep",
+      "package",
+      "package-types",
+      "images",
+    ]) {
       expect(jobBlock(name), `the ${name} job declares no timeout-minutes`).toMatch(
         /^ {4}timeout-minutes: \d+$/m,
       );
