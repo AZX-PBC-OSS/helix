@@ -24,3 +24,13 @@ The reference describes the latest release. A deployment running an older
 release may not have every endpoint yet.
 
 <OASpec :spec="spec" />
+
+## TypeScript declarations
+
+Install `@azx-pbc/helix-types` as a development dependency for app API types.
+Import named response types from its root or operation types from its `/api`
+entry point. These declarations do not validate responses at runtime.
+
+The [manifest update schema](/manifest.schema.json) supports editor checks for
+the portal manifest PUT body. Use the schema included in the npm package to
+pin its version. Server validation and capability approvals remain authoritative.

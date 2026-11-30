@@ -56,3 +56,6 @@ implemented in `apps/jobs`; its operator procedures are in the public docs'
 candidate evidence. The [TaskQ review](design/background-jobs-taskq-refresh.md)
 is historical source evidence; the earlier background-jobs memo covers the
 deferred LLM pipeline.
+
+[Published app contracts](design/published-app-contracts.md) describes the
+independent types package established by [ADR-0056](adr/0056-published-app-contracts.md).

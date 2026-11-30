@@ -55,6 +55,7 @@ function connectDetail(outcome: string, reason?: string): { status: Status; deta
 /** Probe 1 — consent. Must run inside the click handler (the browser's popup rule). */
 async function probeConnect(): Promise<void> {
   render("probe-connect", "pending", "popup open — complete consent in the window…");
+  if (!window.helix) throw new Error("The Helix connect helper is unavailable.");
   const result = await window.helix.connect(PROVIDER_REF);
   const { status, detail } = connectDetail(result.outcome, result.reason);
   render(

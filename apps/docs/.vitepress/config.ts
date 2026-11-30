@@ -34,6 +34,7 @@ export default defineConfig({
   // Publish the generated OpenAPI documents (ADR-0054) next to the reference
   // pages, at /helix/openapi/*.json, for client generators and agents.
   buildEnd(site) {
+    copyFileSync(require.resolve("@azx-pbc/helix-types/manifest.schema.json"), join(site.outDir, "manifest.schema.json"));
     const dir = join(site.outDir, "openapi");
     mkdirSync(dir, { recursive: true });
     for (const name of ["app-api.json", "portal-api.json"]) {

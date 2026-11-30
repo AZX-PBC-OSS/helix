@@ -28,7 +28,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "openapi": "pnpm --filter @azx-pbc/openapi generate",
-    "openapi:check": "pnpm --filter @azx-pbc/openapi check"
+    "openapi:check": "pnpm --filter @azx-pbc/openapi check && pnpm --filter @azx-pbc/helix-types check",
+    "app-types": "pnpm --filter @azx-pbc/helix-types generate"
   },
   "devDependencies": {
     "@eslint/js": "catalog:",

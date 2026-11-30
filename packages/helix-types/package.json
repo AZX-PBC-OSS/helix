@@ -1,0 +1,45 @@
+{
+  "name": "@azx-pbc/helix-types",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "generated",
+    "README.md"
+  ],
+  "types": "./generated/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./generated/index.d.ts"
+    },
+    "./api": {
+      "types": "./generated/api.d.ts"
+    },
+    "./global": {
+      "types": "./generated/global.d.ts"
+    },
+    "./manifest.schema.json": "./generated/manifest.schema.json"
+  },
+  "scripts": {
+    "generate": "tsx src/generate.ts",
+    "check": "tsx src/generate.ts --check && node src/check-package.mjs",
+    "typecheck": "tsc",
+    "test:package": "node src/check-package.mjs"
+  },
+  "devDependencies": {
+    "@azx-pbc/shared": "workspace:*",
+    "@azx-pbc/openapi": "workspace:*",
+    "@types/node": "catalog:",
+    "openapi-typescript": "catalog:",
+    "prettier": "catalog:",
+    "tsx": "catalog:",
+    "typescript": "catalog:",
+    "zod": "catalog:",
+    "ajv": "catalog:"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AZX-PBC-OSS/helix.git",
+    "directory": "packages/helix-types"
+  }
+}

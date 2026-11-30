@@ -17,6 +17,7 @@
     "sitemap": "catalog:",
     "typescript": "catalog:",
     "vitepress-openapi": "catalog:",
-    "vitepress-plugin-llms": "catalog:"
+    "vitepress-plugin-llms": "catalog:",
+    "@azx-pbc/helix-types": "workspace:*"
   }
 }

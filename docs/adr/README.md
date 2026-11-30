@@ -71,3 +71,5 @@ This directory records the significant architecture decisions for Helix (the AZX
 | [0054](0054-openapi-generated-from-zod-route-contracts.md) | OpenAPI specs generated from zod route contracts | Proposed |
 
 - [0055 — Production transport protection](0055-production-transport.md)
+
+- [0056 — Published app contracts](0056-published-app-contracts.md) (Accepted)
