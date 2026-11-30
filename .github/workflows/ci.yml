@@ -1,66 +1,19 @@
 name: CI
 
-# Basic CI: runs the same checks as ./check-and-lint.sh (typecheck, lint,
-# format:check, OpenAPI spec check, docs build, tests), then builds the runtime
-# app images (edge, portal, egress and the jobs runner) plus the certbot
-# automation image, and publishes them to the GitHub Container Registry (GHCR).
+# The same gate as ./check-and-lint.sh, followed by CLI packaging and images.
+# Static checks, the browser lane and every test matrix entry start together.
+# Package and images require all of them to pass.
 #
-# The checks are split across two jobs by what they *need*, not by what they
-# are. Only the test suite touches Postgres or Blob, so `static` (typecheck +
-# lint + format + the docs build) skips the service containers, the Azurite
-# pull, the role SQL and the KEK entirely, and runs concurrently with `test`.
-# Both invoke ./check-and-lint.sh with step names rather than open-coding the
-# pnpm commands, so the gate CI runs and the gate a developer runs locally
-# stay the same script.
+# Ordinary tests use two shards, four workers per runner. Real-stack suites
+# have four separate runners, one worker and one stack per runner. Each suite
+# starts several child services; a Vitest worker is not a CPU-sized workload.
+# Named groups balance elapsed time without putting two platforms on one VM.
+# See docs/runbooks/ci-test-concurrency.md for the budgets and tuning procedure.
 #
-# Measured, as of the split (the `timing:` line at the end of each "Run checks"
-# step is where these come from — keep it, it is how the layout stays honest):
-#
-#   static  36s of checks (typecheck 19 · lint 10 · format 7) in a 56s job
-#   test    76s of checks in a 1m54s job (before sharding)
-#
-# (The docs build joined `static` later: a few seconds, no services needed, so
-# the job floor is unchanged in kind. The `timing:` line is the current truth —
-# and for `test` it now reflects the real-stack suites, not the split-era
-# numbers above: the whole suite runs about 3.5 minutes wall locally, bounded
-# by the slowest real-stack suite at about three minutes.)
-#
-# One job doing all of it was 2m34s. `test` is then sharded three ways, since
-# at the split 76s of vitest on a 2-core runner was mostly lost in-process
-# parallelism — the same suite was ~10s wall in the dev container. Each shard
-# re-pays ~39s of fixed setup (image pulls and install, not our code) to run
-# its third of the suite, which is why three and not six: the job floor is
-# `static` at 56s. The real-stack suites have since made the suite itself, not
-# the fixed setup, the dominant cost — the slowest shard is what `test`'s
-# timeout has to clear.
-#
-# This costs runner-seconds to save wall clock, which is the right trade here
-# only because the repo is public — standard GitHub-hosted runners are free and
-# unbilled for public repos. Concurrency is the real budget (per *account*, not
-# per repo), and three shards takes wave 1 from 3 jobs to 5, matching the peak
-# the `images` matrix already sets. Revisit this if the repo goes private.
-#
-# The `test` job reproduces the dev-container environment (.devcontainer/
-# docker-compose.yml): the same least-privilege Postgres role split, an Azurite
-# blob emulator, and the same (dev-only, well-known) env values. `db`, `azurite`
-# and the stack hostnames are aliased to localhost, and Postgres gets the dev
-# container's 300-connection budget, so the suites see the environment they
-# were written for.
-#
-# `bicep` is an independent lane — it shares no toolchain with the node stack,
-# gates nothing and is gated by nothing.
-#
-# `browser-lane` is the real-browser acceptance lane: it needs
-# only Postgres as a service (the fixture vendor, the dev IdP and the
-# portal/edge/egress apps are booted in-process by the lane itself) and starts
-# immediately, concurrent with `static` and `test`. No `needs`: nothing it
-# reads is produced by another job, and `static` is what catches lane type
-# errors (playwright transpiles, it does not typecheck) — gating the browser
-# install behind `static` would trade wall clock on every green run for a
-# fast-fail that only saves runner minutes, and runner minutes are free on a
-# public repo. It is still a GATE: `package` and `images` wait on it, so a
-# real-browser failure blocks the publish path. It uploads its
-# traces/screenshots on failure.
+# Each test runner gets its own Postgres and Azurite. The environment mirrors
+# the dev container, including least-privilege roles, signing roots and DNS.
+# The browser lane boots its own in-process services and needs only Postgres.
+# Bicep validation is independent of the Node jobs.
 
 on:
   push:
@@ -109,13 +62,9 @@ jobs:
         run: ./check-and-lint.sh typecheck lint refs format openapi docs
 
   test:
-    name: test (${{ matrix.shard }})
+    name: test (${{ matrix.lane }} ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    # A hung Azurite wait or a stuck integration suite would otherwise burn the
-    # 6h runner default. The timeout bounds a hung suite, so it must stay above
-    # the slowest shard. Locally the slowest real-stack suite takes about
-    # three minutes and the whole suite about 3.5 minutes wall; 30 gives a
-    # 4-vCPU shard generous headroom over that.
+    # Bounds a hung service or suite; per-test polling deadlines still apply.
     timeout-minutes: 30
 
     strategy:
@@ -124,22 +73,36 @@ jobs:
       # run, and that holds across shards too.
       fail-fast: false
       matrix:
-        # Three ways splits ~76s of vitest into ~25s against ~39s of fixed
-        # per-shard setup, which lands the job near the `static` job's floor.
-        # A fourth shard buys a few seconds and pays another full setup.
-        # Shards get a runner each, so each has its own Postgres service and
-        # its own freshly-migrated helix_test — more isolation than one run,
-        # not less. A fresh `prisma migrate deploy` is ~1s, so re-paying it per
-        # shard is noise.
-        shard: ["1/3", "2/3", "3/3"]
+        include:
+          - lane: standard
+            project: "!real-stack-*"
+            shard: "1/2"
+            workers: 4
+          - lane: standard
+            project: "!real-stack-*"
+            shard: "2/2"
+            workers: 4
+          - lane: real-stack-recovery
+            project: real-stack-recovery
+            shard: "1/1"
+            workers: 1
+          - lane: real-stack-outbound
+            project: real-stack-outbound
+            shard: "1/1"
+            workers: 1
+          - lane: real-stack-lifecycle
+            project: real-stack-lifecycle
+            shard: "1/1"
+            workers: 1
+          - lane: real-stack-overlap
+            project: real-stack-overlap
+            shard: "1/1"
+            workers: 1
 
     services:
-      # Matches .devcontainer/docker-compose.yml's `db` in image, credentials and
-      # ports. A service container cannot take a `command:`, so the step above
-      # applies the dev cluster's `max_connections = 300` with ALTER SYSTEM and a
-      # restart: the real-stack suites hold about 35 Postgres connections each,
-      # and a shard can run several at once, so the default 100 is not enough.
-      # The step fails the job if the setting did not take.
+      # Same image and role provisioning as local development. Keep the 300
+      # connection ceiling for ordinary DB integration tests; it is capacity,
+      # not a target for how many real platforms to run concurrently.
       db:
         image: postgres:18
         env:
@@ -283,7 +246,7 @@ jobs:
 
       - name: Wait for Azurite
         run: |
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if curl -s -o /dev/null http://azurite:10000/devstoreaccount1; then
               echo "Azurite is up"; exit 0
             fi
@@ -292,14 +255,24 @@ jobs:
           echo "Azurite did not become ready" >&2; docker logs azurite >&2; exit 1
 
       - name: Run checks (test)
-        # One vitest worker per vCPU of the standard 4-vCPU runner. The dev
-        # container's default of ten (vitest.config.ts) oversubscribed it: each
-        # real-stack suite drives several child services, and the starved
-        # workers pushed timing-bound tests past their limits.
         env:
-          HELIX_TEST_MAX_WORKERS: "4"
-          HELIX_REAL_STACK_SLOTS: "5"
-        run: ./check-and-lint.sh test -- --shard=${{ matrix.shard }}
+          HELIX_TEST_MAX_WORKERS: ${{ matrix.workers }}
+          HELIX_REAL_STACK_SLOTS: "1"
+        run: |
+          mkdir -p test-results
+          nproc > test-results/cpus.txt
+          vmstat -w 1 > test-results/resources.txt &
+          monitor_pid=$!
+          trap 'kill "$monitor_pid" 2>/dev/null || true' EXIT
+          ./check-and-lint.sh test -- --project="${{ matrix.project }}" --shard=${{ matrix.shard }} --reporter=default --reporter=junit --outputFile.junit=test-results/junit.xml
+
+      - name: Upload test timings and runner samples
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-${{ matrix.lane }}-${{ strategy.job-index }}
+          path: test-results/
+          retention-days: 7
 
   browser-lane:
     name: browser lane (playwright · connections)

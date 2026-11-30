@@ -1,9 +1,11 @@
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { globSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { REQUIRED_AMBIENT_KEYS } from "./test/realStack.js";
+import { REAL_STACK_FILES, REAL_STACK_PROJECTS } from "./test/realStackProjects.js";
 
 /**
  * The gate's CI wiring, pinned statically: GitHub Actions cannot run here, so
@@ -45,7 +47,7 @@ function steps(block: string): string[] {
   return block.split("\n      - ").slice(1);
 }
 
-describe("the two CI jobs together run the whole local gate", () => {
+describe("the CI jobs together run the whole local gate", () => {
   // CI invokes ./check-and-lint.sh by step name, so the gate a developer runs
   // and the gate CI runs stay one script. The flip side: a step added to the
   // script but named in neither job runs locally and never in CI. This pin
@@ -74,37 +76,116 @@ describe("the two CI jobs together run the whole local gate", () => {
     const testSteps = steps(jobBlock("test"));
     const testRun = testSteps.find((step) => step.includes("./check-and-lint.sh"));
     expect(testRun, "the test job never runs ./check-and-lint.sh").toBeDefined();
-    expect(testRun).toContain("run: ./check-and-lint.sh test -- --shard=${{ matrix.shard }}");
+    expect(testRun).toContain(
+      './check-and-lint.sh test -- --project="${{ matrix.project }}" --shard=${{ matrix.shard }}',
+    );
 
     for (const runStep of [staticRun as string, testRun as string]) {
-      expect(runStep).not.toContain("|| true");
+      const command = runStep.split("\n").find((line) => line.includes("./check-and-lint.sh"));
+      expect(command).not.toContain("|| true");
       expect(runStep).not.toContain("continue-on-error");
     }
   });
 });
 
-describe("the shard matrix covers every shard exactly once", () => {
-  // vitest's --shard=k/N skips files outside shard k: a duplicated or missing
-  // k silently drops suites from the run while every job stays green.
-  it("names k/N for k = 1..N with one N", () => {
-    const raw = jobBlock("test").match(/shard: \[([^\]]*)\]/)?.[1];
-    expect(raw, "the test job's shard matrix cannot be parsed — fix this extraction").toBeDefined();
-    const shards = (raw as string).split(",").map((s) => s.trim().replace(/^"|"$/g, ""));
-    expect(
-      shards.length,
-      "the shard matrix parsed to nothing — fix this extraction",
-    ).toBeGreaterThan(0);
-    const denominators = new Set<string>();
-    for (const shard of shards) {
-      const parts = shard.match(/^(\d+)\/(\d+)$/);
-      expect(parts, `shard "${shard}" is not of the form k/N`).not.toBeNull();
-      denominators.add((parts as RegExpMatchArray)[2] as string);
-    }
-    expect(denominators.size, "the shard matrix mixes denominators").toBe(1);
-    const n = Number([...denominators][0] as string);
-    expect(n, "the shard matrix must have at least one shard").toBeGreaterThanOrEqual(1);
-    expect(shards).toEqual(Array.from({ length: n }, (_, i) => `${i + 1}/${n}`));
+interface TestLane {
+  lane: string;
+  project: string;
+  shard: string;
+  workers: number;
+}
+
+function testLanes(): TestLane[] {
+  const block = jobBlock("test");
+  const matrix = block.slice(block.indexOf("      matrix:"), block.indexOf("    services:"));
+  const lanes = [
+    ...matrix.matchAll(
+      /- lane: (\S+)\n +project: "?([^"\n]+)"?\n +shard: "(\d+\/\d+)"\n +workers: (\d+)/g,
+    ),
+  ].map((match) => ({
+    lane: match[1]!,
+    project: match[2]!,
+    shard: match[3]!,
+    workers: Number(match[4]),
+  }));
+  expect(lanes.length, "every matrix entry must be parsed").toBe(
+    [...matrix.matchAll(/^ {10}- lane:/gm)].length,
+  );
+  return lanes;
+}
+
+function listedTests(args: string[] = []): Array<{ file: string; projectName: string }> {
+  return JSON.parse(
+    execFileSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, "node_modules/vitest/vitest.mjs"),
+        "list",
+        "--filesOnly",
+        "--json",
+        ...args,
+      ],
+      { cwd: REPO_ROOT, encoding: "utf8", timeout: 30_000 },
+    ),
+  );
+}
+
+describe("CI partitions the complete suite without overlapping platforms", () => {
+  it("assigns every real-stack suite to exactly one named group", () => {
+    const stackSuites = globSync("{apps,packages}/*/src/**/*.test.ts", { cwd: REPO_ROOT })
+      .filter((file) => /\bstartRealStack\s*\(/.test(readRepo(file)))
+      .sort();
+    expect([...REAL_STACK_FILES].sort()).toEqual(stackSuites);
+    expect(new Set(REAL_STACK_FILES).size).toBe(REAL_STACK_FILES.length);
   });
+
+  it("runs ordinary shards separately from one-worker real-stack groups", () => {
+    const lanes = testLanes();
+    const standard = lanes.filter((lane) => lane.lane === "standard");
+    expect(standard).toEqual([
+      { lane: "standard", project: "!real-stack-*", shard: "1/2", workers: 4 },
+      { lane: "standard", project: "!real-stack-*", shard: "2/2", workers: 4 },
+    ]);
+    const stacks = lanes.filter((lane) => lane.lane !== "standard");
+    expect(stacks.map((lane) => lane.project).sort()).toEqual(
+      Object.keys(REAL_STACK_PROJECTS).sort(),
+    );
+    for (const lane of stacks) {
+      expect(lane.lane).toBe(lane.project);
+      expect(lane.shard).toBe("1/1");
+      expect(lane.workers).toBe(1);
+    }
+    const run = steps(jobBlock("test")).find((step) => step.includes("./check-and-lint.sh"));
+    expect(run).toContain("HELIX_TEST_MAX_WORKERS: ${{ matrix.workers }}");
+    expect(run).toContain('HELIX_REAL_STACK_SLOTS: "1"');
+    expect(jobBlock("test")).toContain("fail-fast: false");
+    expect(jobBlock("test")).not.toContain("continue-on-error");
+  });
+
+  it(
+    "discovers every test file exactly once across the CI project selectors",
+    { timeout: 120_000 },
+    () => {
+      const all = listedTests();
+      // list --filesOnly filters projects but does not apply sharding. The
+      // matrix check above covers shard indices; discover each project once.
+      const lanes = testLanes().filter(
+        (lane, index, all) => all.findIndex((other) => other.project === lane.project) === index,
+      );
+      const selected = lanes.flatMap((lane) => {
+        const tests = listedTests([`--project=${lane.project}`]);
+        expect(tests.length, `empty CI lane: ${lane.lane} ${lane.shard}`).toBeGreaterThan(0);
+        for (const test of tests) {
+          const isStack = REAL_STACK_FILES.includes(path.relative(REPO_ROOT, test.file));
+          expect(isStack, test.file).toBe(lane.lane !== "standard");
+        }
+        return tests;
+      });
+      const files = selected.map((test) => test.file).sort();
+      expect(new Set(files).size).toBe(files.length);
+      expect(files).toEqual(all.map((test) => test.file).sort());
+    },
+  );
 });
 
 describe("the test job provisions the real roles before the suite", () => {
@@ -231,25 +312,9 @@ describe("infrastructure validation stays in delivery", () => {
   });
 });
 
-describe("the test job sizes vitest's workers for its runner", () => {
-  // vitest.config.ts defaults to ten workers, sized for the dev container.
-  // On the standard 4-vCPU runner that oversubscribes the CPU and timing-bound
-  // tests fail for the host's reason, so the run step lowers the cap through
-  // the variable the config reads.
-  it("sets HELIX_TEST_MAX_WORKERS on the test run step, no higher than the runner's vCPUs", () => {
-    const testRun = steps(jobBlock("test")).find((step) => step.includes("./check-and-lint.sh"));
-    const workers = testRun?.match(/^ {10}HELIX_TEST_MAX_WORKERS: "(\d+)"$/m)?.[1];
-    expect(workers, "the test run step does not set HELIX_TEST_MAX_WORKERS").toBeDefined();
-    expect(Number(workers)).toBeGreaterThanOrEqual(1);
-    expect(Number(workers)).toBeLessThanOrEqual(4);
-    expect(readRepo("vitest.config.ts")).toContain("process.env.HELIX_TEST_MAX_WORKERS");
-  });
-});
-
 describe("every job has a bound", () => {
   // A hung suite or image build otherwise burns the 6h runner default. The
-  // test job's bound must also stay above its slowest shard: the real-stack
-  // retention suite alone runs about ten minutes.
+  // test job's bound must also leave room for fault-injection polling deadlines.
   it("declares timeout-minutes on every gate job, the test job's at least 30", () => {
     for (const name of ["static", "test", "browser-lane", "bicep", "package", "images"]) {
       expect(jobBlock(name), `the ${name} job declares no timeout-minutes`).toMatch(
@@ -259,7 +324,7 @@ describe("every job has a bound", () => {
     const test = jobBlock("test").match(/^ {4}timeout-minutes: (\d+)$/m)?.[1];
     expect(
       Number(test),
-      "the test job's timeout must stay above its slowest shard (~10 minutes of retention suite)",
+      "the test job's timeout must leave room for fault-injection polling deadlines",
     ).toBeGreaterThanOrEqual(30);
   });
 });

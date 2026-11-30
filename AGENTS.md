@@ -96,7 +96,7 @@ Every service splits `buildApp()` (pure, no listen) from `server.ts`, so tests b
 - **TypeScript everywhere, ESM, Node 24.** Strict `tsconfig.base.json` (`strict`, `noUncheckedIndexedAccess`, `verbatimModuleSyntax`, `isolatedModules`), extended per package. Because of `verbatimModuleSyntax`, type-only imports must be written as `import type` / `import { type X }`. ESM import specifiers use `.js` extensions even for `.ts` sources (`nodenext`).
 - **Versions via the pnpm catalog** in `pnpm-workspace.yaml` — packages reference `catalog:` instead of pinning; bump in one place.
 - **zod at every boundary** (`@azx-pbc/shared`); inferred types travel with the schemas.
-- **Tests** are colocated `*.test.ts` under each package's `src/`. Vitest runs **two projects**: `node` for every backend package, and `portal-web` (jsdom + the React plugin, defined in `apps/portal-web/vite.config.ts`) for the SPA's `*.test.tsx`.
+- **Tests** are colocated `*.test.ts` under each package's `src/`. Vitest runs `node` for ordinary backend tests, four `real-stack-*` projects for the full-platform suites, and `portal-web` (jsdom + the React plugin, defined in `apps/portal-web/vite.config.ts`) for the SPA's tests. The CI resource budgets and grouping live in `docs/runbooks/ci-test-concurrency.md`.
 - **Anything touching M3 auth code gets adversarial tests with it, not after** (project plan §6). The OIDC handoff is the most security-sensitive code in the platform and gets a dedicated review pass.
 
 ### Documentation and comments

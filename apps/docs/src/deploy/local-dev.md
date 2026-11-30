@@ -84,8 +84,9 @@ pnpm --filter @azx-pbc/portal db:migrate   # create/apply a Prisma migration
 ```
 
 Tests run against the local Postgres and Azurite services; the suite sets
-itself up. Two projects run: plain node tests for every backend package, and a
-browser-environment suite for the portal SPA.
+itself up. Vitest runs ordinary backend tests, four groups of full-platform
+tests, and a browser-environment suite for the portal SPA. The full gate includes
+all of them.
 
 ## Deploying an app locally
 

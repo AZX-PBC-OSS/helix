@@ -34,6 +34,10 @@ The ADR, feature, and review directories each have an index README.
 
 - [Production transport rollout: discovery worksheet and staged execution](runbooks/production-transport-rollout.md)
 
+## Contributor procedures
+
+- [CI test concurrency: lane budgets, reproduction and tuning](runbooks/ci-test-concurrency.md)
+
 ## Adding a document
 
 Choose the directory by the document's purpose. Keep only entry points and the

@@ -193,16 +193,18 @@ Changed files and configuration are checked again; a lockfile or Node version ch
 selects a fresh cache so dependency upgrades cannot reuse old plugin results. The fix
 commands use the same caches. Delete that directory to force a complete recheck.
 
-Tests use ten Vitest workers and at most six real service stacks locally. Set
-`HELIX_TEST_MAX_WORKERS` and `HELIX_REAL_STACK_SLOTS` to lower those limits on a smaller
-host or a database with less connection headroom. CI uses three isolated shards with
-four workers and a five-stack cap each. Do not run local shards concurrently against
-the same test database: each invocation's setup truncates its tables.
+Tests share a ten-worker budget locally, including the four `real-stack-*`
+projects. The harness also has a six-stack safety ceiling. Set
+`HELIX_TEST_MAX_WORKERS` and `HELIX_REAL_STACK_SLOTS` to lower those limits on a
+smaller host. CI runs two ordinary-test shards with four workers each and four
+separate real-stack runners with one worker each. See [CI test concurrency](docs/runbooks/ci-test-concurrency.md)
+for the grouping, measurements and tuning procedure. Do not run local invocations
+concurrently against the same test database: global setup truncates its tables.
 
 `./check-and-lint.sh` (add `--fix` to auto-fix first) is the same gate CI runs, and a change
-isn't finished until it passes clean. CI invokes this same script, splitting it across two
-jobs by naming steps (`./check-and-lint.sh typecheck lint format docs` and `… test`) —
-running it bare locally covers both.
+isn't finished until it passes clean. CI selects static steps in one job and test
+projects/shards in its test matrix. Running the script bare locally covers all
+steps and projects.
 
 ## Conventions
 

@@ -989,13 +989,16 @@ non-extension against the real window, then backdates that bucket's expiry
 to exercise the normal reset path. Polling deadlines, simulated slow work,
 and waits that measure real timeout or health-staleness contracts remain.
 
-At most six stacks run at once locally across all vitest workers; CI sets five
-per shard (`HELIX_REAL_STACK_SLOTS` changes the cap). A stack holds about 35 Postgres
+CI gives each of the four `real-stack-*` Vitest projects its own runner with
+one worker and one stack slot, so its suites run serially. Locally those
+projects share the global worker budget, and the harness also enforces a
+six-stack ceiling (`HELIX_REAL_STACK_SLOTS` changes it). A stack holds about 35 Postgres
 connections and the dev and CI clusters allow 300, so without the cap the
 suites exhaust the cluster and fail with "remaining connection slots are
 reserved". A suite waits in `startRealStack()` for a free
 `helix-realstack-slot-<n>.lock`, taken over from a dead process like the
-offset locks.
+offset locks. See [CI test concurrency](../../docs/runbooks/ci-test-concurrency.md)
+for group membership, lane commands and tuning.
 
 The harness never frees a port, so suites in parallel vitest workers each get
 their own stack, and a developer's servers are never touched. The children resolve the stack's normal hostnames —

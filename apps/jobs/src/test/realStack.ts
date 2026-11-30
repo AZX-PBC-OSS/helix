@@ -2129,7 +2129,8 @@ export async function assertStackHostnamesResolveToLoopback(baseDomain: string):
  * holds about 35 Postgres connections (18 of them the jobs service's pools),
  * and the dev and CI clusters allow 300, shared with every other integration
  * suite. Six slots reduce time spent waiting for a stack on the dev host.
- * CI pins five slots and limits Vitest to four workers per isolated shard.
+ * CI runs each real-stack project on its own runner with one worker and
+ * one slot. The ordinary test runners exclude those projects.
  * `HELIX_REAL_STACK_SLOTS` overrides the cap for a different connection budget;
  * increasing Vitest workers alone does not increase this limit.
  */
