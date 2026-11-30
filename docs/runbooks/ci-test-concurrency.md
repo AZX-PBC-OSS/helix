@@ -12,10 +12,10 @@ The `test` matrix in `.github/workflows/ci.yml` has six entries:
 | Lane | Runners | Workers per runner | Suites |
 | --- | ---: | ---: | --- |
 | `standard` | 2 shards | 4 | `node` and `portal-web`; excludes all `real-stack-*` projects |
-| `real-stack-recovery` | 1 | 1 | Runtime recovery |
+| `real-stack-recovery` | 1 | 1 | Runtime recovery, trust boundary, named servers |
 | `real-stack-outbound` | 1 | 1 | Outbound fetch, capacity |
 | `real-stack-lifecycle` | 1 | 1 | Lifecycle cancellation, retry identity, retention |
-| `real-stack-overlap` | 1 | 1 | Worker overlap, deployed composition, trust boundary, journey, named servers, harness smoke |
+| `real-stack-overlap` | 1 | 1 | Worker overlap, deployed composition, journey, harness smoke |
 
 Each entry has its own Postgres and Azurite. A real stack holds roughly 35
 database connections; `HELIX_REAL_STACK_SLOTS=1` backs up the worker limit.
@@ -68,9 +68,8 @@ CI runner, so local runs can still parallelize suites across and within projects
 
 ## Measure before tuning
 
-The initial groups use local elapsed times to keep the longest recovery suite
-alone and distribute the other expensive suites. They are starting budgets,
-not a measured optimum for hosted runners. In the last four successful CI runs
+The initial groups used local elapsed times to keep the longest recovery suite
+alone and distribute the other expensive suites. In the last four successful CI runs
 before this split, the slowest mixed test shard took 258–297 seconds including
 setup. The [first successful run of the recovery fix](https://github.com/AZX-PBC-OSS/helix/actions/runs/46500671741)
 had shard job times of 285, 226 and 297 seconds. Compare new first attempts to
@@ -81,6 +80,22 @@ four-core CPU affinity in 176 seconds for the test step. Its six tests included
 the deterministic startup-race regression. Postgres and Azurite were outside
 that affinity restriction, so this establishes that the lane works under the
 worker budget, not its eventual hosted duration.
+
+The [first hosted run of the split](https://github.com/AZX-PBC-OSS/helix/actions/runs/46505105311)
+passed on its first attempt. Its full-stack suite totals were 177 seconds for
+recovery, 207 for outbound, 228 for lifecycle and 269 for overlap. Full-stack
+runners averaged 84–94% CPU idle, retained over 9 GiB free memory and showed no
+swapping or CPU steal in the one-second samples. This establishes headroom for
+the current layout in that run, not a safe higher concurrency or a long-term
+failure rate.
+
+The current grouping moves trust boundary (26.5 seconds) and named servers
+(19.1 seconds) from overlap to recovery. Holding those measured durations
+constant projects about 223 seconds of suite time in each of those groups,
+with lifecycle becoming the longest at 228 seconds. That could save roughly
+40–45 seconds on the slowest test step without increasing concurrency; verify
+the gain in subsequent hosted runs. JUnit's top-level time sums suite durations,
+so it is not elapsed wall time for the parallel ordinary-test shards.
 
 Every test entry uploads `test-<lane>-<index>` artifacts for seven days, including
 on failure. They contain:
