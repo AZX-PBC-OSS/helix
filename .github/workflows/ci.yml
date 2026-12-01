@@ -567,7 +567,7 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             echo "args=GEOIP_DB_MONTH=skip" >> "$GITHUB_OUTPUT"
           else
-            echo "args=GEOIP_CACHE_KEY=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+            echo "args=GEOIP_CACHE_BUST=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
           fi
 
       # The jobs image is checked before anything is pushed: a failing check

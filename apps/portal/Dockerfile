@@ -29,15 +29,15 @@ WORKDIR /app
 #                    and the image ships without location.
 #                    YYYY-MM: that release, and a failed download fails the build.
 #                    skip: no download.
-#   GEOIP_CACHE_KEY  changes the layer's cache key without pinning a release.
+#   GEOIP_CACHE_BUST changes the layer's cache key without pinning a release.
 #                    CI passes the current month so a cached layer refreshes
 #                    monthly. A failed unpinned download is cached under the same
-#                    key, so rebuild with a new key to retry it.
+#                    value, so rebuild with a new value to retry it.
 FROM node:24-bookworm-slim AS geo
 ARG GEOIP_DB_MONTH=""
-ARG GEOIP_CACHE_KEY=""
+ARG GEOIP_CACHE_BUST=""
 COPY apps/portal/src/geo/fetchDb.ts /geo/fetchDb.ts
-RUN mkdir -p /out && echo "geoip cache key: ${GEOIP_CACHE_KEY:-none}" && \
+RUN mkdir -p /out && echo "geoip cache bust: ${GEOIP_CACHE_BUST:-none}" && \
     if [ "$GEOIP_DB_MONTH" = "skip" ]; then \
       echo "geoip: skipped"; \
     elif [ -n "$GEOIP_DB_MONTH" ]; then \

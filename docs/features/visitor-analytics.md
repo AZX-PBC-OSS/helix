@@ -46,7 +46,7 @@ Location comes from an offline DB-IP City Lite `.mmdb` file, read in process by 
 | --- | --- |
 | `PORTAL_GEOIP_DB_PATH` | Path to the `.mmdb` file. The portal image sets it to the file downloaded at build time. Unset or unreadable means visitor counts work and location reports itself unavailable. |
 | `GEOIP_DB_MONTH` (image build arg) | Empty takes this month, else last month; a failed download warns and the image ships without location. `YYYY-MM` pins a release and fails the build if it can't be downloaded. `skip` builds without it. CI skips it on pull requests. |
-| `GEOIP_CACHE_KEY` (image build arg) | Changes the download layer's cache key without pinning a release. CI passes the current month. |
+| `GEOIP_CACHE_BUST` (image build arg) | Changes the download layer's cache key without pinning a release. CI passes the current month. |
 
 - **Local setup:** none. The dev container's `post-create.sh` downloads the file to `apps/portal/geo/` (gitignored), and `docker-compose.yml` sets `PORTAL_GEOIP_DB_PATH` to it. If that download failed, re-run `pnpm --filter @azx-pbc/portal geo:fetch`. The test suite pins the variable empty so test-built portals don't load the file. A local edge only sees loopback and private addresses, which always show as unresolved.
 - **Licence:** DB-IP Lite is CC-BY 4.0. The attribution the SPA shows is a licence condition, not decoration. A GeoLite2 file also works, and its own notice is shown instead.
