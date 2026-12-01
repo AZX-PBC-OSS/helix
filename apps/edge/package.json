@@ -18,6 +18,7 @@
     "jose": "catalog:",
     "openid-client": "catalog:",
     "pg": "catalog:",
+    "tsx": "catalog:",
     "undici": "catalog:",
     "zod": "catalog:"
   },
@@ -36,7 +37,6 @@
     "@opentelemetry/sdk-metrics": "catalog:",
     "@opentelemetry/sdk-trace-node": "catalog:",
     "@types/pg": "catalog:",
-    "tsx": "catalog:",
     "typescript": "catalog:"
   }
 }
