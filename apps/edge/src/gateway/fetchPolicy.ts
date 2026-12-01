@@ -477,6 +477,7 @@ export async function runFetchPolicy(
       env,
       method,
       path: target.pathname,
+      query: target.search,
       ...(connection ? { connection } : {}),
       ...(provider ? { provider } : {}),
       ...(provider && authority.identity.userKind ? { userKind: authority.identity.userKind } : {}),

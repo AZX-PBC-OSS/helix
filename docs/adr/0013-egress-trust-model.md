@@ -54,7 +54,20 @@ Shipped. The edge stamps `aud: "azx-egress"` (`INSTRUCTION_AUDIENCE`) and `jti` 
 
 ## Resolution — Step 2, partial (issue #6)
 
-**`method` + `path` are bound.** The edge stamps both into the instruction (`apps/edge/src/gateway/instruction.ts:41-42`) and egress re-checks them — but **assert-when-present**: an instruction arriving without the claims still verifies. That was deliberate for rolling-deploy safety (edge and egress ship together and instructions live 30 s), so the residual is to make them *required* claims once a fleet is reliably past deploy; until then the weaker path stays reachable. Tracked in [`TODO.md`](../../TODO.md).
+**Method, pathname, and query are required bindings.** Every instruction carries
+`method`, `path` (URL.pathname), and `query` (URL.search, including the leading
+question mark or an explicit empty string). Egress checks exact equality before
+credential resolution or injection. Parameters are not sorted or decoded.
+Missing claims fail verification; legacy instructions are no longer accepted.
+The query never enters telemetry. Body integrity remains the transport's job.
+
+This protocol change requires a coordinated cutover: quiesce all edge and dev
+gateway outbound callers, including jobs callbacks, drain active streams, and
+wait at least 45 seconds after the last mint. Upgrade egress and all callers
+before resuming traffic. Smoke-test fetch, LLM, query-bearing requests and
+query-secret injection, and inspect refusal/error telemetry. Rollback requires
+quiescing and reverting both sides together; mixed versions are incompatible.
+No database migration is needed.
 
 **Per-action authorization on the `llm` path is not built, and is narrower than it was written.** `apps/egress/src/secrets.ts` gates scope by the instruction's capability: `llm` resolves a `platform` secret by name and `fetch` provably cannot reach `platform` scope at all, so the "an app injects the platform vendor key via a manifest binding" case is closed by construction rather than by a per-action check. What remains open is a genuine per-action allowlist for platform-scoped calls — which is the same machinery as [ADR-0031](0031-connection-providers-delegated-auth.md) decision 12, and should be built once rather than twice.
 

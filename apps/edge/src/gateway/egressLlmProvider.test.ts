@@ -101,6 +101,7 @@ describe("EgressLlmProvider", () => {
     expect(sent.messages).toEqual([{ role: "user", content: "hi" }]);
 
     const { payload } = await jwtVerify(captured!.instruction, KEY);
+    expect(payload).toMatchObject({ method: "POST", path: "/v1/messages", query: "" });
     expect(payload.capability).toBe("llm");
     expect(payload.connection).toBe("anthropic");
     expect(payload.origin).toBe("https://api.anthropic.com");

@@ -651,3 +651,9 @@ running; production internal service transport violations instead fail startup.
 exceptions were supplied. A refused configuration emits an error with the service
 name and `outcome=refused`; accepted configurations emit `outcome=accepted`.
 Neither event includes destinations, allowlist contents, or database credentials.
+
+
+Instruction binding refusals (method, pathname, or query mismatch) use the existing
+egress proxy span and duration metric with outcome `refusal`. Missing binding
+claims are invalid-instruction refusals. Query values and instruction tokens are
+never recorded; the target path attribute remains pathname-only.

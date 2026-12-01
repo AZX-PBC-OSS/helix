@@ -116,7 +116,7 @@ async function mint(
   connection?: string,
   capability: "fetch" | "llm" = "fetch",
   requestId: string = randomUUID(),
-  bind: { method?: string; path?: string } = {},
+  bind: { method?: string; path?: string; query?: string } = {},
 ): Promise<string> {
   return new SignJWT({
     appId: "app-1",
@@ -124,8 +124,9 @@ async function mint(
     capability,
     origin: o,
     requestId,
-    ...(bind.method ? { method: bind.method } : {}),
-    ...(bind.path !== undefined ? { path: bind.path } : {}),
+    method: bind.method ?? "GET",
+    path: bind.path ?? "/",
+    query: bind.query ?? "",
     ...(connection ? { connection } : {}),
   })
     .setProtectedHeader({ alg: "HS256", typ: INSTRUCTION_JWT_TYP })
@@ -151,7 +152,9 @@ describe("egress SSRF hardening", () => {
         method: "POST",
         url: "/proxy",
         headers: {
-          [INSTRUCTION_HEADER]: await mint(o),
+          [INSTRUCTION_HEADER]: await mint(o, undefined, "fetch", randomUUID(), {
+            path: new URL(target).pathname,
+          }),
           [TARGET_HEADER]: target,
           [METHOD_HEADER]: "GET",
         },
@@ -537,7 +540,10 @@ describe("egress body-size cap (issue #8)", () => {
     const res = await undiciRequest(`${base}/proxy`, {
       method: "POST",
       headers: {
-        [INSTRUCTION_HEADER]: await mint(capOrigin),
+        [INSTRUCTION_HEADER]: await mint(capOrigin, undefined, "fetch", randomUUID(), {
+          path: "/large",
+          method: "GET",
+        }),
         [TARGET_HEADER]: `${capOrigin}/large`,
         [METHOD_HEADER]: "GET",
       },
@@ -567,7 +573,10 @@ describe("egress body-size cap (issue #8)", () => {
       const res = await undiciRequest(`${base}/proxy`, {
         method: "POST",
         headers: {
-          [INSTRUCTION_HEADER]: await mint(capOrigin),
+          [INSTRUCTION_HEADER]: await mint(capOrigin, undefined, "fetch", randomUUID(), {
+            path: "/oversized",
+            method: "GET",
+          }),
           [TARGET_HEADER]: `${capOrigin}/oversized`,
           [METHOD_HEADER]: "GET",
         },
@@ -586,7 +595,10 @@ describe("egress body-size cap (issue #8)", () => {
     const res = await undiciRequest(`${base}/proxy`, {
       method: "POST",
       headers: {
-        [INSTRUCTION_HEADER]: await mint(capOrigin),
+        [INSTRUCTION_HEADER]: await mint(capOrigin, undefined, "fetch", randomUUID(), {
+          path: "/large-first",
+          method: "GET",
+        }),
         [TARGET_HEADER]: `${capOrigin}/large-first`,
         [METHOD_HEADER]: "GET",
       },
@@ -604,7 +616,10 @@ describe("egress body-size cap (issue #8)", () => {
     const res = await undiciRequest(`${base}/proxy`, {
       method: "POST",
       headers: {
-        [INSTRUCTION_HEADER]: await mint(capOrigin),
+        [INSTRUCTION_HEADER]: await mint(capOrigin, undefined, "fetch", randomUUID(), {
+          path: "/small",
+          method: "GET",
+        }),
         [TARGET_HEADER]: `${capOrigin}/small`,
         [METHOD_HEADER]: "GET",
       },
@@ -624,7 +639,10 @@ describe("egress body-size cap (issue #8)", () => {
       const res = await undiciRequest(`${base}/proxy`, {
         method: "POST",
         headers: {
-          [INSTRUCTION_HEADER]: await mint(capOrigin),
+          [INSTRUCTION_HEADER]: await mint(capOrigin, undefined, "fetch", randomUUID(), {
+            path: "/sink",
+            method: "POST",
+          }),
           [TARGET_HEADER]: `${capOrigin}/sink`,
           [METHOD_HEADER]: "POST",
         },
@@ -648,7 +666,10 @@ describe("egress body-size cap (issue #8)", () => {
     const res = await undiciRequest(`${base}/proxy`, {
       method: "POST",
       headers: {
-        [INSTRUCTION_HEADER]: await mint(capOrigin),
+        [INSTRUCTION_HEADER]: await mint(capOrigin, undefined, "fetch", randomUUID(), {
+          path: "/sink",
+          method: "POST",
+        }),
         [TARGET_HEADER]: `${capOrigin}/sink`,
         [METHOD_HEADER]: "POST",
       },
@@ -670,8 +691,13 @@ describe("egress instruction forgery", () => {
       userOid: "u",
       capability: "fetch",
       origin,
+      method: "GET",
+      path: "/",
+      query: "",
       requestId: "r",
     })
+      .setJti("r")
+      .setAudience(INSTRUCTION_AUDIENCE)
       .setProtectedHeader({ alg: "HS256", typ: INSTRUCTION_JWT_TYP })
       .setIssuedAt()
       .setExpirationTime("30s")
@@ -696,6 +722,9 @@ describe("egress instruction forgery", () => {
       userOid: "u",
       capability: "fetch",
       origin,
+      method: "GET",
+      path: "/",
+      query: "",
       requestId: rid,
       connection: "gh",
       credentialV2: "a-claim-an-older-egress-never-heard-of",
@@ -767,6 +796,9 @@ describe("egress instruction replay + audience (ADR-0013 Step 1, issue #3)", () 
       userOid: "u",
       capability: "fetch",
       origin,
+      method: "GET",
+      path: "/",
+      query: "",
       requestId: rid,
     })
       .setProtectedHeader({ alg: "HS256", typ: INSTRUCTION_JWT_TYP })
@@ -790,6 +822,9 @@ describe("egress instruction replay + audience (ADR-0013 Step 1, issue #3)", () 
       userOid: "u",
       capability: "fetch",
       origin,
+      method: "GET",
+      path: "/",
+      query: "",
       requestId: randomUUID(),
     })
       .setProtectedHeader({ alg: "HS256", typ: INSTRUCTION_JWT_TYP })
@@ -863,18 +898,79 @@ describe("egress method/path binding (ADR-0013 step 2, issue #6)", () => {
     await app.close();
   });
 
-  it("tolerates a legacy instruction with no method/path bound (rollout safety)", async () => {
+  it("refuses an instruction for a different pathname", async () => {
     const app = makeApp(true);
     const res = await app.inject({
       method: "POST",
       url: "/proxy",
       headers: {
-        [INSTRUCTION_HEADER]: await mint(origin), // no method/path claims
+        [INSTRUCTION_HEADER]: await mint(origin), // bound to /
         [TARGET_HEADER]: `${origin}/anything`,
         [METHOD_HEADER]: "GET",
       },
     });
-    expect(res.statusCode).toBe(200);
+    expect(res.statusCode).toBe(403);
     await app.close();
   });
+});
+
+describe("query binding", () => {
+  for (const [signed, sent, status] of [
+    ["", "", 200],
+    ["", "?", 200],
+    ["?a=1&a=2", "?a=1&a=2", 200],
+    ["?a=1", "?a=2", 403],
+    ["?a=1", "", 403],
+    ["", "?a=1", 403],
+    ["?a=1&a=2", "?a=2&a=1", 403],
+    ["?a=%20", "?a=+", 403],
+  ] as const) {
+    it(`compares serialized query ${signed} with ${sent}`, async () => {
+      const app = makeApp(true);
+      const res = await app.inject({
+        method: "POST",
+        url: "/proxy",
+        headers: {
+          [INSTRUCTION_HEADER]: await mint(origin, undefined, "fetch", randomUUID(), {
+            query: signed,
+          }),
+          [TARGET_HEADER]: `${origin}/${sent}`,
+          [METHOD_HEADER]: "GET",
+        },
+      });
+      expect(res.statusCode).toBe(status);
+      await app.close();
+    });
+  }
+  for (const missing of ["method", "path", "query"]) {
+    it(`rejects a signed token missing ${missing}`, async () => {
+      const app = makeApp(true);
+      const rid = randomUUID();
+      const claims: Record<string, unknown> = {
+        appId: "app-1",
+        userOid: "u",
+        capability: "fetch",
+        origin,
+        requestId: rid,
+        method: "GET",
+        path: "/",
+        query: "",
+      };
+      delete claims[missing];
+      const token = await new SignJWT(claims)
+        .setProtectedHeader({ alg: "HS256", typ: INSTRUCTION_JWT_TYP })
+        .setJti(rid)
+        .setAudience(INSTRUCTION_AUDIENCE)
+        .setIssuedAt()
+        .setExpirationTime("30s")
+        .sign(key);
+      const res = await app.inject({
+        method: "POST",
+        url: "/proxy",
+        headers: { [INSTRUCTION_HEADER]: token, [TARGET_HEADER]: `${origin}/` },
+      });
+      expect(res.statusCode).toBe(401);
+      await app.close();
+    });
+  }
 });

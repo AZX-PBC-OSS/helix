@@ -51,13 +51,16 @@ function makeApp(burnStore: InstructionBurnStore | null = null): ReturnType<type
   return buildApp({ config, resolver: null, instructionKey: key, burnStore });
 }
 
-async function mint(origin: string): Promise<string> {
+async function mint(origin: string, path = "/v1"): Promise<string> {
   const requestId = randomUUID();
   return new SignJWT({
     appId: "app-1",
     userOid: "user-1",
     capability: "fetch",
     origin,
+    method: "GET",
+    path,
+    query: "",
     requestId,
   })
     .setProtectedHeader({ alg: "HS256", typ: INSTRUCTION_JWT_TYP })
@@ -122,6 +125,9 @@ describe("a deliberate refusal", () => {
       origin: "https://api.vendor.test",
       requestId,
       connection: "vendor-key",
+      method: "GET",
+      path: "/v1",
+      query: "",
     })
       .setProtectedHeader({ alg: "HS256", typ: INSTRUCTION_JWT_TYP })
       .setJti(requestId)
@@ -187,7 +193,7 @@ describe("a response over the size cap before anything was flushed", () => {
       method: "POST",
       url: "/proxy",
       headers: {
-        [INSTRUCTION_HEADER]: await mint(origin),
+        [INSTRUCTION_HEADER]: await mint(origin, "/large"),
         [TARGET_HEADER]: `${origin}/large`,
       },
     });
@@ -261,4 +267,27 @@ describe("an unverified caller cannot choose the trace parent", () => {
 
     expect(theSpan().spanContext().traceId).toBe(FORGED_TRACE);
   });
+});
+
+it("records query refusal without exposing query data", async () => {
+  const app = makeApp();
+  try {
+    const res = await app.inject({
+      method: "POST",
+      url: "/proxy",
+      headers: {
+        [INSTRUCTION_HEADER]: await mint("https://api.vendor.test"),
+        [TARGET_HEADER]: "https://api.vendor.test/v1?key=PLANTED_QUERY_SECRET",
+      },
+    });
+    expect(res.statusCode).toBe(403);
+    expect(theSpan().attributes["helix.outcome"]).toBe("refusal");
+    expect(JSON.stringify(recording.spans().map((span) => span.attributes))).not.toContain(
+      "PLANTED_QUERY_SECRET",
+    );
+    expect(JSON.stringify(await recording.metrics())).not.toContain("PLANTED_QUERY_SECRET");
+    expect(res.body).not.toContain("PLANTED_QUERY_SECRET");
+  } finally {
+    await app.close();
+  }
 });

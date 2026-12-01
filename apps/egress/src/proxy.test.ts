@@ -109,7 +109,11 @@ const fakeResolver: SecretResolver = {
   close: async () => {},
 };
 
-function makeApp(allowPrivate: boolean, resolver: SecretResolver | null = fakeResolver) {
+function makeApp(
+  allowPrivate: boolean,
+  resolver: SecretResolver | null = fakeResolver,
+  logs?: string[],
+) {
   const config = {
     limits: { maxBodyBytes: 1024 * 1024, timeoutMs: 5000 },
     allowPrivate,
@@ -121,10 +125,24 @@ function makeApp(allowPrivate: boolean, resolver: SecretResolver | null = fakeRe
   // No burn store here: these functional tests each mint a fresh (unique jti)
   // instruction, so replay protection is irrelevant; it's covered on its own in
   // adversarial.test.ts.
-  return buildApp({ config, resolver, instructionKey: key, burnStore: null });
+  return buildApp(
+    { config, resolver, instructionKey: key, burnStore: null },
+    logs
+      ? {
+          stream: {
+            write: (line: string) => {
+              logs.push(line);
+            },
+          },
+        }
+      : undefined,
+  );
 }
 
 async function mint(claims: {
+  method?: string;
+  path?: string;
+  query?: string;
   origin: string;
   connection?: string;
   appId?: string;
@@ -137,6 +155,9 @@ async function mint(claims: {
     userOid: "user-1",
     capability: "fetch",
     origin: claims.origin,
+    method: claims.method ?? "GET",
+    path: claims.path ?? "/",
+    query: claims.query ?? "",
     requestId,
     ...(claims.connection ? { connection: claims.connection } : {}),
   })
@@ -151,7 +172,7 @@ async function mint(claims: {
 describe("egress /proxy", () => {
   it("proxies a keyless GET and streams the upstream body back", async () => {
     const app = makeApp(true);
-    const token = await mint({ origin });
+    const token = await mint({ origin, path: "/echo", method: "GET" });
     const res = await app.inject({
       method: "POST",
       url: "/proxy",
@@ -172,7 +193,11 @@ describe("egress /proxy", () => {
 
   it("labels a proxied upstream 429 as upstream_throttled and forwards retry-after", async () => {
     const app = makeApp(true);
-    const token = await mint({ origin });
+    const token = await mint({
+      origin,
+      path: "/throttle",
+      method: "GET",
+    });
     const res = await app.inject({
       method: "POST",
       url: "/proxy",
@@ -203,7 +228,12 @@ describe("egress /proxy", () => {
 
   it("injects a connection secret server-side (app never sent it)", async () => {
     const app = makeApp(true);
-    const token = await mint({ origin, connection: "gh" });
+    const token = await mint({
+      origin,
+      connection: "gh",
+      path: "/",
+      method: "GET",
+    });
     const res = await app.inject({
       method: "POST",
       url: "/proxy",
@@ -220,7 +250,12 @@ describe("egress /proxy", () => {
 
   it("derives an hmac-timestamp credential the app never computed", async () => {
     const app = makeApp(true);
-    const token = await mint({ origin, connection: "hmac" });
+    const token = await mint({
+      origin,
+      connection: "hmac",
+      path: "/",
+      method: "GET",
+    });
     const before = Date.now();
     const res = await app.inject({
       method: "POST",
@@ -252,7 +287,12 @@ describe("egress /proxy", () => {
    */
   it("signs exactly the timestamp it transmits", async () => {
     const app = makeApp(true);
-    const token = await mint({ origin, connection: "hmac" });
+    const token = await mint({
+      origin,
+      connection: "hmac",
+      path: "/",
+      method: "GET",
+    });
     const res = await app.inject({
       method: "POST",
       url: "/proxy",
@@ -270,7 +310,12 @@ describe("egress /proxy", () => {
 
   it("refuses material that does not fit its recipe, opaquely", async () => {
     const app = makeApp(true);
-    const token = await mint({ origin, connection: "hmac-bad" });
+    const token = await mint({
+      origin,
+      connection: "hmac-bad",
+      path: "/",
+      method: "GET",
+    });
     const res = await app.inject({
       method: "POST",
       url: "/proxy",
@@ -298,7 +343,11 @@ describe("egress /proxy", () => {
     // Regression: Fastify's built-in application/json parser must not drain
     // req.raw before the handler re-streams it (the LLM path is always JSON).
     const app = makeApp(true);
-    const token = await mint({ origin });
+    const token = await mint({
+      origin,
+      path: "/v1/messages",
+      method: "POST",
+    });
     const payload = JSON.stringify({ model: "claude-opus-4-8", messages: [{ role: "user" }] });
     const res = await app.inject({
       method: "POST",
@@ -320,7 +369,12 @@ describe("egress /proxy", () => {
 
   it("refuses a connection the app was not granted", async () => {
     const app = makeApp(true);
-    const token = await mint({ origin, connection: "nope" });
+    const token = await mint({
+      origin,
+      connection: "nope",
+      path: "/",
+      method: "GET",
+    });
     const res = await app.inject({
       method: "POST",
       url: "/proxy",
@@ -345,7 +399,11 @@ describe("egress /proxy", () => {
    */
   it("refuses a target carrying userinfo credentials", async () => {
     const app = makeApp(true);
-    const token = await mint({ origin });
+    const token = await mint({
+      origin,
+      path: new URL(`${origin.replace("http://", "http://user:pass@")}/echo`).pathname,
+      method: "GET",
+    });
     const res = await app.inject({
       method: "POST",
       url: "/proxy",
@@ -376,7 +434,12 @@ describe("egress /proxy", () => {
       }),
       close: async () => {},
     });
-    const token = await mint({ origin, connection: "gh" });
+    const token = await mint({
+      origin,
+      connection: "gh",
+      path: "/echo",
+      method: "GET",
+    });
     const res = await app.inject({
       method: "POST",
       url: "/proxy",
@@ -414,7 +477,11 @@ describe("egress /proxy", () => {
 
   it("rejects a target whose origin does not match the instruction", async () => {
     const app = makeApp(true);
-    const token = await mint({ origin: "https://api.elsewhere.com" });
+    const token = await mint({
+      origin: "https://api.elsewhere.com",
+      path: "/",
+      method: "GET",
+    });
     const res = await app.inject({
       method: "POST",
       url: "/proxy",
@@ -427,7 +494,7 @@ describe("egress /proxy", () => {
 
   it("blocks a loopback target when private ranges are not allowed (SSRF)", async () => {
     const app = makeApp(false); // prod posture
-    const token = await mint({ origin });
+    const token = await mint({ origin, path: "/", method: "GET" });
     const res = await app.inject({
       method: "POST",
       url: "/proxy",
@@ -458,7 +525,11 @@ describe("egress /proxy — connection pooling (ADR-0005 perf note)", () => {
         method: "POST",
         url: "/proxy",
         headers: {
-          [INSTRUCTION_HEADER]: await mint({ origin: localOrigin }),
+          [INSTRUCTION_HEADER]: await mint({
+            origin: localOrigin,
+            path: new URL(`${localOrigin}/`).pathname,
+            method: "GET",
+          }),
           [TARGET_HEADER]: `${localOrigin}/`,
           [METHOD_HEADER]: "GET",
         },
@@ -511,7 +582,11 @@ describe("egress /proxy — the caller hanging up", () => {
     const pending = fetch(`${address}/proxy`, {
       method: "POST",
       headers: {
-        [INSTRUCTION_HEADER]: await mint({ origin: hungOrigin }),
+        [INSTRUCTION_HEADER]: await mint({
+          origin: hungOrigin,
+          path: "/hang",
+          method: "GET",
+        }),
         [TARGET_HEADER]: `${hungOrigin}/hang`,
         [METHOD_HEADER]: "GET",
       },
@@ -584,7 +659,12 @@ describe("service-account proxy recovery", () => {
           method: "GET",
           url: "/proxy",
           headers: {
-            [INSTRUCTION_HEADER]: await mint({ origin, connection: "service" }),
+            [INSTRUCTION_HEADER]: await mint({
+              origin,
+              connection: "service",
+              path: new URL(`${origin}${path}`).pathname,
+              method: "GET",
+            }),
             [TARGET_HEADER]: `${origin}${path}`,
           },
         });
@@ -607,7 +687,12 @@ describe("service-account proxy recovery", () => {
         headers: {
           "content-type": "application/json",
           [METHOD_HEADER]: "POST",
-          [INSTRUCTION_HEADER]: await mint({ origin, connection: "service" }),
+          [INSTRUCTION_HEADER]: await mint({
+            origin,
+            connection: "service",
+            path: "/service-oauth/read",
+            method: "POST",
+          }),
           [TARGET_HEADER]: `${origin}/service-oauth/read`,
         },
       });
@@ -629,7 +714,12 @@ describe("service-account proxy recovery", () => {
         headers: {
           "content-type": "text/plain",
           [METHOD_HEADER]: "POST",
-          [INSTRUCTION_HEADER]: await mint({ origin, connection: "service" }),
+          [INSTRUCTION_HEADER]: await mint({
+            origin,
+            connection: "service",
+            path: new URL(`${origin}/service-oauth/${path}`).pathname,
+            method: "POST",
+          }),
           [TARGET_HEADER]: `${origin}/service-oauth/${path}`,
         },
       });
@@ -648,7 +738,12 @@ describe("service-account proxy recovery", () => {
         method: "GET",
         url: "/proxy",
         headers: {
-          [INSTRUCTION_HEADER]: await mint({ origin, connection: "service" }),
+          [INSTRUCTION_HEADER]: await mint({
+            origin,
+            connection: "service",
+            path: "/service-oauth/read",
+            method: "GET",
+          }),
           [TARGET_HEADER]: `${origin}/service-oauth/read`,
         },
       });
@@ -666,7 +761,12 @@ describe("service-account proxy recovery", () => {
         method: "GET",
         url: "/proxy",
         headers: {
-          [INSTRUCTION_HEADER]: await mint({ origin, connection: "service" }),
+          [INSTRUCTION_HEADER]: await mint({
+            origin,
+            connection: "service",
+            path: "/service-oauth/read",
+            method: "GET",
+          }),
           [TARGET_HEADER]: `${origin}/service-oauth/read`,
         },
       });
@@ -687,7 +787,12 @@ describe("service-account proxy recovery", () => {
         method: "GET",
         url: "/proxy",
         headers: {
-          [INSTRUCTION_HEADER]: await mint({ origin, connection: "service" }),
+          [INSTRUCTION_HEADER]: await mint({
+            origin,
+            connection: "service",
+            path: "/service-oauth/read",
+            method: "GET",
+          }),
           [TARGET_HEADER]: `${origin}/service-oauth/read`,
         },
       });
@@ -708,12 +813,73 @@ describe("service-account proxy recovery", () => {
         headers: {
           "content-type": "text/plain",
           [METHOD_HEADER]: "POST",
-          [INSTRUCTION_HEADER]: await mint({ origin, connection: "service" }),
+          [INSTRUCTION_HEADER]: await mint({
+            origin,
+            connection: "service",
+            path: "/service-oauth/read",
+            method: "POST",
+          }),
           [TARGET_HEADER]: `${origin}/service-oauth/read`,
         },
       });
       expect(response.statusCode).toBe(413);
       expect(fixture.recover).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe("binding before credential resolution", () => {
+  it("rejects a changed query without resolving a credential", async () => {
+    const resolve = vi.fn(async () => null);
+    const logs: string[] = [];
+    const app = makeApp(true, { resolve, close: async () => {} }, logs);
+    try {
+      const token = await mint({ origin, connection: "query", query: "?resource=a" });
+      const res = await app.inject({
+        method: "POST",
+        url: "/proxy",
+        headers: { [INSTRUCTION_HEADER]: token, [TARGET_HEADER]: `${origin}/?resource=b` },
+      });
+      expect(res.statusCode).toBe(403);
+      expect(resolve).not.toHaveBeenCalled();
+      expect(logs.join("")).not.toContain("resource=b");
+      expect(logs.join("")).not.toContain(token);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("injects a query credential after verifying the caller query", async () => {
+    const logs: string[] = [];
+    const app = makeApp(
+      true,
+      {
+        resolve: async () => ({ value: "injected", injection: { kind: "query", param: "key" } }),
+        close: async () => {},
+      },
+      logs,
+    );
+    try {
+      const token = await mint({ origin, connection: "query", query: "?key=caller&resource=a" });
+      const res = await app.inject({
+        method: "POST",
+        url: "/proxy",
+        headers: {
+          [INSTRUCTION_HEADER]: token,
+          [TARGET_HEADER]: `${origin}/?key=caller&resource=a`,
+        },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().path).toBe("/?key=injected&resource=a");
+      expect(logs.join("")).not.toContain("key=caller");
+      expect(logs.join("")).not.toContain("key=injected");
+      expect(logs.join("")).not.toContain(token);
+      const attributes = recording.spans().map((span) => span.attributes);
+      expect(JSON.stringify(attributes)).not.toContain("key=caller");
+      expect(JSON.stringify(attributes)).not.toContain("key=injected");
+      expect(JSON.stringify(await recording.metrics())).not.toContain("key=caller");
     } finally {
       await app.close();
     }

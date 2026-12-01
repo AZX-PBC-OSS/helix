@@ -287,6 +287,20 @@ describe("runFetchPolicy — unattended authority", () => {
     );
   });
 
+  it("signs the exact serialized query sent to egress", async () => {
+    const { deps, base, egress } = build(
+      new Map<string, ProxiedOriginCredential>([["https://api.github.com", { kind: "keyless" }]]),
+    );
+    const target = new URL("https://api.github.com/users/octocat?a=1&a=2&space=%20");
+    await runFetchPolicy(deps, { ...base, target });
+    expect(egress.calls[0]!.target).toBe(target.href);
+    expect(await decode(egress.calls[0]!.instruction)).toMatchObject({
+      method: "GET",
+      path: target.pathname,
+      query: target.search,
+    });
+  });
+
   it("names the stored connection for a secret-bound origin", async () => {
     // Stored-secret origins stay allowed unattended: the secret lives in
     // egress, the instruction names it, and neither the app nor the job ever

@@ -71,7 +71,7 @@ describe("egressSpanAttributes", () => {
   });
 
   it("caps the target path to the same bound the edge uses", () => {
-    // `instruction.path` is `z.string().optional()` — no length bound — while
+    // `instruction.path` is `z.string()` — no length bound — while
     // the edge caps the identical value for its ledger column and its own span.
     // Recording one value at two lengths is exactly what the edge's comment
     // exists to prevent, and the path is attacker-controlled on a retained

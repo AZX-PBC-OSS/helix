@@ -38,8 +38,9 @@ export async function mintInstruction(claims: AttestedInstruction, key: Buffer):
       origin: claims.origin,
       requestId: claims.requestId,
       env: claims.env,
-      ...(claims.method ? { method: claims.method } : {}),
-      ...(claims.path !== undefined ? { path: claims.path } : {}),
+      method: claims.method,
+      path: claims.path,
+      query: claims.query,
       ...(claims.connection ? { connection: claims.connection } : {}),
       // The delegated mint: exactly one credential source rides — the
       // credential union the projection carries makes provider and connection

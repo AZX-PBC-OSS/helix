@@ -252,8 +252,9 @@ async function mint(claims: {
     requestId,
     env: claims.env ?? ("prod" as Env),
     ...(claims.userKind ? { userKind: claims.userKind } : {}),
-    ...(claims.method ? { method: claims.method } : {}),
-    ...(claims.path !== undefined ? { path: claims.path } : {}),
+    method: claims.method ?? "GET",
+    path: claims.path ?? "/api/echo",
+    query: "",
     ...(claims.connection ? { connection: claims.connection } : {}),
     ...(claims.provider ? { provider: claims.provider } : {}),
   };
@@ -557,6 +558,8 @@ describe("delegated call — token placement", () => {
         requestId,
         env: "prod",
         provider: provider.ref,
+        method: "GET",
+        query: "",
         path: "/api/echo",
       })
         .setProtectedHeader({ alg: "HS256", typ: INSTRUCTION_JWT_TYP })
@@ -602,6 +605,7 @@ describe("delegated call — refusals before dispatch", () => {
           provider: provider.ref,
           userOid: caller,
           userKind: "user",
+          path: "/anything",
         });
         const res = await proxyCall(app, instruction, `${api.origin}/anything`);
         expect(res.statusCode).toBe(403);
@@ -650,6 +654,7 @@ describe("delegated call — refusals before dispatch", () => {
             provider: provider.ref,
             userOid: seeded.userOid,
             userKind: "user",
+            path: "/x",
           });
           const res = await proxyCall(app, instruction, `${api.origin}/x`);
           expect(res.statusCode).toBe(403);
@@ -685,6 +690,7 @@ describe("delegated call — refusals before dispatch", () => {
           provider: provider.ref,
           userOid: "anon",
           userKind: "anon",
+          path: "/x",
         });
         const res = await proxyCall(app, instruction, `${api.origin}/x`);
         expect(res.statusCode).toBe(403);
@@ -728,6 +734,7 @@ describe("delegated call — refusals before dispatch", () => {
           provider: provider.ref,
           userOid: pseudonym,
           userKind: "password",
+          path: "/x",
         });
         const res = await proxyCall(app, instruction, `${api.origin}/x`);
         expect(res.statusCode).toBe(403);
@@ -765,6 +772,7 @@ describe("delegated call — refusals before dispatch", () => {
           provider: provider.ref,
           userOid: "user-bob", // no connection of their own
           userKind: "user",
+          path: "/x",
         });
         const res = await proxyCall(app, instruction, `${api.origin}/x`);
         expect(res.statusCode).toBe(403);
@@ -784,6 +792,7 @@ describe("delegated call — refusals before dispatch", () => {
           provider: provider.ref,
           userOid: "user-bob",
           userKind: "user",
+          path: "/y",
         });
         await proxyCall(app, keylessInstruction, `${api.origin}/y`);
         expect(api.requests()).toEqual([]);
@@ -840,6 +849,7 @@ describe("delegated call — provider state", () => {
         provider: "gone-provider",
         userOid: "user-1",
         userKind: "user",
+        path: "/api/echo",
       });
       const res = await proxyCall(app, instruction, `${vendor.issuer}/api/echo`);
       expect(res.statusCode).toBe(503);
@@ -874,6 +884,7 @@ describe("delegated call — provider state", () => {
         provider: provider.ref,
         userOid: "user-rev",
         userKind: "user",
+        path: "/api/echo",
       });
       const res = await proxyCall(app, instruction, `${vendor.issuer}/api/echo`);
       expect(res.statusCode).toBe(503);
@@ -895,6 +906,7 @@ describe("delegated call — provider state", () => {
         provider: ref,
         userOid: "user-1",
         userKind: "user",
+        path: "/api/echo",
       });
       const res = await proxyCall(app, instruction, `${vendor.issuer}/api/echo`);
       expect(res.statusCode).toBe(502);
@@ -939,6 +951,7 @@ describe("delegated call — provider state", () => {
           provider: provider.ref,
           userOid: "user-orig",
           userKind: "user",
+          path: "/x",
         });
         const res = await proxyCall(app, instruction, `${api.origin}/x`);
         expect(res.statusCode).toBe(503);
@@ -1319,6 +1332,7 @@ describe("delegated call — pre-expiry vendor 401", () => {
             provider: provider.ref,
             userOid: seeded.userOid,
             userKind: "user",
+            path: "/v1/x",
           });
           const res = await proxyCall(app, instruction, `${api.origin}/v1/x`);
           expect(res.statusCode).toBe(200);
@@ -1400,6 +1414,7 @@ describe("delegated call — late results cannot resurrect", () => {
           provider: provider.ref,
           userOid: seeded.userOid,
           userKind: "user",
+          path: "/x",
         });
         const res = await proxyCall(app, instruction, `${api.origin}/x`);
         // The renewal answered reconnect-shaped, the re-check saw the dead
@@ -1552,6 +1567,7 @@ describe("delegated call — unwired (fail closed)", () => {
         provider: provider.ref,
         userOid: "user-1",
         userKind: "user",
+        path: "/api/echo",
       });
       const res = await proxyCall(app, instruction, `${vendor.issuer}/api/echo`);
       expect(res.statusCode).toBe(502);

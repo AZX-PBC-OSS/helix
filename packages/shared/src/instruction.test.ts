@@ -9,6 +9,9 @@ function validInstruction(overrides: Record<string, unknown> = {}) {
     capability: "fetch",
     origin: "https://api.github.com",
     requestId: "req-1",
+    method: "GET",
+    path: "/",
+    query: "",
     ...overrides,
   };
 }
@@ -92,5 +95,18 @@ describe("AttestedInstructionSchema", () => {
     expect(AttestedInstructionSchema.safeParse(validInstruction({ exp: 9999999999 })).success).toBe(
       false,
     );
+  });
+});
+
+describe("required request bindings", () => {
+  for (const claim of ["method", "path", "query"]) {
+    it(`rejects a missing ${claim}`, () => {
+      expect(
+        AttestedInstructionSchema.safeParse(validInstruction({ [claim]: undefined })).success,
+      ).toBe(false);
+    });
+  }
+  it("accepts an explicitly empty query", () => {
+    expect(AttestedInstructionSchema.parse(validInstruction()).query).toBe("");
   });
 });

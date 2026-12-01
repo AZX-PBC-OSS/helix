@@ -150,6 +150,9 @@ beforeAll(async () => {
 afterAll(() => new Promise<void>((resolve) => upstream.close(() => resolve())));
 
 async function mint(claims: {
+  method?: string;
+  path?: string;
+  query?: string;
   origin: string;
   connection: string;
   capability: "fetch" | "llm";
@@ -160,6 +163,9 @@ async function mint(claims: {
     userOid: "user-1",
     capability: claims.capability,
     origin: claims.origin,
+    method: claims.method ?? "GET",
+    path: claims.path ?? "/",
+    query: claims.query ?? "",
     connection: claims.connection,
     env: "prod",
     requestId,
@@ -191,7 +197,13 @@ describe("ManagedIdentityResolver over /proxy", () => {
       { connection: "foundry", hostSuffix: "127.0.0.1" },
     ]);
     const app = makeApp(resolver);
-    const token = await mint({ origin, connection: "foundry", capability: "llm" });
+    const token = await mint({
+      origin,
+      connection: "foundry",
+      capability: "llm",
+      path: "/v1/messages",
+      method: "GET",
+    });
     const res = await app.inject({
       method: "POST",
       url: "/proxy",
@@ -210,7 +222,13 @@ describe("ManagedIdentityResolver over /proxy", () => {
     const tokens = stubTokenProvider();
     const resolver = new ManagedIdentityResolver(stubInner(), tokens, loopbackRules);
     const app = makeApp(resolver);
-    const token = await mint({ origin, connection: "foundry", capability: "fetch" });
+    const token = await mint({
+      origin,
+      connection: "foundry",
+      capability: "fetch",
+      path: "/",
+      method: "GET",
+    });
     const res = await app.inject({
       method: "POST",
       url: "/proxy",
@@ -240,7 +258,13 @@ describe("ManagedIdentityResolver over /proxy", () => {
     it("records helix.credential_source=managed-identity on the proxy span", async () => {
       const resolver = new ManagedIdentityResolver(stubInner(), stubTokenProvider(), loopbackRules);
       const app = makeApp(resolver);
-      const token = await mint({ origin, connection: "foundry", capability: "llm" });
+      const token = await mint({
+        origin,
+        connection: "foundry",
+        capability: "llm",
+        path: "/v1/messages",
+        method: "GET",
+      });
       const res = await app.inject({
         method: "POST",
         url: "/proxy",

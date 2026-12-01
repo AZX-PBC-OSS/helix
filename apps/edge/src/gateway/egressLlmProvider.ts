@@ -37,6 +37,7 @@ export class EgressLlmProvider implements LlmProvider {
 
   async *stream(req: LlmChatRequest, opts: LlmStreamOpts): AsyncIterable<LlmStreamEvent> {
     const origin = new URL(this.#vendor.endpoint).origin;
+    const target = new URL(`${origin}${this.#vendor.path}`);
     const instruction = await mintInstruction(
       {
         appId: opts.appId,
@@ -47,14 +48,15 @@ export class EgressLlmProvider implements LlmProvider {
         requestId: opts.requestId,
         env: opts.env,
         method: "POST",
-        path: this.#vendor.path,
+        path: target.pathname,
+        query: target.search,
       },
       this.#instructionKey,
     );
 
     const res = await this.#egress.proxy({
       instruction,
-      target: `${origin}${this.#vendor.path}`,
+      target: target.href,
       method: "POST",
       headers: {
         ...this.#vendor.headers,
