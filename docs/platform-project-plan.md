@@ -1,6 +1,6 @@
 # AZX App Platform — Project Plan
 
-**Status:** Draft v1 · June 2026
+**Status:** v1 · status updated December 2026
 **Companion to:** `platform-architecture.md` (the *what and why*; this doc is the *with what and in what order*)
 **How to use:** Use milestones to scope implementation work. Keep detailed designs
 in `docs/design/` and update status here as work ships.
@@ -21,10 +21,9 @@ in `docs/design/` and update status here as work ships.
 with its own private database and migrations, behind the edge's HTTP boundary.
 Qualified `jobs:fetch` grants and `{server, jobId}` references allow later
 independently deployed job services; a Python runtime is not part of initial
-delivery. The service, its local stack wiring, its Azure definitions and
-alerts are implemented and verified against real services in this
-repository; enabling it on a production install is a separate operator
-rollout. The [jobs-plane design](design/background-jobs-plane.md) owns the
+delivery. The plane is opt-in on Azure (`deployJobs`) and has been enabled on
+both production installs since November 2026, where a `background-fetch`
+smoke test ran end to end. The [jobs-plane design](design/background-jobs-plane.md) owns the
 contract and delivery gate, and
 [Operating background jobs](../apps/docs/src/deploy/jobs.md) owns the operator
 procedures and measured capacity figures.
@@ -34,17 +33,29 @@ procedures and measured capacity figures.
 ```
 helix/
   apps/
-    edge/            # helix-edge data/policy plane
-    portal/          # helix-portal API
-    portal-web/      # Vite + React SPA
-    egress/          # helix-egress mechanism plane (outbound HTTP, secret injection, SSRF)
+    edge/              # helix-edge data/policy plane
+    portal/            # helix-portal API
+    portal-web/        # Vite + React SPA
+    egress/            # helix-egress mechanism plane (outbound HTTP, secret injection, SSRF)
+    jobs/              # helix-jobs background-jobs plane (pg-boss, private database; ADR-0045)
+    certbot/           # scheduled wildcard-certificate job (DNS-01)
+    dev-idp/           # local OIDC issuer standing in for Entra (dev only)
+    dev-oauth-vendor/  # fixture OAuth vendor for the connections tests
+    connections-lane/  # real-browser acceptance lane for OAuth connections
+    docs/              # public operator + app-author docs (VitePress)
   packages/
-    shared/          # zod schemas: manifest, registry, API contracts
-    secret-store/    # SecretStore seam: dev envelope / prod Key Vault (portal + egress)
-    cli/             # helix CLI (npm-distributed; `helix deploy` etc.)
-    deploy-skill/    # agent skill bundle: SKILL.md + its renderer
-  examples/          # reference apps to `helix deploy`; built dist/ is committed
-  infra/             # IaC for Azure (minimal at first)
+    shared/            # zod schemas: manifest, registry, route contracts, telemetry names
+    secret-store/      # SecretStore seam: dev envelope / prod Key Vault (portal + egress)
+    directory/         # Entra group search + name resolution (portal only; ADR-0040)
+    telemetry/         # boot-time OpenTelemetry; the only SDK importer (ADR-0037)
+    openapi/           # generated OpenAPI documents (ADR-0054)
+    helix-types/       # published app-facing types + manifest JSON Schema (ADR-0056)
+    cli/               # helix CLI (public npm; `helix deploy` etc.)
+    deploy-skill/      # agent skill bundle: SKILL.md + its renderer
+  examples/            # reference apps to `helix deploy`; built dist/ is committed
+  infra/
+    azure/             # Bicep: the deployed platform topology
+    entra/             # Bicep: app registrations + access (a separate stack)
   .devcontainer/
 ```
 
@@ -56,9 +67,9 @@ Every Azure dependency must work in three modes: **local dev**, **integration te
 |------------|-------|------|----------|
 | Blob Storage | **Azurite** (official emulator, same SDK) | Blob Storage | Same Azure SDK both ways; thin `BlobStore` wrapper for testability |
 | Postgres | Docker container | Azure Database for PostgreSQL | Same engine; no abstraction needed |
-| Key Vault | `SecretStore` interface → env/file impl | Key Vault impl | No emulator exists; interface + dual implementation |
+| Key Vault | `SecretStore` interface → dev AES-GCM envelope | Key Vault impl | No emulator exists; interface + dual implementation |
 | Entra ID | Local OIDC issuer (`oidc-provider` npm) | Real Entra app registration (single-tenant; authz via **App Roles** → the `roles` claim) — see the [Entra runbook](runbooks/entra-app-registration.md) | OIDC is a standard, and the edge speaks standard OIDC — but the canonical principal id is one claim (ADR-0048, as amended): Entra's `oid` by default, `EDGE/PORTAL_OIDC_PRINCIPAL_CLAIM` for issuers whose stable id is their own `sub` (Keycloak, Okta, dex, Google), so IdP-agnostic customers remain a config path, not a rewrite |
-| LLM APIs | `LlmProvider` interface → fake/echo provider | Azure OpenAI / Anthropic impls | Interface + dual implementation; fake provider streams canned tokens for testing quota/stream handling |
+| LLM APIs | `LlmProvider` interface → fake/echo provider | Vendor APIs (Anthropic, OpenAI) with stored keys, or Azure AI Foundry keyless via managed identity (ADR-0046) | Interface + dual implementation; fake provider streams canned tokens for testing quota/stream handling. The operator declares which models an install can serve (ADR-0047) |
 
 Config selects implementations per environment. CI runs against local/emulated; a separate integration suite runs against a real Azure dev resource group.
 
@@ -68,25 +79,35 @@ Config selects implementations per environment. CI runs against local/emulated; 
 
 Goal: one pilot app, end to end, on Azure. Definition of done is §12 v0 in the architecture doc. v0 may ship both modules as a single binary/container if that's faster — but with two routers strictly keyed by hostname from day one (architecture §3, decision 12).
 
-**Status at a glance (July 2026).** Helix runs on Azure Container Apps with Entra
-OIDC, wildcard TLS, and Key Vault. The infrastructure is deployed; the remaining
-M5 exit criteria are listed below. Milestone numbers and section anchors remain
-stable because code and other docs reference them.
+**Status at a glance (December 2026).** v0 is complete. Helix runs on Azure
+Container Apps with Entra OIDC, wildcard TLS, and Key Vault, as two independent
+production installs under the customer-deployed model (ADR
+[0028](adr/0028-deployment-model-customer-deployed.md)): the reference install at
+`azx.helix.azxlabs.io` and one customer install. Both host real apps built by
+their users and deployed with `helix deploy`, signed in through Entra, and
+calling the LLM gateway. Milestone numbers and section anchors remain stable
+because code and other docs reference them.
 
 | Milestone | Status |
 |---|---|
 | **M0** Skeleton | ✅ Done |
 | **M1** Registry + deploys | ✅ Done |
 | **M2** Edge serving | ✅ Done |
-| **M3** Auth | ✅ Done · real Entra registration is **live** (the "config-only tail" is closed) |
+| **M3** Auth | ✅ Done · real Entra in production |
 | **M4** Gateway v0 (LLM, then app-data) | ✅ Done |
 | **M4.5** Egress: fetch-proxy + connections | ✅ Done |
-| **M5** Azure + pilot | ✅ Deployed · ⏳ residuals below |
+| **M5** Azure + pilot | ✅ Done · two production installs |
 
-**M5 residuals.** The infrastructure milestone is met; two of its stated exit criteria are not yet:
-
-- **A real vibe-coded pilot app end to end** (`helix deploy` → SSO login → app calls the LLM gateway) — the original §12 v0 definition of done. This will validate the complete user workflow beyond automated tests.
-- **Confirm the egress firewall (`deployFirewall`) is on in the live deployments.** It defaults `true`, but it is operator-optional for cost reasons and turning it off silently removes what ADR [0005](adr/0005-ssrf-egress-controls.md) names the **primary** SSRF control, leaving the app-level `ssrf.ts` denylist — explicitly defense-in-depth — carrying the whole outbound posture. This is a check, not an assumption, precisely because the failure is invisible from inside the app.
+**Egress firewall posture.** The two former M5 residuals are closed. The pilot
+criterion is met by the apps above. The firewall check has an answer:
+`deployFirewall` is **off on both production installs**, by operator decision on
+cost (Azure Firewall Standard is roughly $900 a month). On those installs the
+primary SSRF control named by ADR [0005](adr/0005-ssrf-egress-controls.md) is
+absent, and the app-level `ssrf.ts` denylist, which was designed as
+defense-in-depth, carries the outbound posture alone. An install can instead
+take a static egress IP through a NAT Gateway (`deployNatGateway`), which gives
+vendors an address to allowlist but does not filter destinations. The open work
+to make the firewall cheaper and correct before it returns is in `TODO.md`.
 
 Much of the **v1 backlog (§5)** was also pulled forward against the local stack — see that section for item-by-item status.
 
@@ -99,33 +120,37 @@ Postgres schema via Prisma (apps, versions, audit), portal API: create app, uplo
 ### M2 — Edge serving ✅ Done
 Host routing on `*.local.helix.azxlabs.io`, registry projection (cached read from Postgres, refresh on change), asset streaming from Blob, version pointer resolution, 404/410 + `Clear-Site-Data` on archived apps. Baseline CSP header injection (the §4.4 policy, statically configured). No auth yet — a dev-only bypass flag.
 
-### M3 — Auth (the careful one) ✅ Done (local) · ⏳ Entra tail
+### M3 — Auth (the careful one) ✅ Done
 The §4.2 / Appendix A flow: central callback on the auth host, OIDC against local `oidc-provider`, one-time handoff token (signed, 30 s, single-use, audience-bound), `__Host-session` cookies, server-side sessions in Postgres, `/_api/me`, group-based visibility checks, silent refresh. **This milestone gets adversarial tests** (replay, audience confusion, open-redirect attempts, cookie tossing) **and a dedicated review pass before anything builds on it.** Then: real Entra app registration in the dev tenant, verify the same flow against reality.
 
-> **Implementation notes (local half, June 2026).** The local IdP is `apps/dev-idp`, run inside the workspace container (`pnpm dev:idp`) rather than as a compose service — an OIDC issuer is one string enforced by every client, and only `localhost:3002` + port forwarding reads identically from the host browser and in-container back-channels. The edge terminates TLS in dev (mkcert, §3) so `__Host-` cookies are real locally. Scope grew deliberately: the **portal API** moved off the dev-token stub onto stateless bearer-JWT verification (issuer JWKS, fixed audience — cookie sessions are the *edge* mechanism, not the portal's; the Entra swap is env-only), and the **CLI** gained `helix login`/`logout`/`whoami` via the OIDC device flow with an XDG token cache. `PORTAL_DEV_TOKEN` survives as a demoted CI fallback, refused in production. The Entra verification tail remains open.
+> **Implementation notes (local half, June 2026).** The local IdP is `apps/dev-idp`, run inside the workspace container (`pnpm dev:idp`) rather than as a compose service — an OIDC issuer is one string enforced by every client, and only `localhost:3002` + port forwarding reads identically from the host browser and in-container back-channels. The edge terminates TLS in dev (mkcert, §3) so `__Host-` cookies are real locally. Scope grew deliberately: the **portal API** moved off the dev-token stub onto stateless bearer-JWT verification (issuer JWKS, fixed audience — cookie sessions are the *edge* mechanism, not the portal's; the Entra swap is env-only), and the **CLI** gained `helix login`/`logout`/`whoami` via the OIDC device flow with an XDG token cache. `PORTAL_DEV_TOKEN` survives as a demoted CI fallback, refused in production. The Entra half is closed: both production installs run the same flow against real Entra, and principal identity was later re-based onto Entra's `oid` claim on both (ADR [0048](adr/0048-canonical-principal-oid.md)).
 
-### M4 — Gateway v0: LLM proxy ✅ Done (local)
+### M4 — Gateway v0: LLM proxy ✅ Done
 `/_api/llm/*` on the edge: streaming proxy via the `LlmProvider` interface, per-app model allowlist, token budgets with finish-in-flight/block-new semantics, metering + audit records per call. Origin validation on `/_api/*` (CSRF — §4.2). Test quota edge cases against the fake provider; verify streaming against a real vendor.
 
-### M4.5 — Egress mechanism plane: fetch-proxy + secret-backed connections ✅ Done (local)
+### M4.5 — Egress mechanism plane: fetch-proxy + secret-backed connections ✅ Done
 The `helix-egress` service (`apps/egress`, DB role `helix_egress`) as its own deployable unit from day one — **not** built in-edge and extracted later (architecture §3). The edge stays the policy plane (identity, authz, quota, audit) and hands a signed attested instruction to egress, which resolves connection secrets, injects credentials server-side, enforces SSRF controls, and makes the outbound call. Ships with: `/_api/fetch/<url>` on the edge; the **opt-in transparent fetch/XHR shim** injected at serve time (`capabilities.fetch.shim`, so unedited `fetch()`/`axios` calls route through the proxy — originally served from `/_helix/fetch-shim.js`, inlined into the document since ADR-0035); the `SecretStore` seam (`packages/secret-store` — dev envelope / prod Key Vault); secret CRUD + the manifest `connection` binding through the approval write-gate; the app-scoped Secrets card and the global-admin Secrets page; the `helix_edge`-can't-read-`material` role-split assertion; and the adversarial SSRF suite (DNS-rebind, redirect-to-IMDS, header smuggling). The prod Key Vault impl landed here too (pulled forward — ADR-0031 made it a hard prerequisite), and is verified against a live vault in the deployment rather than only against test fakes. Designs: `docs/design/fetch-proxy.md`, `docs/design/secrets-and-connections.md`.
 
-### M5 — Azure + pilot ✅ Deployed (pilot outstanding)
+### M5 — Azure + pilot ✅ Done
 Minimal IaC: resource group, ACA apps (edge, portal, **egress in its own egress-permitted network zone**; edge/portal with no outbound internet route), Postgres flexible server, Blob, Key Vault, Entra app registration ([runbook](runbooks/entra-app-registration.md) — three registrations, single `platform-admin` app role), wildcard DNS + cert on the apps domain. Deploy a real vibe-coded pilot app end to end: `helix deploy` → SSO login → app calls LLM through the gateway.
 
-**Landed:** the IaC is real and applied (`infra/azure`, Bicep) — the three planes on Container Apps across two ACA environments, private-endpoint-only Postgres/Blob/Key Vault, the least-privilege managed-identity matrix, real Entra OIDC replacing `dev-idp`, and automated wildcard TLS via a scheduled certbot job (DNS-01). Key Vault custody is verified against a live vault. Beyond the original scope: platform secrets by direct injection rather than ACA Key Vault references (ADR [0029](adr/0029-platform-secret-delivery.md)), images from public GHCR rather than a private ACR, an ACA job that applies migrations, the opt-in dev-gateway, and operator flags for public/password app hosting.
+**Landed:** the IaC is real and applied (`infra/azure`, Bicep) — the three planes on Container Apps across two ACA environments, private-endpoint-only Postgres/Blob/Key Vault, the least-privilege managed-identity matrix, real Entra OIDC replacing `dev-idp`, and automated wildcard TLS via a scheduled certbot job (DNS-01). Key Vault custody is verified against a live vault. Beyond the original scope: images from public GHCR rather than a private ACR, an ACA job that applies migrations, the opt-in dev-gateway, and operator flags for public/password app hosting.
 
-**Outstanding:** an end-to-end pilot app and confirmation that `deployFirewall`
-is enabled in live deployments (see §4).
+Platform secrets were first delivered by direct injection and have since moved to ACA Key Vault references, with the Bicep parameters reading the install's own vault through `az.getSecret()`, so no secret plaintext passes through the operator's shell (ADR [0029](adr/0029-platform-secret-delivery.md), 2026-09-17 update). Custom-domain TLS bindings are declared in the template (ADR [0044](adr/0044-declarative-wildcard-tls-bindings.md)), so a full apply preserves them.
+
+**Exit criteria met.** Real apps run end to end on both production installs. The firewall question is answered in §4: it is off on both, by decision.
+
+**Operating the installs** is outside this repository. `infra/azure/README.md` is the procedure for one install; per-install parameters, the deploy workflow and the record of each rollout live in a private operations repository, not here.
 
 ## 5. v1 backlog (rough order, re-plan after v0)
 
-Most of this was pulled forward against the local stack — M4/M5 (Azure deploy) buy little before there's a product people want to host, so v1 features came first. Status as of June 2026:
+Most of this was pulled forward against the local stack — M4/M5 (Azure deploy) buy little before there's a product people want to host, so v1 features came first. Every item below is done and running in production. Status as of December 2026:
 
 1. **Portal SPA — done.** `apps/portal-web` uses React, Mantine, TanStack Query,
    and the portal API for app management, versions, capabilities, usage, approvals,
-   violations, secrets, and audit. The remaining PreviewBadge marks planned
-   owner/editor/viewer roles. See `docs/features/portal-web.md`.
+   violations, secrets, audit, sessions, and platform settings. Per-app
+   owner/editor/viewer roles are not built; no `PreviewBadge` marks them any
+   more, and the work is tracked in `TODO.md`. See `docs/features/portal-web.md`.
 
 2. **Capabilities manifest and approvals — done.** The gateway enforces effective
    per-app grants. `classifyChange` separates baseline changes, applied immediately,
@@ -174,7 +199,28 @@ Most of this was pulled forward against the local stack — M4/M5 (Azure deploy)
    2026-09-17 because its requirement had not been adopted (ADR-0021 amendment).
    Ledger retention and erasure remain separate work in TODO.md.
 
-The fetch-proxy and secret-backed connections **shipped as M4.5** (above) — built on the `helix-egress` mechanism plane from day one. The rest of v1.x and beyond (MCP-as-REST, Git-connect builds) stay in the architecture doc §12; don't plan them yet.
+The fetch-proxy and secret-backed connections **shipped as M4.5** (above) — built on the `helix-egress` mechanism plane from day one.
+
+### Shipped after v0
+
+These landed after M5 and are deployed on both production installs unless noted:
+
+- **Background jobs** — `apps/jobs`, apps submit through `/_api/jobs/*` (ADR [0045](adr/0045-app-triggered-durable-jobs-plane.md), `docs/features/background-jobs.md`).
+- **OAuth connections** — delegated and service-account OAuth on the connections spine (ADR [0031](adr/0031-connection-providers-delegated-auth.md), `docs/features/connection-providers.md`). The delegated journey has not yet been run end to end on a production install.
+- **Production transport** — every DSN on `sslmode=verify-full` and peer encryption in both Container Apps environments (ADR [0055](adr/0055-production-transport.md), `docs/runbooks/production-transport-rollout.md`).
+- **Keyless Azure AI Foundry backend** and the operator-declared model set (ADR [0046](adr/0046-azure-ai-foundry-keyless-llm-backend.md), [0047](adr/0047-operator-declared-servable-model-set.md)). Enabled on one install; the other calls vendor APIs directly.
+- **Observability** — OTLP spans and metrics to App Insights, plus infrastructure, availability and cost alerts (ADR [0037](adr/0037-platform-observability-otlp-boundary.md), `docs/features/observability.md`).
+- **Repo-backed deploys** through GitHub Actions OIDC (ADR [0051](adr/0051-repo-backed-apps-ci-push-github-oidc.md), `docs/features/repo-deploys.md`).
+- **Evergreen agent skill and `npx` CLI** (ADR [0052](adr/0052-evergreen-agent-skill-and-npx-cli.md)), **OpenAPI from route contracts** (ADR [0054](adr/0054-openapi-generated-from-zod-route-contracts.md)), and **published app types + manifest JSON Schema** (ADR [0056](adr/0056-published-app-contracts.md)).
+- **Visitor analytics** for hosted apps (ADR [0050](adr/0050-hosted-app-visitor-analytics.md)) and the **Platform Settings** screen (`docs/features/platform-settings.md`).
+- **Static egress IP** through an optional NAT Gateway (`deployNatGateway`). Enabled on one install.
+
+### Proposed, not started
+
+- **App-authored jobs** in a QuickJS/WebAssembly sandbox (ADR [0053](adr/0053-app-authored-jobs.md)).
+- **Warden as an optional inference backend** (ADR [0049](adr/0049-warden-optional-inference-backend.md)).
+
+The rest of v1.x and beyond (MCP-as-REST, Git-connect builds) stay in the architecture doc §12; don't plan them yet. Open follow-up work, including the gaps the production installs have surfaced, is in `TODO.md`.
 
 ## 6. Working agreements
 

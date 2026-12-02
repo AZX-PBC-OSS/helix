@@ -1,6 +1,6 @@
 # AZX App Platform — Architecture Design Doc
 
-**Status:** Draft v2 · updated July 2026 (v2: dedicated `azx.helix.azxlabs.io` domain, Git builds deferred to v2 phase, auth appendix added). Implementation is **deployed on Azure** — all three planes, the gateway, secret-backed connections, and the approval workflow run in production against real Entra OIDC and a live Key Vault. The outstanding M5 residual is a real pilot app end to end (project plan §4, §5).
+**Status:** Draft v2 · updated July 2026 (v2: dedicated `azx.helix.azxlabs.io` domain, Git builds deferred to v2 phase, auth appendix added). Implementation is **in production on Azure** — v0 is complete, and two independent installs run all four planes (edge, portal, egress, jobs), the gateway, secret-backed connections, and the approval workflow against real Entra OIDC and a live Key Vault (project plan §4, §5).
 **Scope:** Secure hosting for vibe-coded AI apps. Self-hosted, Azure first (we are customer #0), portable to other clouds later.
 
 ---
@@ -397,12 +397,12 @@ Resolved since draft v1 (decisions folded into the sections above): MCP is expos
 
 ## 12. Phasing sketch
 
-Status as of July 2026 — the platform is **deployed on Azure**; what remains of M5 is a pilot app, not infrastructure (project plan §4, §5):
+Status as of December 2026 — v0 is complete and the platform runs as two production installs on Azure (project plan §4, §5):
 
 - **v0 (done):** proxy + OIDC (incl. central-callback handoff, `__Host-` cookies, baseline CSP — the isolation model ships day one, not retrofitted), upload deploys, blob serving, app registry, LLM proxy with quotas. Now runs against **real Entra**, not the local OIDC issuer; `apps/dev-idp` is a development convenience, never deployed.
-- **v1 (mostly done):** `helix deploy` CLI ✅, app data API ✅, capabilities manifest + **enforced** approvals ✅, audit/usage UI ✅, password/public modes ✅, CSP violation reporting with click-to-request origins ✅ (§4.4), the agent deploy **skill bundle** (`packages/deploy-skill`) ✅, admin per-user **session revocation** ✅ (the portal Sessions screen).
+- **v1 (done):** `helix deploy` CLI ✅, app data API ✅, capabilities manifest + **enforced** approvals ✅, audit/usage UI ✅, password/public modes ✅, CSP violation reporting with click-to-request origins ✅ (§4.4), the agent deploy **skill bundle** (`packages/deploy-skill`) ✅, admin per-user **session revocation** ✅ (the portal Sessions screen).
 - **M4.5 (done):** the `helix-egress` mechanism plane + the fetch-proxy (incl. the transparent shim) and secret-backed connections built on it (§3, §6.1). Egress ships as its own container from day one (the policy/mechanism split is physical, not deferred).
-- **M5 (deployed):** Azure IaC ✅, the three planes on Container Apps ✅, real Entra (single-tenant; authz via App Roles — see the [Entra runbook](runbooks/entra-app-registration.md)) ✅, prod Key Vault verified against a live vault ✅, wildcard cert on the apps domain ✅ (automated via a scheduled certbot DNS-01 job). _Outstanding:_ one real pilot app end to end, and confirming the operator-optional egress firewall is on (project plan §4 residuals).
+- **M5 (done):** Azure IaC ✅, the planes on Container Apps ✅, real Entra (single-tenant; authz via App Roles — see the [Entra runbook](runbooks/entra-app-registration.md)) ✅, prod Key Vault verified against a live vault ✅, wildcard cert on the apps domain ✅ (automated via a scheduled certbot DNS-01 job). Real apps run end to end on both installs. The operator-optional egress firewall is off on both, by cost decision (project plan §4).
 - **v1.x:** MCP passthrough (REST-wrapped), richer usage dashboards (latency/error dimensions).
 - **v2 candidates:** Git-connect + sandboxed build service, per-app serverless functions, multi-org tenancy, app builder.
 

@@ -631,7 +631,7 @@ describe("GET /_api/openai/v1/models", () => {
 
 describe("the OpenAI surface's span", () => {
   it("records http.route as the OpenAI route, not the native one", async () => {
-    // During the Franklin 429 diagnosis the span's hard-coded
+    // During a production 429 diagnosis the span's hard-coded
     // `/_api/llm/chat` made OpenAI-surface traffic unfindable by route.
     const edge = buildEdge();
     const token = await seedSession(edge.sessions);

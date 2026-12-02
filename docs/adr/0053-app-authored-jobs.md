@@ -1,6 +1,6 @@
 # 0053. App-authored jobs: app code that keeps working on the server, run in QuickJS compiled to WebAssembly
 
-**Status:** Proposed _(2026-10-30; from the Franklin team, for review by the Helix owners)_
+**Status:** Proposed _(2026-10-30; from a customer team, for review by the Helix owners)_
 
 **Related:**
 - ADR [0045](0045-app-triggered-durable-jobs-plane.md) and [`docs/design/background-jobs-plane.md`](../design/background-jobs-plane.md): the jobs plane. This is a **second named job service** under its 2026-10-13 amendment. The design's §6 says "blocking or uncooperative future job code needs its own isolation/execution decision"; this ADR is that decision, and supersedes ADR-0045's "app-authored job code" non-goal for this shape only.

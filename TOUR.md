@@ -100,8 +100,8 @@ and database access uses parameterized SQL rather than an ORM.
 ## Deployment and local development
 
 Helix runs on Azure Container Apps with Entra OIDC, wildcard TLS, and Key Vault.
-The project plan tracks remaining work, including an end-to-end pilot app and
-confirmation that the optional egress firewall is enabled in live deployments.
+Two independent production installs host real apps. The project plan tracks
+milestone status, and `TODO.md` tracks remaining work.
 
 The full stack also runs locally. The dev IdP replaces Entra, Azurite replaces
 Blob storage, and a local encrypted envelope replaces Key Vault. A cloud

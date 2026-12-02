@@ -18,7 +18,7 @@ Disabled` refuses — so *every* in-VNet vault resolution failed template-wide,
 including the KV references at revision provisioning. The zone was fixed
 2026-07-29 (`1c01614`) and the failure was never retried afterwards until now.
 
-**What is true today (verified live 2026-09-17, Franklin install, Consumption
+**What is true today (verified live 2026-09-17, on a production install, Consumption
 workload profile, RBAC-mode vault with `defaultAction: Deny`):**
 
 - On workload-profile environments, ACA resolves KV references **from inside the

@@ -123,8 +123,8 @@ main().catch((error: unknown) => {
   // `process.exitCode`, NOT `process.exit()`. When stdout/stderr is a pipe — which it
   // always is under a container log collector — Node's writes are asynchronous, and
   // `process.exit()` tears the process down before the buffer flushes. That silently
-  // swallowed the only diagnostic this script produces: the first real failure in the
-  // Franklin migrate job logged nothing but pnpm's "Exit status 1", and the cause had
+  // swallowed the only diagnostic this script produces: the first real failure in a
+  // production migrate job logged nothing but pnpm's "Exit status 1", and the cause had
   // to be found with a separate diagnostic job. Setting exitCode lets the event loop
   // drain and still exits non-zero.
   process.exitCode = 1;

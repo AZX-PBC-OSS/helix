@@ -19,9 +19,9 @@ Helix runs on Azure Container Apps with Entra OIDC, wildcard TLS, and Key Vault.
 The same stack runs locally using the dev IdP, Azurite, and local encrypted secret
 storage. The gateway supports LLM calls, app data, and proxied HTTP requests.
 The portal supports deploys, capability approvals, and secret-backed connections.
-Apps can also use a platform-managed offline worker and an isolated development
-tier. Remaining M5 work includes an end-to-end pilot app and confirmation that the
-optional egress firewall is enabled in live deployments.
+Apps can also use a platform-managed offline worker, an isolated development
+tier, and a durable background-jobs plane. Two independent production installs
+host real apps; remaining work is tracked in `TODO.md`.
 
 ## Layout
 
