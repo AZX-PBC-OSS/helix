@@ -357,7 +357,7 @@ export interface AnthropicProviderConfig {
 /**
  * Anthropic Messages provider. Streams over **undici** with a hand-built
  * request — deliberately NOT the `@anthropic-ai/sdk`: the edge is the trusted
- * path and dependency-minimal (CLAUDE.md, project plan §6), the same reason the
+ * path and dependency-minimal (AGENTS.md, project plan §6), the same reason the
  * blob reader hand-rolls undici instead of the Azure SDK. It always requests
  * `stream: true` upstream and parses the SSE; the handler decides how to relay.
  */
