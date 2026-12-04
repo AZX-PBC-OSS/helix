@@ -2,6 +2,9 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { type IncomingMessage, type ServerResponse, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Writable } from "node:stream";
+import { Agent } from "undici";
+import { authorizationCodeGrant, refreshTokenGrant } from "openid-client";
+import { buildDelegatedClientConfiguration } from "./providerClient.js";
 import { SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { startRecordingTelemetry, type RecordingTelemetry } from "@azx-pbc/telemetry/testing";
@@ -226,7 +229,7 @@ interface ScriptedTokenServer {
   close: () => Promise<void>;
 }
 
-type Script = (req: IncomingMessage, res: ServerResponse) => void;
+type Script = (req: IncomingMessage, res: ServerResponse, body: URLSearchParams) => void;
 
 function scriptedTokenServer(script: Script): Promise<ScriptedTokenServer> {
   let count = 0;
@@ -234,7 +237,7 @@ function scriptedTokenServer(script: Script): Promise<ScriptedTokenServer> {
     count += 1;
     const chunks: Buffer[] = [];
     req.on("data", (c) => chunks.push(c));
-    req.on("end", () => script(req, res));
+    req.on("end", () => script(req, res, new URLSearchParams(Buffer.concat(chunks).toString())));
   });
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
@@ -803,3 +806,60 @@ describe("POST /exchange — telemetry (ADR-0037)", () => {
     }
   });
 });
+
+it.each(["none", "client_secret_post", "client_secret_basic"] as const)(
+  "uses %s for code exchange and refresh",
+  async (method) => {
+    const requests: { authorization: string | undefined; form: URLSearchParams }[] = [];
+    const server = await scriptedTokenServer((req, res, form) => {
+      requests.push({ authorization: req.headers.authorization, form });
+      jsonResponse({ access_token: "access", token_type: "Bearer", refresh_token: "refresh" })(
+        req,
+        res,
+        form,
+      );
+    });
+    const dispatcher = new Agent();
+    try {
+      await setProvider({
+        tokenEndpoint: server.origin + "/token",
+        clientAuthentication: method,
+        ...(method === "none" ? { clientSecretMaterial: null } : {}),
+      });
+      const config = await buildDelegatedClientConfiguration(provider, credentialStore, {
+        allowInsecureConnection: true,
+        timeoutMs: 2000,
+        dispatcher,
+      });
+      const callback = new URL(REDIRECT_URI);
+      callback.searchParams.set("code", "fixture-code");
+      const verifier = newCodeVerifier();
+      await authorizationCodeGrant(config, callback, { pkceCodeVerifier: verifier });
+      await refreshTokenGrant(config, "refresh");
+      expect(requests.map(({ form }) => form.get("grant_type"))).toEqual([
+        "authorization_code",
+        "refresh_token",
+      ]);
+      expect(requests[0]?.form.get("code_verifier")).toBe(verifier);
+      for (const { form, authorization } of requests) {
+        expect(form.get("client_secret")).toBe(
+          method === "client_secret_post" ? CLIENT_SECRET : null,
+        );
+        if (method === "client_secret_basic") {
+          expect(authorization).toMatch(/^Basic /);
+          const credentials = Buffer.from(authorization?.slice(6) ?? "", "base64").toString();
+          expect(credentials.split(":").map(decodeURIComponent)).toEqual([
+            CLIENT_ID,
+            CLIENT_SECRET,
+          ]);
+        } else {
+          expect(authorization).toBeUndefined();
+        }
+        if (method === "none") expect(form.get("client_id")).toBe(CLIENT_ID);
+      }
+    } finally {
+      await dispatcher.close();
+      await server.close();
+    }
+  },
+);

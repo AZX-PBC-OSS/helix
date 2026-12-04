@@ -661,7 +661,8 @@ model ConnectionProvider {
   /// per-tier (criterion 5); the env-literal RLS policy + env CHECK pin the row.
   env                  String   @default("prod")
   clientIdMaterial     String
-  clientSecretMaterial String
+  clientAuthentication String @default("client_secret_post")
+  clientSecretMaterial String?
   /// ADR-0004 — bumped on every sensitive mutation and delete; consumers
   /// stamp it at consent/approval filing and compare it at resolution.
   revision             Int      @default(1)

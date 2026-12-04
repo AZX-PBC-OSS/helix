@@ -21,6 +21,7 @@ function provider(over: Partial<ProviderMetadata> = {}): ProviderMetadata {
     id: "a1000000-0000-4000-8000-000000000001",
     ref: "asana",
     kind: "rest-delegated",
+    clientAuthentication: "client_secret_post",
     displayName: "Asana",
     authorizeEndpoint: "https://asana.example/oauth/authorize",
     tokenEndpoint: "https://asana.example/oauth/token",

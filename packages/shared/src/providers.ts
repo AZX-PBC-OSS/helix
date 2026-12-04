@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { SLUG_PATTERN } from "./app.js";
+import { ClientAuthenticationSchema } from "./serviceOAuth.js";
 import { EnvSchema } from "./env.js";
 import { HeaderNameSchema } from "./secrets.js";
 
@@ -266,6 +267,7 @@ export const RequestedScopesSchema = z
 export const ProviderDisplayNameSchema = z.string().min(1).max(200);
 
 const ProviderEditableFieldsSchema = z.strictObject({
+  clientAuthentication: ClientAuthenticationSchema.default("client_secret_post"),
   displayName: ProviderDisplayNameSchema,
   authorizeEndpoint: OAuthEndpointSchema,
   tokenEndpoint: OAuthEndpointSchema,
@@ -298,11 +300,23 @@ export type ProviderConfig = z.infer<typeof ProviderConfigSchema>;
  * default is a registration in the wrong tier — the administrator chooses
  * it, explicitly, every time.
  */
+function validCreateCredential(method: string, secret: string | undefined): boolean {
+  return method === "none" ? secret === undefined : secret !== undefined;
+}
+
+const credentialIssue = {
+  path: ["clientSecret"],
+  message: "Confidential clients require a client secret and public clients must omit it",
+};
+
 export const ProviderCreateRequestSchema = ProviderConfigSchema.extend({
   env: EnvSchema,
   clientId: z.string().min(1),
-  clientSecret: z.string().min(1),
-});
+  clientSecret: z.string().min(1).optional(),
+}).refine(
+  (body) => validCreateCredential(body.clientAuthentication, body.clientSecret),
+  credentialIssue,
+);
 export type ProviderCreateRequest = z.infer<typeof ProviderCreateRequestSchema>;
 
 /**
@@ -389,6 +403,7 @@ export const ProviderUpdateRequestSchema = z.preprocess(
   ProviderEditableFieldsSchema.extend({
     requestedScopes: RequestedScopesSchema,
     tokenPlacement: TokenPlacementSchema,
+    clientAuthentication: ClientAuthenticationSchema.optional(),
     revision: z.int().positive(),
     clientId: z.string().min(1).optional(),
     clientSecret: z.string().min(1).optional(),
@@ -434,7 +449,7 @@ export type ProviderUpdateRequest = z.infer<typeof ProviderUpdateRequestSchema>;
  * parse failure, not as a valid row silently carrying a placement or scope
  * list nobody wrote.
  */
-export const ConnectionProviderSchema = ProviderEditableFieldsSchema.extend({
+const ConnectionProviderFieldsSchema = ProviderEditableFieldsSchema.extend({
   requestedScopes: RequestedScopesSchema,
   tokenPlacement: TokenPlacementSchema,
   id: z.uuid(),
@@ -443,10 +458,14 @@ export const ConnectionProviderSchema = ProviderEditableFieldsSchema.extend({
   kind: ProviderKindSchema,
   env: EnvSchema,
   clientIdMaterial: z.string().min(1),
-  clientSecretMaterial: z.string().min(1),
+  clientSecretMaterial: z.string().min(1).nullable(),
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
 });
+export const ConnectionProviderSchema = ConnectionProviderFieldsSchema.refine(
+  (row) => validCreateCredential(row.clientAuthentication, row.clientSecretMaterial ?? undefined),
+  { ...credentialIssue, path: ["clientSecretMaterial"] },
+);
 export type ConnectionProvider = z.infer<typeof ConnectionProviderSchema>;
 
 /**
@@ -455,7 +474,7 @@ export type ConnectionProvider = z.infer<typeof ConnectionProviderSchema>;
  * read" cannot drift into "returned empty": the fields do not
  * exist on this shape at all.
  */
-export const ProviderMetadataSchema = ConnectionProviderSchema.omit({
+export const ProviderMetadataSchema = ConnectionProviderFieldsSchema.omit({
   clientIdMaterial: true,
   clientSecretMaterial: true,
 });
@@ -530,6 +549,7 @@ export const SENSITIVE_PROVIDER_FIELDS = [
   "clientId",
   "authorizeEndpoint",
   "tokenEndpoint",
+  "clientAuthentication",
   "requestedScopes",
   "apiOrigins",
   "tokenPlacement",
@@ -557,6 +577,7 @@ export const PROVIDER_DIFF_FIELDS = [
   "displayName",
   "authorizeEndpoint",
   "tokenEndpoint",
+  "clientAuthentication",
   "requestedScopes",
   "apiOrigins",
   "tokenPlacement",
@@ -663,13 +684,18 @@ export type ProviderImportPreviewResponse = z.infer<typeof ProviderImportPreview
  * {@link CONFIRM_INVALIDATION_FIELD} is the same acknowledgement the form
  * sends with a sensitive delta.
  */
-export const ProviderImportCreateRequestSchema = z.strictObject({
-  mode: z.literal("create"),
-  document: ProviderExportDocumentSchema,
-  env: EnvSchema,
-  clientId: z.string().min(1),
-  clientSecret: z.string().min(1),
-});
+export const ProviderImportCreateRequestSchema = z
+  .strictObject({
+    mode: z.literal("create"),
+    document: ProviderExportDocumentSchema,
+    env: EnvSchema,
+    clientId: z.string().min(1),
+    clientSecret: z.string().min(1).optional(),
+  })
+  .refine(
+    (body) => validCreateCredential(body.document.provider.clientAuthentication, body.clientSecret),
+    credentialIssue,
+  );
 
 export const ProviderImportUpdateRequestSchema = z.strictObject({
   mode: z.literal("update"),

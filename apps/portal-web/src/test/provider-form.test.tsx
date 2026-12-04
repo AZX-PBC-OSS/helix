@@ -27,6 +27,7 @@ function metadata(over: Partial<ProviderMetadata> = {}): ProviderMetadata {
     id: ID,
     ref: "asana",
     kind: "rest-delegated",
+    clientAuthentication: "client_secret_post",
     displayName: "Asana",
     authorizeEndpoint: "https://asana.example/oauth/authorize",
     tokenEndpoint: "https://asana.example/oauth/token",
@@ -188,6 +189,7 @@ describe("ProviderFormPage create", () => {
     expect(JSON.parse(post!.init?.body as string)).toEqual({
       ref: "asana",
       kind: "rest-delegated",
+      clientAuthentication: "client_secret_post",
       displayName: "Asana",
       env: "prod",
       authorizeEndpoint: "https://asana.example/oauth/authorize",

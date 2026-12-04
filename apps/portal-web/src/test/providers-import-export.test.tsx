@@ -32,6 +32,7 @@ function metadata(over: Partial<ProviderMetadata> = {}): ProviderMetadata {
     id: ID,
     ref: "asana",
     kind: "rest-delegated",
+    clientAuthentication: "client_secret_post",
     displayName: "Asana",
     authorizeEndpoint: "https://asana.example/oauth/authorize",
     tokenEndpoint: "https://asana.example/oauth/token",
@@ -52,6 +53,7 @@ const DOCUMENT: ProviderExportDocument = {
   provider: {
     ref: "jira",
     kind: "rest-delegated",
+    clientAuthentication: "client_secret_post",
     displayName: "Jira",
     authorizeEndpoint: "https://jira.example/oauth/authorize",
     tokenEndpoint: "https://jira.example/oauth/token",
@@ -217,6 +219,7 @@ describe("provider export", () => {
         "kind",
         "displayName",
         "authorizeEndpoint",
+        "clientAuthentication",
         "tokenEndpoint",
         "requestedScopes",
         "apiOrigins",

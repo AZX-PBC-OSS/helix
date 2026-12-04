@@ -43,7 +43,8 @@ sensitive-change review panel).
 A provider row carries: a **ref** (lowercase letters, digits, hyphens — the
 secret-name convention, ≤64 chars; the key manifests and the catalogue use),
 a display name, the **environment**, the vendor's authorize and token
-endpoints, the OAuth client ID and client secret, the requested permissions,
+endpoints, the OAuth client ID, client authentication method, optional client secret,
+the requested permissions,
 the API destinations, and the **token placement** — how the user's delegated
 access token is presented to the vendor's API: `Authorization: Bearer` (the
 default) or one explicitly named header. Query-string tokens and signing
@@ -81,7 +82,7 @@ schema — there is no second format and no in-portal free-text editor.
 
 **Export** re-reads the current configuration and produces
 `{version: 1, provider: {…}}`: ref, display name, kind, endpoints, requested
-permissions, API destinations, token placement. It carries **no client
+permissions, API destinations, token placement, and client authentication. It carries **no client
 credentials, no tokens, no secret references, and no environment** — it can be
 committed, shared, and re-imported elsewhere safely. A failed read surfaces as
 an export failure; a partial file is never offered. Repeating an export
@@ -91,8 +92,7 @@ changes nothing.
 same schema the form uses, and the preview panel shows either the blocking
 validation errors or the parsed fields plus an explicit mode:
 
-- **Create a new provider** — choose the environment; client ID and secret are
-  entered at apply (credentials are never imported). An existing ref+env
+- **Create a new provider** — choose the environment and enter the client ID at apply. Enter a secret for confidential methods. An existing ref+env
   collision is surfaced in the preview; it never becomes an implicit update.
 - **Update an existing provider** — name the target explicitly; a name
   collision never silently selects one. The preview shows the per-field diff
@@ -184,8 +184,8 @@ tenant (ADR-0031 decision 11). The process, prerequisites only:
 2. **Register the fixed callback URL** — the exact value shown on the
    providers list page. Several vendors require exact-match redirect URIs;
    one stable value means every provider pastes the same string.
-3. **Enter the client ID and secret** on the provider form. They are sealed on
-   write and never re-displayed or exported.
+3. **Enter the client ID and select the authentication method** on the provider
+   form. Enter the client secret for confidential methods.
 4. **Check organization-level app allowlisting.** Some vendors' enterprise
    plans let an organization allowlist integrations. Where that is on and the
    platform's app is not pre-approved, *every* user hits a consent wall —
@@ -259,3 +259,15 @@ return).
   whole-catalog import** — all explicit non-goals.
 - **An in-portal free-text editor** — deferred until the schema is big enough
   to want one; import/export is the text backstop.
+
+### Delegated client authentication
+
+Choose the token endpoint authentication method from the vendor's registration.
+Existing providers use `client_secret_post`. Choose `client_secret_basic` for
+HTTP Basic or `none` for a public client. Public clients use PKCE and require
+only a client ID. Both authorization code exchange and refresh use the selected
+method.
+
+Changing the method invalidates existing user connections and pending consent
+attempts. Affected apps need approval again. Switching to a public client
+retires the stored secret.

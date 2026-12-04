@@ -481,7 +481,7 @@ describe("no path strands an unreferenced vault entry", () => {
     return new Set(
       rows
         .flatMap((r) => [r.clientIdMaterial, r.clientSecretMaterial])
-        .filter((m) => vault.sealed.has(m)),
+        .filter((m): m is string => m !== null && vault.sealed.has(m)),
     );
   }
 
@@ -498,45 +498,58 @@ describe("no path strands an unreferenced vault entry", () => {
     await expectNoOrphans();
   });
 
-  it("exactly one of two concurrent rotations wins; the loser releases its material", async () => {
-    const created = await inject("POST", "/api/v1/providers", createBody(randomProviderRef()));
-    expect(created.statusCode).toBe(201);
-    const meta = created.json();
+  it.each([
+    { operation: "rotation", payload: { clientSecret: "a-new-secret" } },
+    {
+      operation: "switch to public",
+      payload: {
+        clientAuthentication: "none",
+        clientId: "new-public-client",
+        confirmInvalidation: true,
+      },
+    },
+  ])(
+    "a concurrent $operation loses to a completed rotation and releases its material",
+    async ({ payload }) => {
+      const created = await inject("POST", "/api/v1/providers", createBody(randomProviderRef()));
+      expect(created.statusCode).toBe(201);
+      const meta = created.json();
 
-    // Stall A's seal so B runs to completion in between. Both requests then
-    // hold the same pre-edit row — the state a plain update would resolve as
-    // last-write-wins, leaving the loser's sealed material live and stranded.
-    let release!: () => void;
-    let entered!: () => void;
-    const stalled = new Promise<void>((r) => {
-      entered = r;
-    });
-    vault.stallNext = new Promise<void>((r) => {
-      release = r;
-    });
-    vault.onStall = entered;
+      // Stall A's seal so B runs to completion in between. Both requests then
+      // hold the same pre-edit row — the state a plain update would resolve as
+      // last-write-wins, leaving the loser's sealed material live and stranded.
+      let release!: () => void;
+      let entered!: () => void;
+      const stalled = new Promise<void>((r) => {
+        entered = r;
+      });
+      vault.stallNext = new Promise<void>((r) => {
+        release = r;
+      });
+      vault.onStall = entered;
 
-    // The async IIFE matters: light-weight inject defers dispatch until .then().
-    const a = (async () =>
-      inject("PUT", `/api/v1/providers/${meta.id}`, {
-        ...editBody(meta.revision, { displayName: "Edit A" }),
-        clientSecret: "a-new-secret",
-      }))();
-    await stalled; // A has read the row and is parked inside seal()
-    const b = await inject("PUT", `/api/v1/providers/${meta.id}`, {
-      ...editBody(meta.revision, { displayName: "Edit B" }),
-      clientSecret: "b-new-secret",
-    });
-    release();
+      // The async IIFE matters: light-weight inject defers dispatch until .then().
+      const a = (async () =>
+        inject("PUT", `/api/v1/providers/${meta.id}`, {
+          ...editBody(meta.revision, { displayName: "Edit A" }),
+          ...payload,
+        }))();
+      await stalled; // A has read the row and is parked inside seal()
+      const b = await inject("PUT", `/api/v1/providers/${meta.id}`, {
+        ...editBody(meta.revision, { displayName: "Edit B" }),
+        clientSecret: "b-new-secret",
+      });
+      release();
 
-    expect(b.statusCode).toBe(200); // B read and wrote while A was stalled
-    expect((await a).statusCode).toBe(409); // A's compare-and-swap finds the row moved
+      expect(b.statusCode).toBe(200); // B read and wrote while A was stalled
+      expect((await a).statusCode).toBe(409); // A's compare-and-swap finds the row moved
 
-    const row = await t2.prisma.connectionProvider.findUnique({ where: { id: meta.id } });
-    expect(row?.displayName).toBe("Edit B"); // exactly one winner
-    expect(row?.clientSecretMaterial).not.toContain("b-new-secret");
-    await expectNoOrphans(); // …and A released the material it had already sealed
-  });
+      const row = await t2.prisma.connectionProvider.findUnique({ where: { id: meta.id } });
+      expect(row?.displayName).toBe("Edit B"); // exactly one winner
+      expect(row?.clientSecretMaterial).not.toContain("b-new-secret");
+      await expectNoOrphans(); // …and A released the material it had already sealed
+    },
+  );
 
   it("leaves no orphan and no dead reference across the whole suite", async () => {
     const refs = await referenced();

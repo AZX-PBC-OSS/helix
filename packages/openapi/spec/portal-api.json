@@ -12920,6 +12920,15 @@
                       "items": {
                         "type": "object",
                         "properties": {
+                          "clientAuthentication": {
+                            "default": "client_secret_post",
+                            "type": "string",
+                            "enum": [
+                              "client_secret_basic",
+                              "client_secret_post",
+                              "none"
+                            ]
+                          },
                           "displayName": {
                             "type": "string",
                             "minLength": 1,
@@ -13026,6 +13035,7 @@
                           }
                         },
                         "required": [
+                          "clientAuthentication",
                           "displayName",
                           "authorizeEndpoint",
                           "tokenEndpoint",
@@ -13105,6 +13115,15 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "clientAuthentication": {
+                    "default": "client_secret_post",
+                    "type": "string",
+                    "enum": [
+                      "client_secret_basic",
+                      "client_secret_post",
+                      "none"
+                    ]
+                  },
                   "displayName": {
                     "type": "string",
                     "minLength": 1,
@@ -13212,8 +13231,7 @@
                   "apiOrigins",
                   "ref",
                   "env",
-                  "clientId",
-                  "clientSecret"
+                  "clientId"
                 ],
                 "additionalProperties": false
               }
@@ -13228,6 +13246,15 @@
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "clientAuthentication": {
+                      "default": "client_secret_post",
+                      "type": "string",
+                      "enum": [
+                        "client_secret_basic",
+                        "client_secret_post",
+                        "none"
+                      ]
+                    },
                     "displayName": {
                       "type": "string",
                       "minLength": 1,
@@ -13334,6 +13361,7 @@
                     }
                   },
                   "required": [
+                    "clientAuthentication",
                     "displayName",
                     "authorizeEndpoint",
                     "tokenEndpoint",
@@ -13480,6 +13508,15 @@
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "clientAuthentication": {
+                      "default": "client_secret_post",
+                      "type": "string",
+                      "enum": [
+                        "client_secret_basic",
+                        "client_secret_post",
+                        "none"
+                      ]
+                    },
                     "displayName": {
                       "type": "string",
                       "minLength": 1,
@@ -13586,6 +13623,7 @@
                     }
                   },
                   "required": [
+                    "clientAuthentication",
                     "displayName",
                     "authorizeEndpoint",
                     "tokenEndpoint",
@@ -13689,6 +13727,14 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "clientAuthentication": {
+                    "type": "string",
+                    "enum": [
+                      "client_secret_basic",
+                      "client_secret_post",
+                      "none"
+                    ]
+                  },
                   "displayName": {
                     "type": "string",
                     "minLength": 1,
@@ -13798,6 +13844,15 @@
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "clientAuthentication": {
+                      "default": "client_secret_post",
+                      "type": "string",
+                      "enum": [
+                        "client_secret_basic",
+                        "client_secret_post",
+                        "none"
+                      ]
+                    },
                     "displayName": {
                       "type": "string",
                       "minLength": 1,
@@ -13904,6 +13959,7 @@
                     }
                   },
                   "required": [
+                    "clientAuthentication",
                     "displayName",
                     "authorizeEndpoint",
                     "tokenEndpoint",
@@ -14232,6 +14288,15 @@
                     "provider": {
                       "type": "object",
                       "properties": {
+                        "clientAuthentication": {
+                          "default": "client_secret_post",
+                          "type": "string",
+                          "enum": [
+                            "client_secret_basic",
+                            "client_secret_post",
+                            "none"
+                          ]
+                        },
                         "displayName": {
                           "type": "string",
                           "minLength": 1,
@@ -14316,6 +14381,7 @@
                         }
                       },
                       "required": [
+                        "clientAuthentication",
                         "displayName",
                         "authorizeEndpoint",
                         "tokenEndpoint",
@@ -14421,6 +14487,15 @@
                       "provider": {
                         "type": "object",
                         "properties": {
+                          "clientAuthentication": {
+                            "default": "client_secret_post",
+                            "type": "string",
+                            "enum": [
+                              "client_secret_basic",
+                              "client_secret_post",
+                              "none"
+                            ]
+                          },
                           "displayName": {
                             "type": "string",
                             "minLength": 1,
@@ -14567,6 +14642,15 @@
                         "provider": {
                           "type": "object",
                           "properties": {
+                            "clientAuthentication": {
+                              "default": "client_secret_post",
+                              "type": "string",
+                              "enum": [
+                                "client_secret_basic",
+                                "client_secret_post",
+                                "none"
+                              ]
+                            },
                             "displayName": {
                               "type": "string",
                               "minLength": 1,
@@ -14651,6 +14735,7 @@
                             }
                           },
                           "required": [
+                            "clientAuthentication",
                             "displayName",
                             "authorizeEndpoint",
                             "tokenEndpoint",
@@ -14686,6 +14771,15 @@
                         "provider": {
                           "type": "object",
                           "properties": {
+                            "clientAuthentication": {
+                              "default": "client_secret_post",
+                              "type": "string",
+                              "enum": [
+                                "client_secret_basic",
+                                "client_secret_post",
+                                "none"
+                              ]
+                            },
                             "displayName": {
                               "type": "string",
                               "minLength": 1,
@@ -14770,6 +14864,7 @@
                             }
                           },
                           "required": [
+                            "clientAuthentication",
                             "displayName",
                             "authorizeEndpoint",
                             "tokenEndpoint",
@@ -14885,6 +14980,7 @@
                                   "displayName",
                                   "authorizeEndpoint",
                                   "tokenEndpoint",
+                                  "clientAuthentication",
                                   "requestedScopes",
                                   "apiOrigins",
                                   "tokenPlacement"
@@ -14999,6 +15095,7 @@
                               "clientId",
                               "authorizeEndpoint",
                               "tokenEndpoint",
+                              "clientAuthentication",
                               "requestedScopes",
                               "apiOrigins",
                               "tokenPlacement"
@@ -15130,6 +15227,15 @@
                           "provider": {
                             "type": "object",
                             "properties": {
+                              "clientAuthentication": {
+                                "default": "client_secret_post",
+                                "type": "string",
+                                "enum": [
+                                  "client_secret_basic",
+                                  "client_secret_post",
+                                  "none"
+                                ]
+                              },
                               "displayName": {
                                 "type": "string",
                                 "minLength": 1,
@@ -15251,8 +15357,7 @@
                       "mode",
                       "document",
                       "env",
-                      "clientId",
-                      "clientSecret"
+                      "clientId"
                     ],
                     "additionalProperties": false
                   },
@@ -15273,6 +15378,15 @@
                           "provider": {
                             "type": "object",
                             "properties": {
+                              "clientAuthentication": {
+                                "default": "client_secret_post",
+                                "type": "string",
+                                "enum": [
+                                  "client_secret_basic",
+                                  "client_secret_post",
+                                  "none"
+                                ]
+                              },
                               "displayName": {
                                 "type": "string",
                                 "minLength": 1,
@@ -15428,6 +15542,15 @@
                     "provider": {
                       "type": "object",
                       "properties": {
+                        "clientAuthentication": {
+                          "default": "client_secret_post",
+                          "type": "string",
+                          "enum": [
+                            "client_secret_basic",
+                            "client_secret_post",
+                            "none"
+                          ]
+                        },
                         "displayName": {
                           "type": "string",
                           "minLength": 1,
@@ -15534,6 +15657,7 @@
                         }
                       },
                       "required": [
+                        "clientAuthentication",
                         "displayName",
                         "authorizeEndpoint",
                         "tokenEndpoint",
@@ -15577,6 +15701,15 @@
                     "provider": {
                       "type": "object",
                       "properties": {
+                        "clientAuthentication": {
+                          "default": "client_secret_post",
+                          "type": "string",
+                          "enum": [
+                            "client_secret_basic",
+                            "client_secret_post",
+                            "none"
+                          ]
+                        },
                         "displayName": {
                           "type": "string",
                           "minLength": 1,
@@ -15683,6 +15816,7 @@
                         }
                       },
                       "required": [
+                        "clientAuthentication",
                         "displayName",
                         "authorizeEndpoint",
                         "tokenEndpoint",
@@ -21713,6 +21847,7 @@
                         "clientId",
                         "authorizeEndpoint",
                         "tokenEndpoint",
+                        "clientAuthentication",
                         "requestedScopes",
                         "apiOrigins",
                         "tokenPlacement"

@@ -195,6 +195,12 @@ export function ProviderFormPage() {
     setTouched((t) => ({ ...t, [field]: true }));
 
   const errors = fieldErrors(values, mode);
+  if (
+    seed?.clientAuthentication === "none" &&
+    values.clientAuthentication !== "none" &&
+    !values.clientSecret
+  )
+    errors.clientSecret = "a client secret is required";
   const showField = (field: keyof ProviderFormValues) =>
     submitAttempted || touched[field] ? errors[field] : undefined;
 
@@ -204,7 +210,10 @@ export function ProviderFormPage() {
     values.tokenEndpoint.trim() === "" ||
     values.apiOrigins.length === 0 ||
     (mode === "create" &&
-      (values.ref.trim() === "" || values.env === "" || !values.clientId || !values.clientSecret));
+      (values.ref.trim() === "" ||
+        values.env === "" ||
+        !values.clientId ||
+        (values.clientAuthentication !== "none" && !values.clientSecret)));
 
   const clearOutcomeState = () => {
     setStale(false);
@@ -273,7 +282,7 @@ export function ProviderFormPage() {
     setSubmitAttempted(true);
     setAlert(null);
     clearOutcomeState();
-    if (!isFormValid(fieldErrors(values, mode))) {
+    if (!isFormValid(errors)) {
       // Submission-time alert — assertive, once, on the summary; the inline
       // field errors stay polite.
       setAlert("Fix the highlighted fields before saving.");
@@ -762,21 +771,38 @@ function ProviderFormFields({
             size="xs"
             autoComplete="off"
           />
-          <PasswordInput
-            label="Client secret"
-            description={
-              editing
-                ? "leave blank to keep the existing secret — a new value rotates it without invalidating connections"
-                : "stored sealed, never shown again"
-            }
-            value={values.clientSecret}
-            onChange={(e) => patch({ clientSecret: e.currentTarget.value })}
-            onBlur={() => markTouched("clientSecret")}
-            error={showField("clientSecret")}
-            required={!editing}
-            size="xs"
-            autoComplete="new-password"
+          <Select
+            label="Client authentication"
+            value={values.clientAuthentication}
+            data={[
+              { value: "client_secret_post", label: "Client secret in request body" },
+              { value: "client_secret_basic", label: "HTTP Basic" },
+              { value: "none", label: "None (public client)" },
+            ]}
+            allowDeselect={false}
+            onChange={(value) => {
+              if (value === "none") patch({ clientAuthentication: value, clientSecret: "" });
+              if (value === "client_secret_post" || value === "client_secret_basic")
+                patch({ clientAuthentication: value });
+            }}
           />
+          {values.clientAuthentication !== "none" && (
+            <PasswordInput
+              label="Client secret"
+              description={
+                editing
+                  ? "leave blank to keep the existing secret — a new value rotates it without invalidating connections"
+                  : "stored sealed, never shown again"
+              }
+              value={values.clientSecret}
+              onChange={(e) => patch({ clientSecret: e.currentTarget.value })}
+              onBlur={() => markTouched("clientSecret")}
+              error={showField("clientSecret")}
+              required={!editing}
+              size="xs"
+              autoComplete="new-password"
+            />
+          )}
         </Group>
 
         <TagsInput

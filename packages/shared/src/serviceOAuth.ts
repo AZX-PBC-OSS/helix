@@ -1,5 +1,11 @@
 import { z } from "zod";
 
+export const ClientAuthenticationSchema = z.enum([
+  "client_secret_basic",
+  "client_secret_post",
+  "none",
+]);
+
 export const SERVICE_ACCOUNT_WARNING =
   "Requests through this connection use the configured service account's permissions. " +
   "The external API does not apply each app user's individual permissions. " +
@@ -17,7 +23,7 @@ export const ServiceOAuthRecipeSchema = z
         return u.protocol === "https:" && !u.username && !u.password && !u.hash && !u.search;
       }, "token endpoint must be HTTPS without credentials, query, or fragment"),
     grantType: z.enum(["client_credentials", "password"]),
-    clientAuthentication: z.enum(["client_secret_basic", "client_secret_post", "none"]),
+    clientAuthentication: ClientAuthenticationSchema,
     scopes: z
       .array(
         z

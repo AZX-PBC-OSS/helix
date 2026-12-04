@@ -44,7 +44,8 @@ interface ProviderRow {
   tokenPlacement: unknown;
   env: string;
   clientIdMaterial: string;
-  clientSecretMaterial: string;
+  clientAuthentication: string;
+  clientSecretMaterial: string | null;
   revision: number;
   createdAt: Date;
   updatedAt: Date;
@@ -86,6 +87,11 @@ function sensitiveDelta(
   body: ProviderUpdateRequest,
 ): SensitiveProviderField[] {
   const delta: SensitiveProviderField[] = [];
+  if (
+    body.clientAuthentication !== undefined &&
+    stored.clientAuthentication !== body.clientAuthentication
+  )
+    delta.push("clientAuthentication");
   if (body.clientId !== undefined) delta.push("clientId");
   if (stored.authorizeEndpoint !== body.authorizeEndpoint) delta.push("authorizeEndpoint");
   if (stored.tokenEndpoint !== body.tokenEndpoint) delta.push("tokenEndpoint");
@@ -127,6 +133,7 @@ function importUpdateRequest(
     requestedScopes: provider.requestedScopes,
     apiOrigins: provider.apiOrigins,
     tokenPlacement: provider.tokenPlacement,
+    clientAuthentication: provider.clientAuthentication,
     revision,
     ...extra,
   };
@@ -144,6 +151,13 @@ function previewDiff(
   imported: ProviderConfig,
 ): z.output<typeof ProviderImportPreviewDiffEntrySchema>[] {
   const diff: z.output<typeof ProviderImportPreviewDiffEntrySchema>[] = [];
+  if (stored.clientAuthentication !== imported.clientAuthentication) {
+    diff.push({
+      field: "clientAuthentication",
+      current: stored.clientAuthentication,
+      imported: imported.clientAuthentication,
+    });
+  }
   if (stored.displayName !== imported.displayName) {
     diff.push({
       field: "displayName",
@@ -414,6 +428,7 @@ export async function providerRoutes(app: FastifyInstance): Promise<void> {
       requestedScopes: row.requestedScopes,
       apiOrigins: row.apiOrigins,
       tokenPlacement: row.tokenPlacement,
+      clientAuthentication: row.clientAuthentication,
       env: row.env === "dev" ? "dev" : "prod",
       revision: row.revision,
       createdAt: row.createdAt.toISOString(),
@@ -440,6 +455,7 @@ export async function providerRoutes(app: FastifyInstance): Promise<void> {
         requestedScopes: row.requestedScopes,
         apiOrigins: row.apiOrigins,
         tokenPlacement: row.tokenPlacement,
+        clientAuthentication: row.clientAuthentication,
       },
     });
     if (!parsed.success) {
@@ -530,6 +546,19 @@ export async function providerRoutes(app: FastifyInstance): Promise<void> {
    * maps the ref+env uniqueness violation, naming the conflict
    * (the duplicate class).
    */
+  function validateCredential(method: string, secret: string | undefined, hasSecret = false) {
+    if (method === "none" ? secret !== undefined : secret === undefined && !hasSecret) {
+      throw new AppError(
+        "validation_failed",
+        method === "none"
+          ? "Public clients must omit the client secret"
+          : "Confidential clients require a client secret",
+        undefined,
+        422,
+      );
+    }
+  }
+
   const sealAndCreateProvider = async (
     actor: Actor,
     body: ProviderCreateRequest,
@@ -537,10 +566,13 @@ export async function providerRoutes(app: FastifyInstance): Promise<void> {
     // seal() writes to the vault before the row exists — same window as the
     // secrets routes, so anything that stops the row landing releases both
     // materials (no path strands an unreferenced vault entry).
+    validateCredential(body.clientAuthentication, body.clientSecret);
     const clientIdMaterial = await store().seal(body.clientId);
-    const clientSecretMaterial = await store().seal(body.clientSecret);
+    let clientSecretMaterial: string | null = null;
     let row: ProviderRow;
     try {
+      if (body.clientSecret !== undefined)
+        clientSecretMaterial = await store().seal(body.clientSecret);
       row = await app.prisma.connectionProvider.create({
         data: {
           ref: body.ref,
@@ -553,6 +585,7 @@ export async function providerRoutes(app: FastifyInstance): Promise<void> {
           tokenPlacement: body.tokenPlacement,
           env: body.env,
           clientIdMaterial,
+          clientAuthentication: body.clientAuthentication,
           clientSecretMaterial,
         },
       });
@@ -560,7 +593,9 @@ export async function providerRoutes(app: FastifyInstance): Promise<void> {
       await releaseAll(
         [
           { material: clientIdMaterial, field: "clientId" },
-          { material: clientSecretMaterial, field: "clientSecret" },
+          ...(clientSecretMaterial === null
+            ? []
+            : [{ material: clientSecretMaterial, field: "clientSecret" as const }]),
         ],
         { actor: actor.sub, ref: body.ref, env: body.env, reason: "create-rollback" },
       );
@@ -633,6 +668,9 @@ export async function providerRoutes(app: FastifyInstance): Promise<void> {
     },
   ): Promise<ProviderMetadata> => {
     const stored = parseStoredRow(row);
+    const method = body.clientAuthentication ?? stored.clientAuthentication;
+    validateCredential(method, body.clientSecret, stored.clientSecretMaterial !== null);
+    const clearSecret = method === "none" && stored.clientSecretMaterial !== null;
     const delta = sensitiveDelta(stored, body);
 
     // The acknowledgement gate, BEFORE any custody work: a sensitive delta
@@ -662,8 +700,21 @@ export async function providerRoutes(app: FastifyInstance): Promise<void> {
     // write) happens OUTSIDE the transaction below — the all-or-nothing
     // boundary never spans the vault.
     const clientIdMaterial = body.clientId === undefined ? null : await store().seal(body.clientId);
-    const clientSecretMaterial =
-      body.clientSecret === undefined ? null : await store().seal(body.clientSecret);
+    const clientSecretMaterial = await (async () => {
+      try {
+        return body.clientSecret === undefined ? null : await store().seal(body.clientSecret);
+      } catch (error) {
+        if (clientIdMaterial !== null)
+          await release(clientIdMaterial, {
+            actor: actor.sub,
+            ref: row.ref,
+            env: row.env,
+            field: "clientId",
+            reason: "edit-rollback",
+          });
+        throw error;
+      }
+    })();
     const supplied: CredentialRelease[] = [
       ...(clientIdMaterial !== null
         ? [{ material: clientIdMaterial, field: "clientId" as const }]
@@ -693,7 +744,7 @@ export async function providerRoutes(app: FastifyInstance): Promise<void> {
             id: row.id,
             revision: body.revision,
             ...(clientIdMaterial !== null ? { clientIdMaterial: row.clientIdMaterial } : {}),
-            ...(clientSecretMaterial !== null
+            ...(clientSecretMaterial !== null || clearSecret
               ? { clientSecretMaterial: row.clientSecretMaterial }
               : {}),
           },
@@ -705,7 +756,8 @@ export async function providerRoutes(app: FastifyInstance): Promise<void> {
             apiOrigins: body.apiOrigins,
             tokenPlacement: body.tokenPlacement,
             ...(clientIdMaterial !== null ? { clientIdMaterial } : {}),
-            ...(clientSecretMaterial !== null ? { clientSecretMaterial } : {}),
+            clientAuthentication: method,
+            ...(clientSecretMaterial !== null || clearSecret ? { clientSecretMaterial } : {}),
             // Only a sensitive mutation advances the revision —
             // the bump IS the binding block:
             // isProviderBindingEffective turns false for every stamp filed
@@ -756,7 +808,7 @@ export async function providerRoutes(app: FastifyInstance): Promise<void> {
         reason: "rotate",
       });
     }
-    if (secretRotated) {
+    if ((secretRotated || clearSecret) && row.clientSecretMaterial !== null) {
       await release(row.clientSecretMaterial, {
         actor: actor.sub,
         ref: row.ref,
@@ -987,7 +1039,9 @@ export async function providerRoutes(app: FastifyInstance): Promise<void> {
     await releaseAll(
       [
         { material: row.clientIdMaterial, field: "clientId" },
-        { material: row.clientSecretMaterial, field: "clientSecret" },
+        ...(row.clientSecretMaterial === null
+          ? []
+          : [{ material: row.clientSecretMaterial, field: "clientSecret" as const }]),
       ],
       { actor: actor.sub, ref: row.ref, env: row.env, reason: "delete" },
     );

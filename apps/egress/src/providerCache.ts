@@ -100,7 +100,8 @@ export interface ProviderRow {
   tokenPlacement: unknown;
   env: string;
   clientIdMaterial: string;
-  clientSecretMaterial: string;
+  clientAuthentication: string;
+  clientSecretMaterial: string | null;
   revision: number;
   /** pg hands `timestamp` columns back as `Date`; the schema wants ISO text. */
   createdAt: unknown;
@@ -112,7 +113,7 @@ export interface ProviderRow {
 const PROVIDERS_SQL = `
   SELECT id, ref, kind, "displayName", "authorizeEndpoint", "tokenEndpoint",
          "requestedScopes", "apiOrigins", "tokenPlacement", env,
-         "clientIdMaterial", "clientSecretMaterial", revision, "createdAt", "updatedAt"
+         "clientIdMaterial", "clientAuthentication", "clientSecretMaterial", revision, "createdAt", "updatedAt"
   FROM connection_providers
 `;
 

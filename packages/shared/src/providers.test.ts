@@ -49,6 +49,7 @@ const ROW: ConnectionProvider = {
   apiOrigins: ["https://app.asana.com"],
   tokenPlacement: { kind: "header", name: "x-api-key" },
   clientIdMaterial: CLIENT_ID_MATERIAL,
+  clientAuthentication: "client_secret_post",
   clientSecretMaterial: CLIENT_SECRET_MATERIAL,
   createdAt: "2026-09-25T00:00:00.000Z",
   updatedAt: "2026-09-25T00:00:00.000Z",
@@ -358,6 +359,7 @@ describe("ProviderCreateRequestSchema", () => {
       requestedScopes: ["default", "projects:read"],
       apiOrigins: ["https://app.asana.com"],
       tokenPlacement: { kind: "header-bearer" },
+      clientAuthentication: "client_secret_post",
       clientId: "1200000000000001",
       clientSecret: "a1b2c3d4e5f6g7h8i9j0",
     });
@@ -957,6 +959,7 @@ describe("ProviderMetadataSchema", () => {
     expect(keys).toEqual([
       "apiOrigins",
       "authorizeEndpoint",
+      "clientAuthentication",
       "createdAt",
       "displayName",
       "env",
@@ -1012,6 +1015,7 @@ describe("ProviderConfigSchema", () => {
     expect(Object.keys(config).sort()).toEqual([
       "apiOrigins",
       "authorizeEndpoint",
+      "clientAuthentication",
       "displayName",
       "kind",
       "ref",
@@ -1086,6 +1090,7 @@ describe("ProviderExportDocumentSchema", () => {
     expect(Object.keys(serialized.provider).sort()).toEqual([
       "apiOrigins",
       "authorizeEndpoint",
+      "clientAuthentication",
       "displayName",
       "kind",
       "ref",
@@ -1240,10 +1245,11 @@ describe("SENSITIVE_PROVIDER_FIELDS", () => {
   // Criterion 6, stated once: client identity, endpoints, destinations,
   // permissions, and placement are sensitive; display name and secret rotation
   // are not. Both halves are pinned — the positive list and the exclusions.
-  it("is exactly the six sensitive fields", () => {
+  it("is exactly the seven sensitive fields", () => {
     expect([...SENSITIVE_PROVIDER_FIELDS].sort()).toEqual([
       "apiOrigins",
       "authorizeEndpoint",
+      "clientAuthentication",
       "clientId",
       "requestedScopes",
       "tokenEndpoint",
@@ -1264,6 +1270,7 @@ describe("SENSITIVE_PROVIDER_FIELDS", () => {
         tokenPlacement: { kind: "header-bearer" },
         clientId: "1200000000000001",
         clientSecret: "a1b2c3d4e5f6g7h8i9j0",
+        clientAuthentication: "client_secret_post",
         revision: 1,
       }),
     );
@@ -1282,4 +1289,12 @@ describe("SENSITIVE_PROVIDER_FIELDS", () => {
       expect(rowKeys, field).toContain(field);
     }
   });
+});
+
+it("allows public provider creation only without a client secret", () => {
+  const body = { ...withoutKeys(CREATE_BODY, "clientSecret"), clientAuthentication: "none" };
+  expect(ProviderCreateRequestSchema.safeParse(body).success).toBe(true);
+  expect(
+    ProviderCreateRequestSchema.safeParse({ ...body, clientSecret: "placeholder" }).success,
+  ).toBe(false);
 });

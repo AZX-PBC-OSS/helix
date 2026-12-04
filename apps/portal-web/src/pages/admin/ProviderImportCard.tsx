@@ -297,18 +297,25 @@ export function ProviderImportCard({
     if (picked?.phase !== "ready" || importApply.isPending || notConfirmed) return;
     setSubmitAttempted(true);
     setAlert(null);
+    const publicClient = picked.document.provider.clientAuthentication === "none";
     if (mode === "create") {
       // Client-side credential gate: credentials are never imported, so create
       // mode has no document to fall back on. The server re-runs this rule.
-      if (env === "" || clientId === "" || clientSecret === "") {
+      if (env === "" || clientId === "" || (!publicClient && clientSecret === "")) {
         setAlert(
-          "A new provider needs an environment and both credentials — they are never imported. Enter them and apply again.",
+          "A new provider needs an environment and the required credentials — they are never imported. Enter them and apply again.",
         );
         return;
       }
       if (!createPreview || createPreview.collision) return;
       importApply.mutate(
-        { mode: "create", document: picked.document, env, clientId, clientSecret },
+        {
+          mode: "create",
+          document: picked.document,
+          env,
+          clientId,
+          ...(!publicClient ? { clientSecret } : {}),
+        },
         { onSuccess: onApplied, onError: onApplyError },
       );
       return;
@@ -320,6 +327,14 @@ export function ProviderImportCard({
         );
         return;
       }
+      if (
+        !publicClient &&
+        providers.find((p) => p.id === targetId)?.clientAuthentication === "none" &&
+        !replaceSecret
+      ) {
+        setAlert("Enter a client secret to switch to confidential authentication.");
+        return;
+      }
       const sensitive = updatePreview.sensitiveFields.length > 0;
       importApply.mutate(
         {
@@ -327,7 +342,7 @@ export function ProviderImportCard({
           document: picked.document,
           targetId,
           revision: updatePreview.target.revision,
-          ...(replaceSecret !== "" ? { clientSecret: replaceSecret } : {}),
+          ...(!publicClient && replaceSecret !== "" ? { clientSecret: replaceSecret } : {}),
           ...(sensitive ? { confirmInvalidation: true } : {}),
         },
         { onSuccess: onApplied, onError: onApplyError },
@@ -465,15 +480,17 @@ export function ProviderImportCard({
                       autoComplete="off"
                       size="xs"
                     />
-                    <PasswordInput
-                      label="Client secret"
-                      description="stored sealed, never shown again"
-                      value={clientSecret}
-                      onChange={(e) => setClientSecret(e.currentTarget.value)}
-                      error={credentialError(clientSecret, "secret")}
-                      autoComplete="new-password"
-                      size="xs"
-                    />
+                    {picked.document.provider.clientAuthentication !== "none" && (
+                      <PasswordInput
+                        label="Client secret"
+                        description="stored sealed, never shown again"
+                        value={clientSecret}
+                        onChange={(e) => setClientSecret(e.currentTarget.value)}
+                        error={credentialError(clientSecret, "secret")}
+                        autoComplete="new-password"
+                        size="xs"
+                      />
+                    )}
                   </Group>
                   {createPreview && !createPreview.collision && (
                     <Text fz={12.5} c="dark.2">
@@ -540,14 +557,16 @@ export function ProviderImportCard({
                       )}
                     </Stack>
                   )}
-                  <PasswordInput
-                    label="Replace client secret"
-                    description="leave blank to keep the target's existing credential"
-                    value={replaceSecret}
-                    onChange={(e) => setReplaceSecret(e.currentTarget.value)}
-                    autoComplete="new-password"
-                    size="xs"
-                  />
+                  {picked.document.provider.clientAuthentication !== "none" && (
+                    <PasswordInput
+                      label="Replace client secret"
+                      description="leave blank to keep the target's existing credential"
+                      value={replaceSecret}
+                      onChange={(e) => setReplaceSecret(e.currentTarget.value)}
+                      autoComplete="new-password"
+                      size="xs"
+                    />
+                  )}
                 </Stack>
               )}
             </Stack>

@@ -136,7 +136,8 @@ function parseProviderRow(row: {
   tokenPlacement: unknown;
   env: string;
   clientIdMaterial: string;
-  clientSecretMaterial: string;
+  clientAuthentication: string;
+  clientSecretMaterial: string | null;
   revision: number;
   createdAt: Date;
   updatedAt: Date;

@@ -234,6 +234,7 @@ describe("GET /api/v1/providers/:id/export", () => {
     expect(Object.keys(body.provider).sort()).toEqual([
       "apiOrigins",
       "authorizeEndpoint",
+      "clientAuthentication",
       "displayName",
       "kind",
       "ref",
@@ -574,6 +575,36 @@ describe("POST /api/v1/providers/import — update mode", () => {
     expect(res.statusCode).toBe(422);
     const after = await prisma.connectionProvider.findUniqueOrThrow({ where: { id: meta.id } });
     expect(after).toEqual(before);
+  });
+
+  it("requires confirmation to switch to a public client and exports the resulting method", async () => {
+    const meta = await createProvider();
+    const document = await exportDocument(meta);
+    const update = {
+      mode: "update",
+      document: { ...document, provider: { ...document.provider, clientAuthentication: "none" } },
+      targetId: meta.id,
+      revision: meta.revision,
+    };
+    expect((await importOf(update)).statusCode).toBe(409);
+    const result = await importOf({ ...update, confirmInvalidation: true });
+    expect(result.statusCode).toBe(200);
+    expect(result.json().provider.revision).toBe(meta.revision + 1);
+    const row = await prisma.connectionProvider.findUniqueOrThrow({ where: { id: meta.id } });
+    expect(row.clientSecretMaterial).toBeNull();
+    const exported = await exportDocument(meta);
+    expect(exported.provider.clientAuthentication).toBe("none");
+
+    const ref = randomProviderRef();
+    createdRefs.push(ref);
+    const created = await importOf({
+      mode: "create",
+      document: { ...exported, provider: { ...exported.provider, ref } },
+      env: "dev",
+      clientId: CLIENT_ID,
+    });
+    expect(created.statusCode).toBe(201);
+    createdProviderIds.push(created.json().provider.id);
   });
 
   it("preserves existing credentials unless explicitly replaced — blank keeps", async () => {

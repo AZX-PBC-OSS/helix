@@ -32,6 +32,7 @@ export interface ProviderFormValues {
   /** Edit semantics: blank keeps the stored credential; a value is a new identity/rotation. */
   clientId: string;
   clientSecret: string;
+  clientAuthentication: ProviderMetadata["clientAuthentication"];
   requestedScopes: string[];
   apiOrigins: string[];
   placementKind: TokenPlacement["kind"];
@@ -46,6 +47,7 @@ export const EMPTY_PROVIDER_FORM: ProviderFormValues = {
   tokenEndpoint: "",
   clientId: "",
   clientSecret: "",
+  clientAuthentication: "client_secret_post",
   requestedScopes: [],
   apiOrigins: [],
   placementKind: "header-bearer",
@@ -57,6 +59,7 @@ export function formValuesFromMetadata(m: ProviderMetadata): ProviderFormValues 
   return {
     ...EMPTY_PROVIDER_FORM,
     ref: m.ref,
+    clientAuthentication: m.clientAuthentication ?? "client_secret_post",
     displayName: m.displayName,
     env: m.env,
     authorizeEndpoint: m.authorizeEndpoint,
@@ -76,6 +79,7 @@ export const PROVIDER_FIELD_LABELS: Record<string, string> = {
   tokenEndpoint: "Token endpoint",
   clientId: "Client ID",
   clientSecret: "Client secret",
+  clientAuthentication: "Client authentication",
   requestedScopes: "Requested permissions",
   apiOrigins: "API destinations",
   tokenPlacement: "Token placement",
@@ -132,7 +136,8 @@ export function fieldErrors(
   }
   if (mode === "create") {
     if (!values.clientId) errors.clientId = "a client ID is required";
-    if (!values.clientSecret) errors.clientSecret = "a client secret is required";
+    if (values.clientAuthentication !== "none" && !values.clientSecret)
+      errors.clientSecret = "a client secret is required";
   }
   return errors;
 }
@@ -171,6 +176,8 @@ export function sensitiveDeltaFromForm(
   values: ProviderFormValues,
 ): SensitiveProviderField[] {
   const delta: SensitiveProviderField[] = [];
+  if ((seed.clientAuthentication ?? "client_secret_post") !== values.clientAuthentication)
+    delta.push("clientAuthentication");
   if (values.clientId.trim() !== "") delta.push("clientId");
   if (seed.authorizeEndpoint !== values.authorizeEndpoint.trim()) delta.push("authorizeEndpoint");
   if (seed.tokenEndpoint !== values.tokenEndpoint.trim()) delta.push("tokenEndpoint");
@@ -194,7 +201,8 @@ export function buildCreateBody(values: ProviderFormValues): ProviderCreateReque
     authorizeEndpoint: values.authorizeEndpoint.trim(),
     tokenEndpoint: values.tokenEndpoint.trim(),
     clientId: values.clientId,
-    clientSecret: values.clientSecret,
+    clientAuthentication: values.clientAuthentication,
+    ...(values.clientAuthentication !== "none" ? { clientSecret: values.clientSecret } : {}),
     requestedScopes: values.requestedScopes,
     apiOrigins: canonicalOrigins(values.apiOrigins),
     tokenPlacement: placementFromForm(values),
@@ -218,6 +226,7 @@ export function buildUpdateBody(
     apiOrigins: canonicalOrigins(values.apiOrigins),
     tokenPlacement: placementFromForm(values),
     revision: seed.revision,
+    clientAuthentication: values.clientAuthentication,
     ...(values.clientId.trim() !== "" ? { clientId: values.clientId.trim() } : {}),
     ...(values.clientSecret !== "" ? { clientSecret: values.clientSecret } : {}),
   };
@@ -241,6 +250,12 @@ export function diffLines(seed: ProviderMetadata, values: ProviderFormValues): P
   const add = (field: string, current: string, proposed: string) =>
     lines.push({ field, label: PROVIDER_FIELD_LABELS[field] ?? field, current, proposed });
 
+  if ((seed.clientAuthentication ?? "client_secret_post") !== values.clientAuthentication)
+    add(
+      "clientAuthentication",
+      seed.clientAuthentication ?? "client_secret_post",
+      values.clientAuthentication,
+    );
   if (seed.displayName !== values.displayName.trim()) {
     add("displayName", seed.displayName, values.displayName.trim());
   }

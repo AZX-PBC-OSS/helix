@@ -1,4 +1,11 @@
-import { Configuration, allowInsecureRequests, customFetch as CUSTOM_FETCH } from "openid-client";
+import {
+  ClientSecretBasic,
+  ClientSecretPost,
+  None,
+  Configuration,
+  allowInsecureRequests,
+  customFetch as CUSTOM_FETCH,
+} from "openid-client";
 import type { Agent } from "undici";
 import type { ConnectionProvider } from "@azx-pbc/shared";
 import type { SecretStore } from "@azx-pbc/secret-store";
@@ -20,7 +27,15 @@ export async function buildDelegatedClientConfiguration(
   // Unsealed in-memory only, and only for this call — the row holds sealed
   // material and nothing writes it back.
   const clientId = await credentialStore.open(provider.clientIdMaterial);
-  const clientSecret = await credentialStore.open(provider.clientSecretMaterial);
+  let authentication = None();
+  if (provider.clientAuthentication !== "none") {
+    if (!provider.clientSecretMaterial) throw new Error("Missing provider client secret");
+    const secret = await credentialStore.open(provider.clientSecretMaterial);
+    authentication =
+      provider.clientAuthentication === "client_secret_basic"
+        ? ClientSecretBasic(secret)
+        : ClientSecretPost(secret);
+  }
   const config = new Configuration(
     {
       issuer: new URL(provider.tokenEndpoint).origin,
@@ -28,7 +43,8 @@ export async function buildDelegatedClientConfiguration(
       token_endpoint: provider.tokenEndpoint,
     },
     clientId,
-    clientSecret,
+    undefined,
+    authentication,
   );
   // Version-verified against the pinned lockfile (6.8.4): `timeout` defaults
   // to undefined and NO AbortSignal is applied to the token request — the

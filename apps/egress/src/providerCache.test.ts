@@ -24,6 +24,7 @@ function providerRow(over: Partial<ProviderRow> = {}): ProviderRow {
     tokenPlacement: { kind: "header-bearer" },
     env: "prod",
     clientIdMaterial: "sealed-client-id",
+    clientAuthentication: "client_secret_post",
     clientSecretMaterial: "sealed-client-secret",
     revision: 1,
     // pg hands timestamp columns back as Date objects.

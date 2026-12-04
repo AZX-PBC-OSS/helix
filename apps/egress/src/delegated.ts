@@ -427,7 +427,7 @@ export class DelegatedResolver {
       const { rows } = await this.#pool.query<Record<string, unknown>>(
         `SELECT id, ref, kind, "displayName", "authorizeEndpoint", "tokenEndpoint",
               "requestedScopes", "apiOrigins", "tokenPlacement", env,
-              "clientIdMaterial", "clientSecretMaterial", revision, "createdAt", "updatedAt"
+              "clientIdMaterial", "clientAuthentication", "clientSecretMaterial", revision, "createdAt", "updatedAt"
          FROM connection_providers WHERE ref = $1 AND env = $2`,
         [ref, env],
       );
