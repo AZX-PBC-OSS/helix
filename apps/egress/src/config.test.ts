@@ -15,6 +15,28 @@ const ENV = {
 };
 
 describe("loadConfig", () => {
+  it("pins the two operator-selected origins even when both routes share one key", () => {
+    const config = loadConfig({
+      ...ENV,
+      EDGE_LLM_ENDPOINT: "https://VENDOR.example:443/",
+      EDGE_LLM_OPENAI_ENDPOINT: "https://vendor.example:9443",
+      EDGE_LLM_ANTHROPIC_CONNECTION: "shared",
+      EDGE_LLM_OPENAI_CONNECTION: "shared",
+    });
+    expect(config.llmDestinations).toEqual([
+      { connection: "shared", origin: "https://vendor.example" },
+      { connection: "shared", origin: "https://vendor.example:9443" },
+    ]);
+    for (const endpoint of [
+      "https://vendor.example/private",
+      "http://vendor.example",
+      "https://name@vendor.example",
+    ]) {
+      expect(() => loadConfig({ ...ENV, EDGE_LLM_ENDPOINT: endpoint })).toThrow(
+        /EDGE_LLM_ENDPOINT/,
+      );
+    }
+  });
   it("defaults both dev seams off", () => {
     const config = loadConfig(ENV);
     expect(config.allowPrivate).toBe(false);

@@ -56,6 +56,9 @@ BEGIN
     REVOKE ALL ON service_oauth_tokens, service_oauth_retirements FROM helix_portal;
     GRANT SELECT ("secretId", status, "expiresAt", "retryAfter") ON service_oauth_tokens TO helix_portal;
   END IF;
+  IF to_regclass('public.credential_destination_cutover') IS NOT NULL THEN
+    REVOKE INSERT, UPDATE ON credential_destination_cutover FROM helix_portal;
+  END IF;
 END $$;
 
 -- helix_edge: NO blanket grant, NO default privileges. Every table is

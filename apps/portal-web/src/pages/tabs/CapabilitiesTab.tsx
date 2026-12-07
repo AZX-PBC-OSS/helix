@@ -336,6 +336,10 @@ export function CapabilitiesTab({ app }: { app: App }) {
     return JSON.stringify(draft) !== JSON.stringify(toDraft(manifest.data.capabilities));
   }, [draft, manifest.data]);
 
+  const needsApproval = manifest.data?.secretBindings?.some(
+    (binding) => !binding.effective && !binding.missing && !binding.pending,
+  );
+
   // The provider catalogue (GET /api/v1/capabilities at runtime — no
   // build-time provider config), grouped by reference: the raw rows are
   // env-pinned and a ref may exist in both tiers, so one option per ref is
@@ -782,7 +786,11 @@ export function CapabilitiesTab({ app }: { app: App }) {
                       {staleBinding && !staleBinding.effective && (
                         <div>
                           <ToneBadge tone="warn" icon="alert">
-                            Reapproval needed — save the manifest to resubmit this binding
+                            {"missing" in staleBinding && staleBinding.missing
+                              ? "Create the connection secret or grant it to this app"
+                              : "pending" in staleBinding && staleBinding.pending
+                                ? "Awaiting admin approval"
+                                : "Reapproval needed — save the manifest to resubmit this binding"}
                           </ToneBadge>
                         </div>
                       )}
@@ -953,7 +961,7 @@ export function CapabilitiesTab({ app }: { app: App }) {
                 fullWidth
                 mt={14}
                 disabled={
-                  !dirty ||
+                  (!dirty && !needsApproval) ||
                   capMissing ||
                   scopeInvalid ||
                   prefixInvalid ||
@@ -963,7 +971,11 @@ export function CapabilitiesTab({ app }: { app: App }) {
                 loading={setManifest.isPending}
                 leftSection={<Icon name="check" size={14} />}
                 onClick={() =>
-                  setManifest.mutate({ slug: app.slug, capabilities: fromDraft(draft) })
+                  setManifest.mutate({
+                    slug: app.slug,
+                    capabilities:
+                      !dirty && manifest.data ? manifest.data.capabilities : fromDraft(draft),
+                  })
                 }
               >
                 {capMissing
@@ -976,7 +988,7 @@ export function CapabilitiesTab({ app }: { app: App }) {
                         ? "Set a write budget to save"
                         : bindingInvalid
                           ? "Fix the origin binding to save"
-                          : dirty
+                          : dirty || needsApproval
                             ? "Save manifest"
                             : "Saved"}
               </Button>

@@ -1,7 +1,12 @@
-import { secretBindingStatuses } from "./secretBindings.js";
+import {
+  secretBindingStatuses,
+  hasPendingSecretDelta,
+  pendingSecretRequests,
+} from "./secretBindings.js";
 import { z } from "zod";
 import {
   DeltaSchema,
+  fetchOriginKey,
   isProviderBindingEffective,
   parseFetchOriginKey,
   type AppManifest,
@@ -70,9 +75,23 @@ export async function manifestWithBindings(
   // Omitted when the manifest declares no provider binding, so every
   // binding-free manifest response keeps its exact original shape.
   const secretBindings = await secretBindingStatuses(prisma, appId, manifest.capabilities);
+  const pending = secretBindings.some((b) => !b.missing && !b.effective)
+    ? await pendingSecretRequests(prisma, appId, manifest.capabilities, manifest.visibility)
+    : [];
   return {
     ...manifest,
-    ...(secretBindings.length ? { secretBindings } : {}),
+    ...(secretBindings.length
+      ? {
+          secretBindings: secretBindings.map(({ stamps, ...binding }) => {
+            const path = `fetch.origins[+${fetchOriginKey({ origin: binding.origin, connection: binding.name })}]`;
+            const request =
+              !binding.effective &&
+              !binding.missing &&
+              pending.find((r) => hasPendingSecretDelta(r, path, stamps));
+            return { ...binding, ...(request ? { pending: request.id } : {}) };
+          }),
+        }
+      : {}),
     ...(bindings.length > 0 ? { providerBindings: bindings } : {}),
   };
 }

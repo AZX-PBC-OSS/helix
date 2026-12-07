@@ -13,6 +13,7 @@
     "./jobsSigning": "./src/jobsSigning.ts",
     "./jobsSigningVectors": "./src/jobsSigningVectors.ts",
     "./lifecycle": "./src/lifecycle.ts",
+    "./llmDestinations": "./src/llmDestinations.ts",
     "./logging": "./src/logging.ts",
     "./mime": "./src/mime.ts",
     "./telemetry": "./src/telemetry.ts",

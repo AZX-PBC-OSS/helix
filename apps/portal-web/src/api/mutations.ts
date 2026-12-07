@@ -325,6 +325,7 @@ export function useUploadVersion() {
 
 function invalidateSecrets(queryClient: ReturnType<typeof useQueryClient>, slug: string) {
   void queryClient.invalidateQueries({ queryKey: ["apps", slug, "secrets"] });
+  void queryClient.invalidateQueries({ queryKey: ["apps", slug, "manifest"] });
 }
 
 /** Create an app-scoped connection secret. */
@@ -561,7 +562,13 @@ export function useDeleteGlobalSecret() {
   return useMutation({
     mutationFn: ({ id }: { id: string }) =>
       requestVoid(`/api/v1/secrets/${encodeURIComponent(id)}`, { method: "DELETE" }),
-    onSuccess: () => invalidateGlobalSecrets(queryClient),
+    onSuccess: () => {
+      invalidateGlobalSecrets(queryClient);
+      void queryClient.invalidateQueries({
+        queryKey: ["apps"],
+        predicate: (q) => q.queryKey[2] === "manifest",
+      });
+    },
   });
 }
 
@@ -573,7 +580,10 @@ export function useGrantSecret() {
         method: "POST",
         body: { appSlug },
       }),
-    onSuccess: () => invalidateGlobalSecrets(queryClient),
+    onSuccess: (_result, { appSlug }) => {
+      invalidateGlobalSecrets(queryClient);
+      void queryClient.invalidateQueries({ queryKey: ["apps", appSlug, "manifest"] });
+    },
   });
 }
 
@@ -585,7 +595,10 @@ export function useRevokeSecret() {
         `/api/v1/secrets/${encodeURIComponent(id)}/grants/${encodeURIComponent(appSlug)}`,
         { method: "DELETE" },
       ),
-    onSuccess: () => invalidateGlobalSecrets(queryClient),
+    onSuccess: (_result, { appSlug }) => {
+      invalidateGlobalSecrets(queryClient);
+      void queryClient.invalidateQueries({ queryKey: ["apps", appSlug, "manifest"] });
+    },
   });
 }
 

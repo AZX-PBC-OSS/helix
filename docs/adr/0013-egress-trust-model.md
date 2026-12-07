@@ -72,3 +72,19 @@ No database migration is needed.
 **Per-action authorization on the `llm` path is not built, and is narrower than it was written.** `apps/egress/src/secrets.ts` gates scope by the instruction's capability: `llm` resolves a `platform` secret by name and `fetch` provably cannot reach `platform` scope at all, so the "an app injects the platform vendor key via a manifest binding" case is closed by construction rather than by a per-action check. What remains open is a genuine per-action allowlist for platform-scoped calls — which is the same machinery as [ADR-0031](0031-connection-providers-delegated-auth.md) decision 12, and should be built once rather than twice.
 
 Step 3 (asymmetric signing) remains open as described above, and the open question above still needs sign-off.
+
+## Credential destination authorization (December 2026)
+
+The portal approves each fetch destination against the resolved secret ID, app
+and environment. Egress checks that approval and current ownership or global
+grant in one database snapshot before opening the secret. Sharing one secret
+across apps creates independent approvals. Rotation preserves identity.
+
+For LLM credentials, operator configuration supplies the exact connection and
+origin pairs. Egress checks those pairs before both stored-key resolution and
+managed-identity acquisition. A compromised signer can still impersonate an app,
+invoke operations at approved destinations and read the responses. A recipient
+approved to receive a bearer key can disclose it. Operation-level authorization
+remains open.
+
+Existing installations use the [credential destination cutover](../runbooks/credential-destination-cutover.md).

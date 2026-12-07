@@ -1,4 +1,11 @@
-import { stampSecretDeltas, restampSecretBindings } from "../connections/secretBindings.js";
+import { isDeepStrictEqual } from "node:util";
+import {
+  stampSecretDeltas,
+  restampSecretBindings,
+  pruneSecretBindings,
+  pendingSecretRequests,
+  hasPendingSecretDelta,
+} from "../connections/secretBindings.js";
 import {
   applyDeltas,
   captureSnapshot,
@@ -391,6 +398,9 @@ export async function applyCapabilityChange(
       updated = await casPolicyWrite(tx, row, {
         capabilities: applied as unknown as Prisma.InputJsonValue,
       });
+      if (baselineDeltas.some((d) => d.path.startsWith("fetch.origins["))) {
+        await pruneSecretBindings(tx, row.id, applied);
+      }
       await tx.auditEvent.create({
         data: {
           appId: row.id,
@@ -409,22 +419,47 @@ export async function applyCapabilityChange(
         row.id,
         await stampElevatedDeltas(tx, elevated, row.visibilityMode === "public"),
       );
-      // Snapshot the post-baseline state of the touched areas so a later approve
-      // can detect a value that moved underneath the request.
-      const baseSnapshot = captureSnapshot(
-        applied,
-        { mode: row.visibilityMode, groupIds: row.visibilityGroupIds },
-        touchedAreas(elevated),
-      );
-      pending = await createApprovalRequest(tx, {
-        appId: row.id,
-        deltas: stamped,
-        risk,
-        baseSnapshot,
-        requestedOid: opts.actorOid,
-        requestedBy: opts.actor,
-        reason: opts.reason,
-      });
+      let remaining = stamped;
+      const visibility = { mode: row.visibilityMode, groupIds: row.visibilityGroupIds };
+      if (stamped.some((d) => d.secretStamps)) {
+        // Serialize lookup-and-file on this app without changing its policy version.
+        // Recheck the version after waiting for another writer or decision.
+        const locked = await tx.$queryRaw<
+          { id: string }[]
+        >`SELECT id FROM apps WHERE id = ${row.id}::uuid AND "policyVersion" = ${updated.policyVersion} FOR NO KEY UPDATE`;
+        if (!locked.length)
+          throw new AppError("conflict", "App policy changed while filing; resubmit the manifest");
+        const requests = await pendingSecretRequests(tx, row.id, applied, visibility);
+        const covered = requests.filter((request) =>
+          stamped.some(
+            (d) => d.secretStamps && hasPendingSecretDelta(request, d.path, d.secretStamps),
+          ),
+        );
+        pending = covered[0]?.id ?? null;
+        remaining = stamped.filter((delta) => {
+          // jsonb omits undefined optional fields such as a new budget's pre-image.
+          const storedShape = Object.fromEntries(
+            Object.entries(delta).filter(([, v]) => v !== undefined),
+          );
+          return !covered.some((r) =>
+            r.deltas.some((existing) => isDeepStrictEqual(existing, storedShape)),
+          );
+        });
+      }
+      if (remaining.length) {
+        pending = await createApprovalRequest(tx, {
+          appId: row.id,
+          deltas: remaining,
+          risk:
+            remaining.length === stamped.length
+              ? risk
+              : maxRisk(remaining.map((d) => d.risk ?? "high")),
+          baseSnapshot: captureSnapshot(applied, visibility, touchedAreas(remaining)),
+          requestedOid: opts.actorOid,
+          requestedBy: opts.actor,
+          reason: opts.reason,
+        });
+      }
     }
     return { updated, pending, baselineDeltas };
   });

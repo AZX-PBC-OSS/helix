@@ -147,6 +147,7 @@ export function buildApp(
     resolver: deps.resolver,
     burnStore: deps.burnStore,
     limits: deps.config.limits,
+    llmDestinations: deps.config.llmDestinations,
     allowPrivate: deps.config.allowPrivate,
     allowInsecureConnection: deps.config.allowInsecureConnection,
     // The delegated resolution, built against the proxy's own dispatcher so

@@ -421,6 +421,8 @@ export const AppManifestSchema = z.object({
         origin: z.string(),
         name: z.string(),
         effective: z.boolean(),
+        missing: z.boolean().optional(),
+        pending: z.uuid().optional(),
         serviceAccount: z.boolean().optional(),
       }),
     )

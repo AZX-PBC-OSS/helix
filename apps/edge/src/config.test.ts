@@ -712,6 +712,15 @@ describe("LLM upstream config (ADR-0046)", () => {
     expect(config.llm.openai.path).toBe("/v1/chat/completions");
   });
 
+  it.each(["EDGE_LLM_ENDPOINT", "EDGE_LLM_OPENAI_ENDPOINT"])(
+    "names the endpoint setting when %s includes a vendor path",
+    (key) => {
+      expect(() => loadConfig({ ...ENV, [key]: "https://vendor.example/v1" })).toThrow(
+        new RegExp(key),
+      );
+    },
+  );
+
   it("takes the Foundry shape from env — endpoint stays an origin, the path carries the prefix", () => {
     const config = loadConfig({
       ...ENV,

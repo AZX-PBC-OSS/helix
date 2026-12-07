@@ -303,6 +303,7 @@ beforeAll(async () => {
       instructionSecret: randomBytes(48),
       exchangeSecret: Buffer.from(process.env.HELIX_EXCHANGE_SECRET ?? "", "utf8"),
       limits: { maxBodyBytes: 1024 * 1024, timeoutMs: 5_000 },
+      llmDestinations: [],
       managedIdentityConnections: [],
       allowPrivate: true,
       allowInsecureConnection: true,

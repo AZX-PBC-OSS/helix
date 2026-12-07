@@ -101,7 +101,7 @@ describe("service-account authorization on cache hits", () => {
     expect((await resolve(appIds[1]))?.value).toBe("issued-token");
     expect(tokenCalls).toBe(1);
   });
-  it("permits static global shadowing and same-name app replacement without an OAuth fence", async () => {
+  it("requires an exact identity pin for static global, shadowing and replacement credentials", async () => {
     const id = randomUUID(),
       staticName = `static-${id}`;
     await owner.query(
@@ -115,6 +115,32 @@ describe("service-account authorization on cache hits", () => {
       );
       const read = () =>
         resolver.resolve(appIds[1]!, staticName, "fetch", "prod", origin, transport);
+      expect(await read()).toBeNull();
+      await owner.query(
+        `INSERT INTO secret_connection_bindings ("appId", origin, name, env, "secretId")
+        VALUES ($1, $2, $3, 'prod', $4)`,
+        [appIds[1], origin, staticName, id],
+      );
+      expect((await read())?.value).toBe("global");
+      const secondOrigin = "https://second.example";
+      await owner.query(
+        `INSERT INTO app_secret_grants("appId","secretId","grantedBy") VALUES($1,$2,'test')`,
+        [appIds[0], id],
+      );
+      await owner.query(
+        `INSERT INTO secret_connection_bindings ("appId", origin, name, env, "secretId")
+        VALUES ($1, $2, $3, 'prod', $4)`,
+        [appIds[0], secondOrigin, staticName, id],
+      );
+      const readSecond = (dest: string) =>
+        resolver.resolve(appIds[0]!, staticName, "fetch", "prod", dest, transport);
+      expect(await readSecond(origin)).toBeNull();
+      expect((await readSecond(secondOrigin))?.value).toBe("global");
+      await owner.query(`DELETE FROM app_secret_grants WHERE "appId"=$1 AND "secretId"=$2`, [
+        appIds[0],
+        id,
+      ]);
+      expect(await readSecond(secondOrigin)).toBeNull();
       expect((await read())?.value).toBe("global");
       for (const value of ["shadow", "replacement"]) {
         await owner.query(`DELETE FROM app_secrets WHERE "appId"=$1 AND name=$2`, [
@@ -125,7 +151,7 @@ describe("service-account authorization on cache hits", () => {
           `INSERT INTO app_secrets(id,scope,"appId",env,name,material,injection,"createdBy") VALUES($1,'app',$2,'prod',$3,$4,$5,'test')`,
           [randomUUID(), appIds[1], staticName, await store.seal(value), { kind: "header-bearer" }],
         );
-        expect((await read())?.value).toBe(value);
+        expect(await read()).toBeNull();
       }
     } finally {
       await owner.query("DELETE FROM app_secrets WHERE id=$1", [id]);

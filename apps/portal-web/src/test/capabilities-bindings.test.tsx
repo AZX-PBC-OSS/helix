@@ -356,6 +356,34 @@ describe("CapabilitiesTab — the Reapproval-needed badge (criterion 8)", () => 
     );
   });
 
+  it.each([
+    [{ missing: true }, "Create the connection secret or grant it to this app"],
+    [{ pending: "11111111-1111-4111-8111-111111111111" }, "Awaiting admin approval"],
+  ] as const)("shows the binding status and disables redundant saves", async (status, label) => {
+    const origin = "https://api.example";
+    stubApi({
+      manifest: manifestBody(
+        { fetch: { shim: false, origins: [{ origin, connection: "shared" }] } },
+        { secretBindings: [{ origin, name: "shared", effective: false, ...status }] },
+      ),
+    });
+    render();
+    expect(await screen.findByText(label)).toBeDefined();
+    expect(screen.getByRole("button", { name: "Saved" })).toHaveProperty("disabled", true);
+  });
+
+  it("resubmits an unchanged manifest for a stale secret binding", async () => {
+    const origin = "https://api.example";
+    const manifest = manifestBody(
+      { fetch: { shim: false, origins: [{ origin, connection: "shared" }] } },
+      { secretBindings: [{ origin, name: "shared", effective: false }] },
+    );
+    const stub = stubApi({ manifest });
+    render();
+    await userEvent.click(await screen.findByRole("button", { name: "Save manifest" }));
+    await waitFor(() => expect(stub.putBodies).toEqual([{ capabilities: manifest.capabilities }]));
+  });
+
   it("does not show the badge while the stored binding is still effective", async () => {
     stubApi({
       manifest: manifestBody(

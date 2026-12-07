@@ -1,4 +1,4 @@
-import { approveSecretBindings } from "../connections/secretBindings.js";
+import { approveSecretBindings, pruneSecretBindings } from "../connections/secretBindings.js";
 import type { FastifyInstance } from "fastify";
 import {
   applyDeltas,
@@ -286,12 +286,12 @@ export async function approvalRoutes(app: FastifyInstance): Promise<void> {
 
       // Apply: capability deltas → capabilities JSON; a visibility delta (only
       // → public reaches here) → the flat columns.
-      await approveSecretBindings(tx, request.appId, deltas);
       const capDeltas = deltas.filter((d) => d.path !== "visibility");
       const visDelta = deltas.find((d) => d.path === "visibility");
       const data: Prisma.AppUpdateManyMutationInput = {};
+      const applied = applyDeltas(effective, capDeltas);
       if (capDeltas.length > 0) {
-        data.capabilities = applyDeltas(effective, capDeltas) as unknown as Prisma.InputJsonValue;
+        data.capabilities = applied as unknown as Prisma.InputJsonValue;
       }
       if (visDelta && visDelta.to === "public") {
         // Defense in depth: an approval filed before public was disabled must
@@ -318,6 +318,12 @@ export async function approvalRoutes(app: FastifyInstance): Promise<void> {
           data,
           "the app's policy changed while this approval was being applied — retry",
         );
+      }
+
+      // Both manifest edits and approvals lock the app before changing its bindings.
+      if (capDeltas.some((d) => d.path.startsWith("fetch.origins["))) {
+        await approveSecretBindings(tx, request.appId, capDeltas);
+        await pruneSecretBindings(tx, request.appId, applied);
       }
 
       // Two audit events: the effective mutation(s) + the approval decision.

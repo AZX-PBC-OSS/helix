@@ -1,6 +1,19 @@
+import { Agent } from "undici";
+import { SignJWT } from "jose";
+import {
+  INSTRUCTION_AUDIENCE,
+  INSTRUCTION_JWT_TYP,
+  INSTRUCTION_HEADER,
+  TARGET_HEADER,
+} from "@azx-pbc/shared";
+import { ATTR_REASON, EGRESS_CREDENTIAL_REFUSAL } from "@azx-pbc/shared/telemetry";
+import { startRecordingTelemetry } from "@azx-pbc/telemetry/testing";
+import { buildApp } from "./app.js";
+import { loadConfig } from "./config.js";
+import { deriveInstructionKey } from "./instruction.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { Pool } from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { DevEnvelopeSecretStore, KeyVaultSecretStore } from "@azx-pbc/secret-store";
 import { PgSecretResolver } from "./secrets.js";
 
@@ -28,6 +41,7 @@ function egressUrl(): string {
 const store = new DevEnvelopeSecretStore({ masterKey: randomBytes(32) });
 const appId = randomUUID();
 const otherAppId = randomUUID();
+const origin = "https://api.vendor.example";
 const ids: string[] = [];
 
 async function available(): Promise<boolean> {
@@ -108,6 +122,11 @@ async function seed(): Promise<void> {
         JSON.stringify({ kind: "header-bearer" }),
       ],
     );
+    await owner.query(
+      `INSERT INTO secret_connection_bindings ("appId", origin, name, env, "secretId")
+       SELECT "appId", $2, name, env, id FROM app_secrets WHERE "appId" = $1`,
+      [appId, origin],
+    );
   } finally {
     await owner.end();
   }
@@ -144,7 +163,7 @@ describe("PgSecretResolver recipe round-trip", () => {
     if (!provisioned) return;
     const resolver = new PgSecretResolver(egressUrl(), store, { max: 1 });
     try {
-      const resolved = await resolver.resolve(appId, "signed", "fetch", "prod");
+      const resolved = await resolver.resolve(appId, "signed", "fetch", "prod", origin);
       expect(resolved?.injection).toEqual({
         kind: "hmac-timestamp",
         timestampHeader: "x-date",
@@ -170,10 +189,12 @@ describe("PgSecretResolver recipe round-trip", () => {
     if (!provisioned) return;
     const resolver = new PgSecretResolver(egressUrl(), store, { max: 1 });
     try {
-      const legacy = await resolver.resolve(appId, "legacy-hygiene", "fetch", "prod");
+      const legacy = await resolver.resolve(appId, "legacy-hygiene", "fetch", "prod", origin);
       expect(legacy?.injection).toEqual({ kind: "header", name: "x api key", template: "{}" });
 
-      await expect(resolver.resolve(appId, "legacy-reserved", "fetch", "prod")).rejects.toThrow();
+      await expect(
+        resolver.resolve(appId, "legacy-reserved", "fetch", "prod", origin),
+      ).rejects.toThrow();
     } finally {
       await resolver.close();
     }
@@ -181,19 +202,81 @@ describe("PgSecretResolver recipe round-trip", () => {
 });
 
 describe("PgSecretResolver capability gate", () => {
+  it("refuses signed fetch and LLM calls to an unapproved origin before custody", async () => {
+    if (!provisioned) return;
+    const config = loadConfig({
+      EGRESS_DATABASE_URL: egressUrl(),
+      HELIX_INSTRUCTION_SECRET: "i".repeat(32),
+      HELIX_EXCHANGE_SECRET: "e".repeat(32),
+    });
+    const key = deriveInstructionKey(config.instructionSecret);
+    const resolver = new PgSecretResolver(egressUrl(), store);
+    const dispatch = vi.spyOn(Agent.prototype, "dispatch");
+    const open = vi.spyOn(store, "open");
+    const resolve = vi.spyOn(resolver, "resolve");
+    const recording = startRecordingTelemetry();
+    const app = buildApp({ config, resolver, burnStore: null, instructionKey: key });
+    try {
+      for (const [capability, connection] of [
+        ["fetch", "stripe"],
+        ["llm", "anthropic"],
+      ]) {
+        const requestId = randomUUID();
+        const target = "https://other.vendor.example";
+        const token = await new SignJWT({
+          appId,
+          userOid: "fixture",
+          capability,
+          connection,
+          origin: target,
+          path: "/",
+          query: "",
+          method: "GET",
+          requestId,
+        })
+          .setProtectedHeader({ alg: "HS256", typ: INSTRUCTION_JWT_TYP })
+          .setJti(requestId)
+          .setAudience(INSTRUCTION_AUDIENCE)
+          .setIssuedAt()
+          .setExpirationTime("30s")
+          .sign(key);
+        const reply = await app.inject({
+          method: "POST",
+          url: "/proxy",
+          headers: { [INSTRUCTION_HEADER]: token, [TARGET_HEADER]: target + "/" },
+        });
+        expect(reply.statusCode).toBe(403);
+        expect(reply.json().message).toBe("connection not found or not granted");
+      }
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(open).not.toHaveBeenCalled();
+      expect(resolve).toHaveBeenCalledTimes(1);
+      expect(recording.spans().map((span) => span.attributes[ATTR_REASON])).toEqual([
+        EGRESS_CREDENTIAL_REFUSAL,
+        EGRESS_CREDENTIAL_REFUSAL,
+      ]);
+    } finally {
+      dispatch.mockRestore();
+      open.mockRestore();
+      resolve.mockRestore();
+      await app.close();
+      await resolver.close();
+      await recording.restore();
+    }
+  });
   it("resolves a platform secret for llm but never for fetch", async () => {
     if (!provisioned) return;
     const resolver = new PgSecretResolver(egressUrl(), store, { max: 1 });
     try {
-      const viaLlm = await resolver.resolve(appId, "anthropic", "llm", "prod");
+      const viaLlm = await resolver.resolve(appId, "anthropic", "llm", "prod", origin);
       expect(viaLlm?.value).toBe("secret-for-platform-anthropic");
       expect(viaLlm?.injection).toEqual({ kind: "header", name: "x-api-key", template: "{}" });
 
       // The platform key is unreachable on the fetch path, even by name.
-      expect(await resolver.resolve(appId, "anthropic", "fetch", "prod")).toBeNull();
+      expect(await resolver.resolve(appId, "anthropic", "fetch", "prod", origin)).toBeNull();
       // …and from a different app, too — platform is name-scoped, not app-scoped,
       // but still only via llm.
-      expect(await resolver.resolve(otherAppId, "anthropic", "fetch", "prod")).toBeNull();
+      expect(await resolver.resolve(otherAppId, "anthropic", "fetch", "prod", origin)).toBeNull();
     } finally {
       await resolver.close();
     }
@@ -203,11 +286,11 @@ describe("PgSecretResolver capability gate", () => {
     if (!provisioned) return;
     const resolver = new PgSecretResolver(egressUrl(), store, { max: 1 });
     try {
-      const viaFetch = await resolver.resolve(appId, "stripe", "fetch", "prod");
+      const viaFetch = await resolver.resolve(appId, "stripe", "fetch", "prod", origin);
       expect(viaFetch?.value).toBe("secret-for-app-stripe");
 
       // llm only ever consults platform scope — an app secret named here is invisible.
-      expect(await resolver.resolve(appId, "stripe", "llm", "prod")).toBeNull();
+      expect(await resolver.resolve(appId, "stripe", "llm", "prod", origin)).toBeNull();
     } finally {
       await resolver.close();
     }
@@ -221,10 +304,10 @@ describe("PgSecretResolver capability gate", () => {
       // ignored, both calls would return the same row; that they diverge proves
       // egress resolves the secret within the tier the attested instruction names
       // (dev-mode §6) — a dev fetch can never inject a prod credential, or vice-versa.
-      expect((await resolver.resolve(appId, "stripe", "fetch", "prod"))?.value).toBe(
+      expect((await resolver.resolve(appId, "stripe", "fetch", "prod", origin))?.value).toBe(
         "secret-for-app-stripe",
       );
-      expect((await resolver.resolve(appId, "stripe", "fetch", "dev"))?.value).toBe(
+      expect((await resolver.resolve(appId, "stripe", "fetch", "dev", origin))?.value).toBe(
         "secret-for-app-stripe-DEV",
       );
     } finally {
@@ -305,13 +388,18 @@ describe("PgSecretResolver over Key Vault custody", () => {
          VALUES ($1, 'app', $2, 'kv-conn', $3, $4, 'test')`,
         [id, appId, material, JSON.stringify({ kind: "header-bearer" })],
       );
+      await owner.query(
+        `INSERT INTO secret_connection_bindings ("appId", origin, name, env, "secretId")
+        VALUES ($1, $2, 'kv-conn', 'prod', $3)`,
+        [appId, origin, id],
+      );
     } finally {
       await owner.end();
     }
 
     const resolver = new PgSecretResolver(egressUrl(), egressSide, { max: 1 });
     try {
-      const resolved = await resolver.resolve(appId, "kv-conn", "fetch", "prod");
+      const resolved = await resolver.resolve(appId, "kv-conn", "fetch", "prod", origin);
       expect(resolved?.value).toBe("sk_live_crossseam");
       expect(resolved?.injection).toEqual({ kind: "header-bearer" });
     } finally {

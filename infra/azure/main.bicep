@@ -1281,6 +1281,10 @@ module egressApp 'modules/containerapp.bicep' = if (deployApps) {
       // egress then mints Entra tokens (its own identity, RBAC-granted by the
       // foundry module) for these connection names instead of opening a sealed
       // key, pinned to the account's host. Empty = DB-only resolution.
+      { name: 'EDGE_LLM_ENDPOINT', value: llm.anthropicEndpoint }
+      { name: 'EDGE_LLM_ANTHROPIC_CONNECTION', value: llm.anthropicConnection }
+      { name: 'EDGE_LLM_OPENAI_ENDPOINT', value: llm.openaiEndpoint }
+      { name: 'EDGE_LLM_OPENAI_CONNECTION', value: llm.openaiConnection }
       { name: 'EGRESS_MANAGED_IDENTITY_CONNECTIONS', value: foundryMiConnections }
       { name: 'EGRESS_DATABASE_URL', secretRef: 'egress-database-url' }
       { name: 'HELIX_INSTRUCTION_SECRET', secretRef: 'helix-instruction-secret' }

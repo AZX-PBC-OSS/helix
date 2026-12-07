@@ -23,8 +23,17 @@ projection do not receive it. See architecture §6.1 and
   (`app_secret_grants`). "Global" never means "ambiently available": an app must
   both hold a grant *and* reference the secret in its manifest.
 
-One secret can serve several connections. Rotating it updates the credential used
-by every connection that references it.
+One secret can serve several connections. Egress checks the exact destination,
+app, environment, secret ID and current ownership or global grant on each call.
+Rotating the value updates every approved connection. Recreating the secret
+under the same name requires a new approval. Existing installs can carry forward
+effective static bindings using the [cutover procedure](../runbooks/credential-destination-cutover.md).
+
+The manifest editor reports a missing connection when neither an app secret nor
+a granted global secret resolves. Create the secret or grant it to the app before
+requesting approval. When an existing binding needs fresh approval, repeated
+saves reuse its pending request. Changing the secret identity requires a fresh
+decision.
 
 ### Injection recipes
 
@@ -252,9 +261,9 @@ replacement or app-scoped shadowing of a global credential cannot inherit the
 approval. Save the manifest again to request approval for a replacement or newly
 configured environment. Credential rotation preserves the approved configuration
 and invalidates issued tokens immediately in Postgres. Origins use their canonical
-scheme/host/port for these checks. Ordinary static-secret replacements remain
-self-service. An existing OAuth approval fence still blocks a static replacement
-or shadow until that change is explicitly approved.
+scheme/host/port for these checks. Static credentials follow the same identity and
+origin checks. Rotate the value in place to preserve approval. Replacing the
+secret, including under the same name, requires fresh approval.
 
 ### Recovery and replay limits
 

@@ -950,3 +950,9 @@ model SecretConnectionBinding {
   @@id([appId, origin, name, env])
   @@map("secret_connection_bindings")
 }
+
+model CredentialDestinationCutover {
+  version Int @id
+
+  @@map("credential_destination_cutover")
+}

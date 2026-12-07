@@ -1,3 +1,4 @@
+import { llmDestinations } from "@azx-pbc/shared/llmDestinations";
 import { z } from "zod";
 
 import {
@@ -990,6 +991,7 @@ function loadGatewayConfig(env: NodeJS.ProcessEnv): GatewayConfig {
     );
   }
 
+  const destinations = llmDestinations(env);
   return {
     baseDomain: (env.EDGE_BASE_DOMAIN ?? "local.helix.azxlabs.io").toLowerCase(),
     tls,
@@ -1001,14 +1003,14 @@ function loadGatewayConfig(env: NodeJS.ProcessEnv): GatewayConfig {
     statementTimeoutMs: Number(env.EDGE_STATEMENT_TIMEOUT_MS ?? DEFAULT_STATEMENT_TIMEOUT_MS),
     trustProxy: parseTrustProxy(env.EDGE_TRUST_PROXY),
     llm: {
-      endpoint: (env.EDGE_LLM_ENDPOINT ?? "https://api.anthropic.com").replace(/\/+$/, ""),
+      endpoint: destinations.anthropic.endpoint,
       path: llmPath(env.EDGE_LLM_ANTHROPIC_PATH, "/v1/messages", "EDGE_LLM_ANTHROPIC_PATH"),
       anthropicVersion: env.EDGE_LLM_ANTHROPIC_VERSION ?? "2023-06-01",
-      connection: env.EDGE_LLM_ANTHROPIC_CONNECTION ?? "anthropic",
+      connection: destinations.anthropic.connection,
       openai: {
-        endpoint: (env.EDGE_LLM_OPENAI_ENDPOINT ?? "https://api.openai.com").replace(/\/+$/, ""),
+        endpoint: destinations.openai.endpoint,
         path: llmPath(env.EDGE_LLM_OPENAI_PATH, "/v1/chat/completions", "EDGE_LLM_OPENAI_PATH"),
-        connection: env.EDGE_LLM_OPENAI_CONNECTION ?? "openai",
+        connection: destinations.openai.connection,
       },
     },
     fetch: {

@@ -64,6 +64,7 @@ export const ATTR_APP_ID = "helix.app_id";
 export const ATTR_ENV = "helix.env";
 export const ATTR_CAPABILITY = "helix.capability";
 export const ATTR_OUTCOME = "helix.outcome";
+export const EGRESS_CREDENTIAL_REFUSAL = "credential_not_authorized";
 export const ATTR_REASON = "helix.reason";
 export const ATTR_MODEL = "helix.model";
 export const ATTR_METHOD = "helix.method";

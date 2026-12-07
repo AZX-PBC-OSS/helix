@@ -724,6 +724,7 @@ beforeAll(async () => {
       instructionSecret: INSTRUCTION_SECRET,
       exchangeSecret: EXCHANGE_SECRET,
       limits: { maxBodyBytes: 1024 * 1024, timeoutMs: 5_000 },
+      llmDestinations: [],
       managedIdentityConnections: [],
       allowPrivate: true,
       allowInsecureConnection: true,
