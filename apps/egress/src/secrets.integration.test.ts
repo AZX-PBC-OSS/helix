@@ -203,6 +203,7 @@ describe("PgSecretResolver recipe round-trip", () => {
 
 describe("PgSecretResolver capability gate", () => {
   it("refuses signed fetch and LLM calls to an unapproved origin before custody", async () => {
+    if (!provisioned) return;
     const config = loadConfig({
       EGRESS_DATABASE_URL: egressUrl(),
       HELIX_INSTRUCTION_SECRET: "i".repeat(32),

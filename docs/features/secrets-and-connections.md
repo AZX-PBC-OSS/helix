@@ -29,6 +29,12 @@ Rotating the value updates every approved connection. Recreating the secret
 under the same name requires a new approval. Existing installs can carry forward
 effective static bindings using the [cutover procedure](../runbooks/credential-destination-cutover.md).
 
+The manifest editor reports a missing connection when neither an app secret nor
+a granted global secret resolves. Create the secret or grant it to the app before
+requesting approval. When an existing binding needs fresh approval, repeated
+saves reuse its pending request. Changing the secret identity requires a fresh
+decision.
+
 ### Injection recipes
 
 A secret carries an `InjectionRecipe` chosen at create time, applied by egress on

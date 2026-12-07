@@ -336,7 +336,9 @@ export function CapabilitiesTab({ app }: { app: App }) {
     return JSON.stringify(draft) !== JSON.stringify(toDraft(manifest.data.capabilities));
   }, [draft, manifest.data]);
 
-  const needsApproval = manifest.data?.secretBindings?.some((binding) => !binding.effective);
+  const needsApproval = manifest.data?.secretBindings?.some(
+    (binding) => !binding.effective && !binding.missing && !binding.pending,
+  );
 
   // The provider catalogue (GET /api/v1/capabilities at runtime — no
   // build-time provider config), grouped by reference: the raw rows are
@@ -784,7 +786,11 @@ export function CapabilitiesTab({ app }: { app: App }) {
                       {staleBinding && !staleBinding.effective && (
                         <div>
                           <ToneBadge tone="warn" icon="alert">
-                            Reapproval needed — save the manifest to resubmit this binding
+                            {"missing" in staleBinding && staleBinding.missing
+                              ? "Create the connection secret or grant it to this app"
+                              : "pending" in staleBinding && staleBinding.pending
+                                ? "Awaiting admin approval"
+                                : "Reapproval needed — save the manifest to resubmit this binding"}
                           </ToneBadge>
                         </div>
                       )}

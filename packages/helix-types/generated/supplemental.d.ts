@@ -137,6 +137,9 @@ export interface components {
         origin: string;
         name: string;
         effective: boolean;
+        missing?: boolean;
+        /** Format: uuid */
+        pending?: string;
         serviceAccount?: boolean;
       }[];
       providerBindings?: {

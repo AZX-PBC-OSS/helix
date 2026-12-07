@@ -14,7 +14,7 @@ export async function destinationCutover(db: PrismaClient, apply: boolean) {
   return db.$transaction(
     async (tx) => {
       if (apply) {
-        // A second runner waits for the first commit. A failure rolls the claim back.
+        // Concurrent claims can fail serialization. Retrying after a committed cutover is a no-op.
         if (!(await tx.credentialDestinationCutover.deleteMany({ where: { version: 1 } })).count)
           return [];
       } else if (!(await tx.credentialDestinationCutover.count({ where: { version: 1 } })))
@@ -25,10 +25,18 @@ export async function destinationCutover(db: PrismaClient, apply: boolean) {
         select: { id: true, slug: true, archivedAt: true, capabilities: true },
       });
       for (const app of apps) {
-        const raw = app.capabilities as { fetch?: unknown } | null;
-        const fetch = FetchCapabilitySchema.safeParse(raw?.fetch ?? {});
-        if (!fetch.success) decisions.push({ app: app.slug, outcome: "review" });
-        const origins = effectiveFetchOrigins(fetch.success ? fetch.data.origins : []);
+        const raw = app.capabilities;
+        const fetch =
+          raw && typeof raw === "object" && !Array.isArray(raw)
+            ? FetchCapabilitySchema.safeParse(raw.fetch === undefined ? {} : raw.fetch)
+            : null;
+        if (!fetch?.success) {
+          if (apply)
+            throw new Error(`Invalid fetch manifest for ${app.slug}. Repair it before cutover.`);
+          decisions.push({ app: app.slug, outcome: "review" });
+          continue;
+        }
+        const origins = effectiveFetchOrigins(fetch.data.origins);
         const existing = await tx.secretConnectionBinding.findMany({ where: { appId: app.id } });
         for (const { origin, name, env } of existing) {
           if (origins.get(origin)?.connection === name) continue;

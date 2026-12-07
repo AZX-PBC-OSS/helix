@@ -59,6 +59,30 @@ it("previews current use, preserves conflicting identity pins and consumes grand
       ]),
     );
     expect(await db.secretConnectionBinding.count()).toBe(2);
+    const malformed = await db.app.create({
+      data: {
+        visibilityMode: "internal",
+        slug: "malformed",
+        displayName: "Malformed",
+        capabilities: { fetch: { origins: "bad" } },
+      },
+    });
+    const pin = await db.secretConnectionBinding.create({
+      data: {
+        appId: malformed.id,
+        origin: "https://kept.example",
+        name: "shared",
+        env: "prod",
+        secretId: secret.id,
+      },
+    });
+    expect((await destinationCutover(db, false)).filter((d) => d.app === "malformed")).toEqual([
+      { app: "malformed", outcome: "review" },
+    ]);
+    await expect(destinationCutover(db, true)).rejects.toThrow(/malformed/);
+    expect(await db.secretConnectionBinding.count({ where: pin })).toBe(1);
+    expect(await db.credentialDestinationCutover.count()).toBe(1);
+    await db.app.delete({ where: { id: malformed.id } });
     expect(await destinationCutover(db, true)).toEqual(preview);
     const pins = await db.secretConnectionBinding.findMany({ orderBy: { origin: "asc" } });
     expect(pins.map((b) => b.origin)).toEqual(["https://api.example", "https://stale.example"]);

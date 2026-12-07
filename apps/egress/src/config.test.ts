@@ -32,7 +32,9 @@ describe("loadConfig", () => {
       "http://vendor.example",
       "https://name@vendor.example",
     ]) {
-      expect(() => loadConfig({ ...ENV, EDGE_LLM_ENDPOINT: endpoint })).toThrow();
+      expect(() => loadConfig({ ...ENV, EDGE_LLM_ENDPOINT: endpoint })).toThrow(
+        /EDGE_LLM_ENDPOINT/,
+      );
     }
   });
   it("defaults both dev seams off", () => {

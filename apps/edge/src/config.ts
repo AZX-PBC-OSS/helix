@@ -1003,12 +1003,12 @@ function loadGatewayConfig(env: NodeJS.ProcessEnv): GatewayConfig {
     statementTimeoutMs: Number(env.EDGE_STATEMENT_TIMEOUT_MS ?? DEFAULT_STATEMENT_TIMEOUT_MS),
     trustProxy: parseTrustProxy(env.EDGE_TRUST_PROXY),
     llm: {
-      endpoint: destinations.anthropic.endpoint.replace(/\/+$/, ""),
+      endpoint: destinations.anthropic.endpoint,
       path: llmPath(env.EDGE_LLM_ANTHROPIC_PATH, "/v1/messages", "EDGE_LLM_ANTHROPIC_PATH"),
       anthropicVersion: env.EDGE_LLM_ANTHROPIC_VERSION ?? "2023-06-01",
       connection: destinations.anthropic.connection,
       openai: {
-        endpoint: destinations.openai.endpoint.replace(/\/+$/, ""),
+        endpoint: destinations.openai.endpoint,
         path: llmPath(env.EDGE_LLM_OPENAI_PATH, "/v1/chat/completions", "EDGE_LLM_OPENAI_PATH"),
         connection: destinations.openai.connection,
       },

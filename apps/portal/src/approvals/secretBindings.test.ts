@@ -2,7 +2,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DevEnvelopeSecretStore } from "@azx-pbc/secret-store";
 import type { TokenVerifier } from "../plugins/auth.js";
-import { buildTestApp, uniqueSlug, type TestApp } from "../test/harness.js";
+import type { PrismaClient } from "../db/client.js";
+import { buildTestApp, createTestPrisma, uniqueSlug, type TestApp } from "../test/harness.js";
 
 const verifiers: TokenVerifier[] = [
   {
@@ -252,6 +253,20 @@ describe("service-account approval and lifecycle", () => {
       payload: { slug, displayName: "At creation", capabilities: caps },
     });
     expect(created.statusCode).toBe(201);
+    const missing = await save(slug);
+    expect(missing.json().manifest.secretBindings).toMatchObject([
+      { missing: true, effective: false },
+    ]);
+    expect(missing.json().pending).toBeNull();
+    const baseline = await t.app.inject({
+      method: "PUT",
+      url: `/api/v1/apps/${slug}/manifest`,
+      headers: owner,
+      payload: { capabilities: { ...caps, data: { user: true } } },
+    });
+    expect(baseline.statusCode).toBe(200);
+    expect(baseline.json().pending).toBeNull();
+    expect(await t.prisma.approvalRequest.count({ where: { appId: created.json().id } })).toBe(0);
     const secret = await t.app.inject({
       method: "POST",
       url: `/api/v1/apps/${slug}/secrets`,
@@ -261,7 +276,20 @@ describe("service-account approval and lifecycle", () => {
     expect(secret.statusCode).toBe(201);
     const binding = { where: { appId: created.json().id } };
     expect(await t.prisma.secretConnectionBinding.count(binding)).toBe(0);
-    const filed = await save(slug);
+    const refile = () =>
+      t.app.inject({
+        method: "PUT",
+        url: `/api/v1/apps/${slug}/manifest`,
+        headers: owner,
+        payload: { capabilities: { ...caps, data: { user: true } } },
+      });
+    const [filed, repeated] = await Promise.all([refile(), refile()]);
+    expect(repeated.json().pending).toBe(filed.json().pending);
+    expect(filed.json().manifest.secretBindings[0].pending).toBe(filed.json().pending);
+    expect(await t.prisma.approvalRequest.count(binding)).toBe(1);
+    expect(
+      await t.prisma.auditEvent.count({ where: { ...binding.where, action: "approval.request" } }),
+    ).toBe(1);
     expect(filed.json().manifest.secretBindings).toMatchObject([{ effective: false }]);
     expect((await approve(filed.json().pending)).statusCode).toBe(200);
     expect(await t.prisma.secretConnectionBinding.findMany(binding)).toMatchObject([
@@ -275,6 +303,126 @@ describe("service-account approval and lifecycle", () => {
     });
     expect(rotated.statusCode).toBe(200);
     expect((await save(slug)).json().pending).toBeFalsy();
+  });
+
+  it("refiles a whole pending request when one of its two credential identities changes", async () => {
+    const slug = uniqueSlug();
+    const caps = {
+      fetch: {
+        origins: [
+          { origin: "https://one.example", connection: "first" },
+          { origin: "https://two.example", connection: "second" },
+        ],
+      },
+    };
+    await t.app.inject({
+      method: "POST",
+      url: "/api/v1/apps",
+      headers: owner,
+      payload: { slug, displayName: "Bundled", capabilities: caps },
+    });
+    const add = (name: string) =>
+      t.app.inject({
+        method: "POST",
+        url: `/api/v1/apps/${slug}/secrets`,
+        headers: owner,
+        payload: { name, value: "fixture" },
+      });
+    await add("first");
+    await add("second");
+    const submit = () =>
+      t.app.inject({
+        method: "PUT",
+        url: `/api/v1/apps/${slug}/manifest`,
+        headers: owner,
+        payload: { capabilities: caps },
+      });
+    const original = (await submit()).json().pending;
+    await t.app.inject({
+      method: "DELETE",
+      url: `/api/v1/apps/${slug}/secrets/second`,
+      headers: owner,
+    });
+    await add("second");
+    expect((await approve(original)).statusCode).toBe(409);
+    const replacement = await submit();
+    expect(replacement.json().pending).toBeTruthy();
+    expect(replacement.json().pending).not.toBe(original);
+    expect((await submit()).json().pending).toBe(replacement.json().pending);
+    expect((await approve(replacement.json().pending)).statusCode).toBe(200);
+    expect((await submit()).json().pending).toBeNull();
+  });
+
+  it("lets removal commit while a reapproval is waiting to write app policy", async () => {
+    const { slug, appId } = await setup();
+    await create(slug);
+    expect((await approve((await save(slug)).json().pending)).statusCode).toBe(200);
+    await create(slug, "dev");
+    const id = (await save(slug)).json().pending;
+    let atWrite!: () => void;
+    let release!: () => void;
+    const reached = new Promise<void>((resolve) => {
+      atWrite = resolve;
+    });
+    const resume = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const prisma = createTestPrisma().$extends({
+      query: {
+        app: {
+          async updateMany({ args, query }) {
+            atWrite();
+            await resume;
+            return query(args);
+          },
+        },
+      },
+    }) as unknown as PrismaClient;
+    const slow = buildTestApp({
+      prisma,
+      auth: { verifiers, publicConfig: null },
+      secretStore: store,
+    });
+    const decision = slow.app
+      .inject({ method: "POST", url: `/api/v1/approvals/${id}/approve`, headers: admin })
+      .then((reply) => reply.statusCode);
+    try {
+      await reached;
+      const removed = await t.app.inject({
+        method: "PUT",
+        url: `/api/v1/apps/${slug}/manifest`,
+        headers: owner,
+        payload: { capabilities: {} },
+      });
+      release();
+      expect(removed.statusCode).toBe(200);
+      expect(await decision).toBe(409);
+      expect(await t.prisma.secretConnectionBinding.count({ where: { appId } })).toBe(0);
+    } finally {
+      release();
+      await decision;
+      await slow.close();
+    }
+  });
+
+  it("refuses new and legacy empty secret approval requests", async () => {
+    const { slug, appId } = await setup();
+    expect((await save(slug)).statusCode).toBe(400);
+    await create(slug);
+    const id = (await save(slug)).json().pending;
+    await t.app.inject({
+      method: "DELETE",
+      url: `/api/v1/apps/${slug}/secrets/service`,
+      headers: owner,
+    });
+    const request = await t.prisma.approvalRequest.findUniqueOrThrow({ where: { id } });
+    const deltas = (request.deltas as Record<string, string>[]).map((d) => ({
+      ...d,
+      secretStamps: [],
+    }));
+    await t.prisma.approvalRequest.update({ where: { id }, data: { deltas } });
+    expect((await approve(id)).statusCode).toBe(409);
+    expect(await t.prisma.secretConnectionBinding.count({ where: { appId } })).toBe(0);
   });
 
   it("allows global dev credentials and never allows OAuth under platform scope", async () => {
