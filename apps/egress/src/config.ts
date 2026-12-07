@@ -5,6 +5,8 @@
  * secret (to verify what the edge minted), a secret-store custody config, and
  * SSRF/limit knobs.
  */
+import { ApiOriginSchema } from "@azx-pbc/shared";
+import { llmDestinations } from "@azx-pbc/shared/llmDestinations";
 import { resolveServicePort } from "@azx-pbc/shared/lifecycle";
 
 import { DEFAULT_STATEMENT_TIMEOUT_MS } from "./pool.js";
@@ -72,6 +74,8 @@ export interface EgressConfig {
   /** Dev custody: path to the locally-generated KEK file (post-create.sh). */
   devKeyPath?: string;
   limits: { maxBodyBytes: number; timeoutMs: number };
+  /** Exact destinations authorized for either stored or managed-identity LLM credentials. */
+  llmDestinations: { connection: string; origin: string }[];
   /**
    * Keyless LLM vendor auth (ADR-0046): connection names for which egress may
    * mint a **managed-identity** Entra token when no `platform` secret row exists,
@@ -246,6 +250,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): EgressConfig {
       // tighter bound via the validating connector's budget.
       timeoutMs: Number(env.EGRESS_TIMEOUT_MS ?? 120_000),
     },
+    llmDestinations: Object.values(llmDestinations(env)).map(({ endpoint, connection }) => {
+      const origin = ApiOriginSchema.parse(endpoint);
+      if (!origin.startsWith("https://") && !allowInsecureConnection) {
+        throw new Error("LLM credential destinations must use HTTPS");
+      }
+      return { connection, origin };
+    }),
     managedIdentityConnections: parseManagedIdentityConnections(env),
     managedIdentityResource: parseManagedIdentityResource(env),
     allowPrivate,

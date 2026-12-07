@@ -14,27 +14,10 @@ import type { SecretStore } from "@azx-pbc/secret-store";
 import { createEgressPool, type EgressPoolOpts } from "./pool.js";
 
 /**
- * Resolves a connection name to plaintext + injection recipe, for the one app
- * the attested instruction names (secrets design §4). Runs under the
- * `helix_egress` role — the ONLY role with SELECT on `app_secrets.material`. The
- * policy edge cannot do this; that asymmetry is the boundary.
- *
- * Resolution order encodes the scope rule, gated by the instruction capability:
- *  - `fetch`: an app-scoped secret owned by the app, else a `global` secret the
- *    app holds a grant for. The grant re-check here is belt-and-suspenders on top
- *    of the approval gate that authorized the binding. A `fetch` instruction can
- *    NEVER reach a `platform` secret — that's the control that stops an app from
- *    injecting the platform vendor key via a manifest fetch binding.
- *  - `llm`: a `platform`-scoped secret resolved by name (the LLM vendor key). The
- *    edge sets this connection from config, not from the app's manifest, and only
- *    after it has authorized the call (model allowlist + budget).
- *
- * `env` (dev-mode design §6) scopes **connection** (`fetch`) secrets to the tier
- * carried in the verified, signed attested instruction — a `dev` fetch injects
- * only a `dev` connection secret and can never resolve a `prod` one, and
- * vice-versa. The value comes from the attested claim, never app input.
- * `platform` (`llm`) secrets are the tier-agnostic vendor key and resolve by
- * name only, so a dev LLM call reuses the same platform key.
+ * Fetch resolution requires the approved secret ID for the app, tier and origin.
+ * An app-scoped row takes precedence over a global grant for the same name.
+ * LLM credentials are platform-scoped across tiers. The proxy checks the
+ * operator's exact destination pair before calling either credential resolver.
  */
 export interface ResolvedConnection {
   value: string;
@@ -124,70 +107,39 @@ export class PgSecretResolver implements SecretResolver {
     connection: string,
     capability: InstructionCapability,
     env: Env,
-    origin = "",
+    origin: string,
     transport?: { dispatcher: Agent; rejectedGeneration?: number },
   ): Promise<ResolvedConnection | null> {
-    const row =
+    const query =
       capability === "llm"
-        ? // `llm`: a platform vendor secret, by name only (no app/grant/env scoping).
-          // A platform secret is reachable from nowhere else — fetch never sees it —
-          // and is tier-agnostic, so a dev LLM call reuses the same key.
-          (
-            await this.#pool.query<{
-              id: string;
-              material: string;
-              injection: unknown;
-              credentialGeneration: number;
-            }>(
-              `SELECT id, material, injection, "credentialGeneration" FROM app_secrets
-                 WHERE scope = 'platform' AND name = $1 LIMIT 1`,
-              [connection],
-            )
-          ).rows[0]
-        : // `fetch`: app-scoped first, then a granted global — both pinned to the
-          // instruction's env tier (§6), so a dev fetch never resolves a prod
-          // connection secret. Two narrow queries rather than an OR so the
-          // (appId, env, name) index is used and the intent is explicit.
-          ((
-            await this.#pool.query<{
-              id: string;
-              material: string;
-              injection: unknown;
-              credentialGeneration: number;
-            }>(
-              `SELECT id, material, injection, "credentialGeneration" FROM app_secrets
-                 WHERE scope = 'app' AND "appId" = $1 AND env = $2 AND name = $3 LIMIT 1`,
-              [appId, env, connection],
-            )
-          ).rows[0] ??
-          (
-            await this.#pool.query<{
-              id: string;
-              material: string;
-              injection: unknown;
-              credentialGeneration: number;
-            }>(
-              `SELECT s.id, s.material, s.injection, s."credentialGeneration" FROM app_secrets s
-                 JOIN app_secret_grants g ON g."secretId" = s.id AND g."appId" = $1
-                WHERE s.scope = 'global' AND s.env = $2 AND s.name = $3 LIMIT 1`,
-              [appId, env, connection],
-            )
-          ).rows[0]);
-
+        ? {
+            text: `SELECT id, material, injection, "credentialGeneration" FROM app_secrets
+                   WHERE scope = 'platform' AND name = $1`,
+            values: [connection],
+          }
+        : {
+            // Select the effective identity before joining its approval. An unapproved
+            // app-scoped shadow must block the previously approved global secret.
+            text: `SELECT s.id, s.material, s.injection, s."credentialGeneration" FROM (
+                     SELECT id, material, injection, "credentialGeneration" FROM app_secrets
+                     WHERE name = $2 AND env = $3 AND (
+                       (scope = 'app' AND "appId" = $1) OR (scope = 'global' AND EXISTS (
+                         SELECT 1 FROM app_secret_grants WHERE "secretId" = app_secrets.id AND "appId" = $1)))
+                     ORDER BY (scope = 'app') DESC LIMIT 1
+                   ) s JOIN secret_connection_bindings b ON b."secretId" = s.id
+                   WHERE b."appId" = $1 AND b.name = $2 AND b.env = $3 AND b.origin = $4`,
+            values: [appId, connection, env, origin],
+          };
+    const {
+      rows: [row],
+    } = await this.#pool.query<{
+      id: string;
+      material: string;
+      injection: unknown;
+      credentialGeneration: number;
+    }>(query);
     if (!row) return null;
-
     const injection = StoredInjectionRecipeSchema.parse(row.injection);
-    if (capability === "fetch") {
-      const bindings = await this.#pool.query<{ secretId: string }>(
-        `SELECT "secretId" FROM secret_connection_bindings WHERE "appId" = $1 AND origin = $2 AND name = $3 AND env = $4`,
-        [appId, origin, connection, env],
-      );
-      if (
-        (injection.kind === "oauth-service-account" || bindings.rows.length > 0) &&
-        bindings.rows[0]?.secretId !== row.id
-      )
-        return null;
-    }
     if (injection.kind === "oauth-service-account") {
       if (capability !== "fetch" || !transport) return null;
       if (!this.#tokenStore) throw new ServiceOAuthError("temporary_failure");

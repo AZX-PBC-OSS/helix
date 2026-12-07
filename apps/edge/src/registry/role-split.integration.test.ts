@@ -116,6 +116,15 @@ describe("helix_edge least-privilege grants", () => {
         pool.query("SELECT material FROM app_secrets WHERE scope = 'platform'"),
       ).rejects.toThrow(/permission denied/i);
 
+      // The signer cannot publish a new recipient for egress to trust.
+      expect(
+        (
+          await pool.query(
+            "SELECT has_table_privilege(current_user, 'secret_connection_bindings', 'INSERT, UPDATE, DELETE') AS writable",
+          )
+        ).rows[0].writable,
+      ).toBe(false);
+
       // Abuse-control counters (issue #13): the edge OWNS rate_counters — full
       // CRUD for the atomic upsert / clear / sweep.
       await expect(pool.query("SELECT count(*) FROM rate_counters")).resolves.toBeDefined();

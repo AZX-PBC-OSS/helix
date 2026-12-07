@@ -502,6 +502,7 @@ export class LaneWorld {
         instructionSecret: this.instructionSecret,
         exchangeSecret: exchangeSecret(),
         limits: { maxBodyBytes: 1024 * 1024, timeoutMs: 10_000 },
+        llmDestinations: [],
         managedIdentityConnections: [],
         allowPrivate: true,
         allowInsecureConnection: true,

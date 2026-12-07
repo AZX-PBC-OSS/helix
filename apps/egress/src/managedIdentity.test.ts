@@ -180,6 +180,7 @@ async function mint(claims: {
 
 function makeApp(resolver: SecretResolver) {
   const config = {
+    llmDestinations: [{ connection: "foundry", origin }],
     limits: { maxBodyBytes: 1024 * 1024, timeoutMs: 5000 },
     allowPrivate: true, // loopback echo upstream
     allowInsecureConnection: true, // loopback is http; the prod guard is pinned in adversarial.test.ts
@@ -216,6 +217,27 @@ describe("ManagedIdentityResolver over /proxy", () => {
     expect(res.statusCode).toBe(200);
     expect(res.json().authorization).toBe("Bearer live-mi-token");
     await app.close();
+  });
+
+  it("refuses an unconfigured port before storage or managed-identity acquisition", async () => {
+    const inner = stubInner();
+    const tokens = stubTokenProvider();
+    const app = makeApp(new ManagedIdentityResolver(inner, tokens, loopbackRules));
+    try {
+      const other = new URL(origin);
+      other.port = other.port === "8443" ? "8444" : "8443";
+      const token = await mint({ origin: other.origin, connection: "foundry", capability: "llm" });
+      const res = await app.inject({
+        method: "POST",
+        url: "/proxy",
+        headers: { [INSTRUCTION_HEADER]: token, [TARGET_HEADER]: other.href },
+      });
+      expect(res.statusCode).toBe(403);
+      expect(inner.resolve).not.toHaveBeenCalled();
+      expect(tokens.getToken).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
   });
 
   it("a fetch instruction naming the same connection gets nothing", async () => {

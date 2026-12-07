@@ -1,4 +1,8 @@
-import { stampSecretDeltas, restampSecretBindings } from "../connections/secretBindings.js";
+import {
+  stampSecretDeltas,
+  restampSecretBindings,
+  pruneSecretBindings,
+} from "../connections/secretBindings.js";
 import {
   applyDeltas,
   captureSnapshot,
@@ -391,6 +395,9 @@ export async function applyCapabilityChange(
       updated = await casPolicyWrite(tx, row, {
         capabilities: applied as unknown as Prisma.InputJsonValue,
       });
+      if (baselineDeltas.some((d) => d.path.startsWith("fetch.origins["))) {
+        await pruneSecretBindings(tx, row.id, applied);
+      }
       await tx.auditEvent.create({
         data: {
           appId: row.id,

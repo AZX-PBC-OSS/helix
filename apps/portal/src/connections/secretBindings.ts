@@ -12,12 +12,9 @@ import { AppError } from "../plugins/errors.js";
 
 type Db = Pick<PrismaClient, "appSecret" | "secretConnectionBinding">;
 
-export async function resolvedSecretStamps(
-  db: Db,
-  appId: string,
-  name: string,
-): Promise<SecretStamp[]> {
+export async function effectiveSecrets(db: Db, appId: string, name: string) {
   const rows = await db.appSecret.findMany({
+    select: { id: true, injection: true, env: true, scope: true },
     where: {
       name,
       OR: [
@@ -29,10 +26,19 @@ export async function resolvedSecretStamps(
   return (["prod", "dev"] as const).flatMap((env) => {
     const candidates = rows.filter((r) => r.env === env);
     const row = candidates.find((r) => r.scope === "app") ?? candidates[0];
-    if (!row) return [];
+    return row ? [{ ...row, env }] : [];
+  });
+}
+
+export async function resolvedSecretStamps(
+  db: Db,
+  appId: string,
+  name: string,
+): Promise<SecretStamp[]> {
+  return (await effectiveSecrets(db, appId, name)).map((row) => {
     const parsed = StoredInjectionRecipeSchema.safeParse(row.injection);
     if (!parsed.success) throw new AppError("validation_failed", "connection recipe is unreadable");
-    return [{ name, env, secretId: row.id, injection: parsed.data }];
+    return { name, env: row.env, secretId: row.id, injection: parsed.data };
   });
 }
 
@@ -47,9 +53,23 @@ export async function stampSecretDeltas(db: Db, appId: string, deltas: Delta[]):
   );
 }
 
+// Match the edge projection: the last entry for a canonical origin is effective.
+export function effectiveFetchOrigins(origins: NonNullable<Capabilities["fetch"]>["origins"]) {
+  return new Map(origins.map((entry) => [new URL(entry.origin).origin, entry]));
+}
+
+export async function pruneSecretBindings(db: Db, appId: string, caps: Capabilities) {
+  const keep = [...effectiveFetchOrigins(caps.fetch?.origins ?? [])].flatMap(([origin, entry]) =>
+    entry.connection ? [{ origin, name: entry.connection }] : [],
+  );
+  await db.secretConnectionBinding.deleteMany({
+    where: { appId, ...(keep.length ? { NOT: { OR: keep } } : {}) },
+  });
+}
+
 export async function secretBindingStatuses(db: Db, appId: string, caps: Capabilities) {
   return Promise.all(
-    (caps.fetch?.origins ?? [])
+    [...effectiveFetchOrigins(caps.fetch?.origins ?? []).values()]
       .filter((o) => o.connection)
       .map(async (o) => {
         const name = o.connection!;
@@ -59,17 +79,9 @@ export async function secretBindingStatuses(db: Db, appId: string, caps: Capabil
             where: { appId, origin: new URL(o.origin).origin, name },
           }),
         ]);
-        const guarded =
-          bindings.length > 0 || stamps.some((s) => s.injection.kind === "oauth-service-account");
         const effective =
-          !guarded ||
-          (stamps.length > 0 &&
-            stamps.every((s) => {
-              const binding = bindings.find((b) => b.env === s.env);
-              return s.injection.kind === "oauth-service-account" || binding
-                ? binding?.secretId === s.secretId
-                : true;
-            }));
+          stamps.length > 0 &&
+          stamps.every((s) => bindings.some((b) => b.env === s.env && b.secretId === s.secretId));
         return {
           origin: o.origin,
           name,
@@ -105,21 +117,11 @@ export async function approveSecretBindings(db: Db, appId: string, deltas: Delta
     if (!binding.connection) continue;
     const current = await resolvedSecretStamps(db, appId, binding.connection);
     const stamps = (d.secretStamps ?? []).map((s) => SecretStampSchema.parse(s));
-    // A pending request from an older portal must never bless newly introduced OAuth.
-    const guarded =
-      d.secretStamps !== undefined ||
-      current.some((s) => s.injection.kind === "oauth-service-account");
-    if (!guarded) continue;
-    if (JSON.stringify(stamps) !== JSON.stringify(current)) {
+    if (!d.secretStamps || JSON.stringify(stamps) !== JSON.stringify(current)) {
       throw new AppError("conflict", "the connection changed after filing; resubmit the manifest");
     }
     for (const s of stamps) {
       const key = { appId, origin: new URL(binding.origin).origin, name: s.name, env: s.env };
-      if (s.injection.kind !== "oauth-service-account") {
-        // Explicit approval of a static replacement ends the old OAuth fence.
-        await db.secretConnectionBinding.deleteMany({ where: key });
-        continue;
-      }
       await db.secretConnectionBinding.upsert({
         where: { appId_origin_name_env: key },
         create: { ...key, secretId: s.secretId },

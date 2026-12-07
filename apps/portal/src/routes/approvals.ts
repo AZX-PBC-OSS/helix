@@ -1,4 +1,4 @@
-import { approveSecretBindings } from "../connections/secretBindings.js";
+import { approveSecretBindings, pruneSecretBindings } from "../connections/secretBindings.js";
 import type { FastifyInstance } from "fastify";
 import {
   applyDeltas,
@@ -291,7 +291,11 @@ export async function approvalRoutes(app: FastifyInstance): Promise<void> {
       const visDelta = deltas.find((d) => d.path === "visibility");
       const data: Prisma.AppUpdateManyMutationInput = {};
       if (capDeltas.length > 0) {
-        data.capabilities = applyDeltas(effective, capDeltas) as unknown as Prisma.InputJsonValue;
+        const applied = applyDeltas(effective, capDeltas);
+        data.capabilities = applied as unknown as Prisma.InputJsonValue;
+        if (capDeltas.some((d) => d.path.startsWith("fetch.origins["))) {
+          await pruneSecretBindings(tx, request.appId, applied);
+        }
       }
       if (visDelta && visDelta.to === "public") {
         // Defense in depth: an approval filed before public was disabled must

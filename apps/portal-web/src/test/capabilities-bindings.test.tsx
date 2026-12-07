@@ -356,6 +356,18 @@ describe("CapabilitiesTab — the Reapproval-needed badge (criterion 8)", () => 
     );
   });
 
+  it("resubmits an unchanged manifest for a stale secret binding", async () => {
+    const origin = "https://api.example";
+    const manifest = manifestBody(
+      { fetch: { shim: false, origins: [{ origin, connection: "shared" }] } },
+      { secretBindings: [{ origin, name: "shared", effective: false }] },
+    );
+    const stub = stubApi({ manifest });
+    render();
+    await userEvent.click(await screen.findByRole("button", { name: "Save manifest" }));
+    await waitFor(() => expect(stub.putBodies).toEqual([{ capabilities: manifest.capabilities }]));
+  });
+
   it("does not show the badge while the stored binding is still effective", async () => {
     stubApi({
       manifest: manifestBody(

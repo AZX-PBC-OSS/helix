@@ -32,6 +32,7 @@ The ADR, feature, and review directories each have an index README.
 
 ## Operational rollout guides
 
+- [Credential destination cutover](runbooks/credential-destination-cutover.md)
 - [Production transport rollout: discovery worksheet and staged execution](runbooks/production-transport-rollout.md)
 
 ## Contributor procedures

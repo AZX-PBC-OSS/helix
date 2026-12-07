@@ -196,7 +196,7 @@ describe("service-account approval and lifecycle", () => {
     expect((await approve(refile.json().pending)).statusCode).toBe(200);
     expect((await inspect()).json().secretBindings).toMatchObject([{ effective: true }]);
   });
-  it("keeps ordinary static replacement self-service but requires approval to replace OAuth with static", async () => {
+  it("requires approval for static and OAuth replacements and prunes removed destinations", async () => {
     const { slug, appId } = await setup();
     const createStatic = () =>
       t.app.inject({
@@ -207,14 +207,14 @@ describe("service-account approval and lifecycle", () => {
       });
     await createStatic();
     expect((await approve((await save(slug)).json().pending)).statusCode).toBe(200);
-    expect(await t.prisma.secretConnectionBinding.count({ where: { appId } })).toBe(0);
+    expect(await t.prisma.secretConnectionBinding.count({ where: { appId } })).toBe(1);
     await t.app.inject({
       method: "DELETE",
       url: `/api/v1/apps/${slug}/secrets/service`,
       headers: owner,
     });
     await createStatic();
-    expect((await save(slug)).json().pending).toBeFalsy();
+    expect((await approve((await save(slug)).json().pending)).statusCode).toBe(200);
     await t.app.inject({
       method: "DELETE",
       url: `/api/v1/apps/${slug}/secrets/service`,
@@ -231,8 +231,52 @@ describe("service-account approval and lifecycle", () => {
     const refile = await save(slug);
     expect(refile.json().pending).toBeTruthy();
     expect((await approve(refile.json().pending)).statusCode).toBe(200);
+    expect(await t.prisma.secretConnectionBinding.count({ where: { appId } })).toBe(1);
+    const removed = await t.app.inject({
+      method: "PUT",
+      url: `/api/v1/apps/${slug}/manifest`,
+      headers: owner,
+      payload: { capabilities: {} },
+    });
+    expect(removed.statusCode).toBe(200);
     expect(await t.prisma.secretConnectionBinding.count({ where: { appId } })).toBe(0);
+    expect((await save(slug)).json().pending).toBeTruthy();
   });
+  it("requires approval for an existing app-creation declaration when a static key becomes available", async () => {
+    const slug = uniqueSlug();
+    const caps = { fetch: { origins: [{ origin: "https://api.example", connection: "service" }] } };
+    const created = await t.app.inject({
+      method: "POST",
+      url: "/api/v1/apps",
+      headers: owner,
+      payload: { slug, displayName: "At creation", capabilities: caps },
+    });
+    expect(created.statusCode).toBe(201);
+    const secret = await t.app.inject({
+      method: "POST",
+      url: `/api/v1/apps/${slug}/secrets`,
+      headers: owner,
+      payload: { name: "service", value: "fixture" },
+    });
+    expect(secret.statusCode).toBe(201);
+    const binding = { where: { appId: created.json().id } };
+    expect(await t.prisma.secretConnectionBinding.count(binding)).toBe(0);
+    const filed = await save(slug);
+    expect(filed.json().manifest.secretBindings).toMatchObject([{ effective: false }]);
+    expect((await approve(filed.json().pending)).statusCode).toBe(200);
+    expect(await t.prisma.secretConnectionBinding.findMany(binding)).toMatchObject([
+      { secretId: secret.json().id },
+    ]);
+    const rotated = await t.app.inject({
+      method: "POST",
+      url: `/api/v1/apps/${slug}/secrets/service/rotate`,
+      headers: owner,
+      payload: { value: "rotated-fixture" },
+    });
+    expect(rotated.statusCode).toBe(200);
+    expect((await save(slug)).json().pending).toBeFalsy();
+  });
+
   it("allows global dev credentials and never allows OAuth under platform scope", async () => {
     const name = `oauth-${randomUUID().slice(0, 8)}`;
     const response = await t.app.inject({

@@ -42,6 +42,8 @@ import {
   ATTR_METHOD,
   ATTR_OUTCOME,
   ATTR_PROVIDER_REF,
+  ATTR_REASON,
+  EGRESS_CREDENTIAL_REFUSAL,
   ATTR_TARGET_ORIGIN,
   ATTR_TARGET_PATH,
   ATTR_UPSTREAM_STATUS,
@@ -60,6 +62,7 @@ import { SsrfBlockedError, makeValidatingConnector } from "./ssrf.js";
  */
 
 export interface ProxyDeps {
+  llmDestinations: ReadonlyArray<{ connection: string; origin: string }>;
   instructionKey: Buffer;
   /** null ⇒ no secret store configured; secret-backed calls are refused. */
   resolver: SecretResolver | null;
@@ -86,6 +89,13 @@ const BODYLESS = new Set(["GET", "HEAD"]);
 function fail(reply: FastifyReply, status: number, code: FetchErrorCode, message: string): void {
   reply.header(OUTCOME_HEADER, status >= 500 ? "error" : "refusal");
   reply.code(status).send({ code, message });
+}
+
+function refuseCredential(reply: FastifyReply) {
+  trace
+    .getActiveSpan()
+    ?.setAttributes(egressSpanAttributes({ [ATTR_REASON]: EGRESS_CREDENTIAL_REFUSAL }));
+  return fail(reply, 403, "forbidden", "connection not found or not granted");
 }
 
 /**
@@ -427,6 +437,14 @@ export function makeProxyHandler(deps: ProxyDeps): ProxyHandler {
       if (target.protocol !== "https:" && !deps.allowInsecureConnection) {
         return fail(reply, 403, "forbidden", "secret-backed calls require https");
       }
+      if (
+        instruction.capability === "llm" &&
+        !deps.llmDestinations.some(
+          (d) => d.connection === instruction.connection && d.origin === target.origin,
+        )
+      ) {
+        return refuseCredential(reply);
+      }
       if (!deps.resolver) {
         return fail(reply, 502, "upstream_error", "secret store not configured");
       }
@@ -499,7 +517,7 @@ export function makeProxyHandler(deps: ProxyDeps): ProxyHandler {
         return fail(reply, 502, "upstream_error", "connection secret unavailable");
       }
       if (!resolved) {
-        return fail(reply, 403, "forbidden", "connection not found or not granted");
+        return refuseCredential(reply);
       }
       // Sealed row vs minted Entra token (ADR-0046) — two bounded values, and
       // the tell an operator needs when a Foundry-bound call misauthenticates.

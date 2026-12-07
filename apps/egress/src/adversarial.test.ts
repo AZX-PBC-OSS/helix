@@ -102,6 +102,7 @@ function makeApp(
   burnStore: InstructionBurnStore | null = null,
 ) {
   const config = {
+    llmDestinations: [{ connection: "anthropic", origin }],
     limits: { maxBodyBytes: 1024 * 1024, timeoutMs: 5000 },
     allowPrivate,
     // Loopback echo upstreams are http, so the cleartext-injection seam is open

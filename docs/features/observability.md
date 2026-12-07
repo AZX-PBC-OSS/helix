@@ -55,7 +55,7 @@ terminates untrusted traffic (decision 4).
 | `helix.egress.service_oauth.recovery` | Shared service-account acquisition/recovery, with bounded outcome and environment; duration includes lock waiting. |
 | `helix.egress.service_oauth.exchange` | One physical grant/refresh exchange, never one per waiter; outcomes `acquired`, `refreshed`, `fallback`, `temporary_failure`, `needs_attention`. |
 | `helix.egress.service_oauth.retire` | Independent sealed-token retirement pass; `retired` or `temporary_failure`. |
-| `helix.egress.proxy` | egress `POST /proxy` |
+| `helix.egress.proxy` | egress `POST /proxy`. A credential lookup or destination refusal sets `helix.reason=credential_not_authorized` and `helix.outcome=refusal`. |
 | `helix.egress.resolution` | egress delegated-call resolution — the span the proxy opens around resolving a `provider`-bearing instruction's caller connection; nests inside the proxy span, with the renewal span inside it when a renewal runs |
 | `helix.egress.exchange` | egress `POST /exchange` — the code-exchange operation |
 | `helix.egress.renewal` | egress token renewal — the operation the delegated-call resolution runs when an access token is expired; nests inside the resolution span, and its own duration is where the advisory lock's bounded wait is visible (ADR-0031 decision 15) |
