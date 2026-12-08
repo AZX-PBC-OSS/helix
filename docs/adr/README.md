@@ -73,3 +73,5 @@ This directory records the significant architecture decisions for Helix (the AZX
 - [0055 — Production transport protection](0055-production-transport.md)
 
 - [0056 — Published app contracts](0056-published-app-contracts.md) (Accepted)
+
+- [0057 — App tables](0057-app-tables.md) (Proposed)
