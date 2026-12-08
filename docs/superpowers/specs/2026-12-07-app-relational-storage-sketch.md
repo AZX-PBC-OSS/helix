@@ -31,10 +31,10 @@ keys it had to build:
 
 ## Decisions so far
 
-1. **Per-row access comes from a fixed vocabulary of rules** declared per table
-   in the manifest, approved by the owner like today's grants, enforced by the
-   edge from the verified session and again by Postgres RLS. No app-authored
-   policy expressions. Limiting to a core set is accepted.
+1. **Per-row access comes from a fixed set of named access patterns** (below),
+   one per table, approved like today's grants, enforced by the edge from the
+   verified session and again by Postgres RLS. No app-authored policy
+   expressions.
 2. **Storage is option 2: rows as JSONB documents in shared platform tables.**
    Rejected: per-app real Postgres schemas (per-deploy DDL, dynamic SQL in the
    trusted path, per-schema grants); a database per app (new infra, volumes,
@@ -46,16 +46,39 @@ keys it had to build:
 Out of scope for now: offline replica / outbox sync engines (apps keep their
 own), realtime subscriptions, file storage, aggregates beyond what's listed.
 
-## Rule vocabulary (starting set)
+## Access patterns (decided 2026-12-07, after the Astra review)
 
-- **read:** `owner` (row creator only) | `signed_in` (any signed-in user of the
-  app) | `{ group: <name> }` (members of a manifest-named Entra group).
-- **write:** the same three, granted independently of read.
-- **ownership:** the platform stamps `owner_oid` from the session (ADR-0048 `oid`)
-  on insert; the app can never set or change it.
-- **groups:** declared in the manifest as `name: <entra group id>`, owner-approved,
-  checked against the session's re-checked `groups` snapshot.
-- Anonymous write-only `collection` stays as is.
+Each table declares exactly one named pattern. Three questions per table: who
+**reads**, who **creates**, who **modifies** (update or delete). "Author" is the
+row's creator, stamped by the platform from the session (ADR-0048 `oid`) and
+never settable or changeable by the app.
+
+| Pattern | Read | Create | Modify | Typical use |
+|---|---|---|---|---|
+| `private` | author | any signed-in | author | my notes, drafts, routes |
+| `authored` | any signed-in | any signed-in | author | comments, posts, visit outcomes |
+| `shared` | any signed-in | any signed-in | any signed-in | collaborative lists |
+| `curated` | any signed-in | group | group | catalogs, settings, reference data |
+| `team` | group | group | group | internal team data |
+| `inbox` | group | any signed-in | nobody | feedback, submissions |
+
+- Modifiers are always a subset of readers. `inbox` is the only pattern where a
+  creator cannot read rows back, and nobody can modify its rows. This is why
+  the review's write-without-read findings (update/delete through an invisible
+  row) cannot arise.
+- Unique fields: allowed on `authored`, `shared`, `curated`, `team` (every
+  creator can see every row, so "already taken" reveals nothing hidden). On
+  `private`, uniqueness is per author. Not allowed on `inbox`.
+- Exposure order for approval: `private` < `team` < `curated` < `authored` <
+  `shared`; `inbox` is classified like collections. A move to a wider pattern
+  is an increase (admin approval, ADR-0016); a move to a narrower one is a
+  reduction and applies immediately.
+- Groups: declared in the manifest as `name: <entra group id>`, owner-approved,
+  checked against the session's re-checked `groups` snapshot. Changing the id
+  behind a name is an increase.
+- Today's anonymous `collection` stays as is.
+- Deferred until an app asks: a group-scoped `authored` (team reads, each
+  member modifies own).
 
 ## App side
 
@@ -74,28 +97,25 @@ capabilities:
           apiId:   { type: text, unique: true }
           units:   { type: number }
           details: { type: json }
-        read:  signed_in
-        write: { group: program-team }
+        access: curated
+        group: program-team
       routes:
         fields:
           name:   { type: text, required: true }
           status: { type: text, enum: [open, done] }
-        read:  owner
-        write: owner
+        access: private
       stops:
         fields:
           route:    { ref: routes, required: true }
           property: { ref: properties, required: true }
           position: { type: number }
-        read:  owner
-        write: owner
+        access: private
       outcomes:
         fields:
           property:  { ref: properties, required: true }
           kind:      { type: text, enum: [signed, declined, try_again] }
           visitedAt: { type: timestamp }
-        read:  signed_in
-        write: signed_in
+        access: authored
 ```
 
 ### Client
@@ -267,6 +287,37 @@ id; versions are per row id (uuid), so the shared-scope ABA blocker does not app
 Filters ride the GIN index; ordering by a non-system field sorts in memory.
 Fine at thousands of rows per table. A later `index: true` field option would
 let the portal create a partial expression index per (app, table, field).
+
+## Astra review (run 54a28d92, verdict not_ready) — fixes to fold in
+
+The SQL above is the pre-review sketch. The full design must apply:
+
+1. **Tiers:** reuse the existing partition (`apps/edge/src/db/partition.ts`):
+   `helix_edge` sees prod only, `helix_dev` dev only; extend
+   `role-split.integration.test.ts` to the new tables.
+2. **Uniques table** gets the same app/tier/row controls as `app_rows`.
+3. **Insert policy bug:** pass the proposed `owner_oid` to the rule check
+   (the sketch passes NULL, which rejects every author-only insert).
+4. **Immutable columns:** column-level UPDATE grant on `data`, `version`,
+   `updated_at`, `deleted_at` only; `id`, `owner_oid`, `env`, `app_id`, table
+   identity can never change. Asserted against the role.
+5–6. **Write without read / unique oracle:** resolved by the access patterns.
+7. **changes() completeness:** a timestamp plus delay cannot be complete. Use a
+   commit-ordered marker (`xid8` per row, readers advance only to the
+   snapshot's oldest open transaction). Expired cursors get a "resync" reply.
+8. **Approval:** `app_tables` reflects the effective approved state through
+   the ADR-0016 classifier, not promotion; reductions apply without a deploy.
+9. **Table identity:** each declared table gets an internal id; rows key on it,
+   so a reused name starts empty.
+
+Warnings to carry: the edge applies the read rule in its own SQL as well as
+RLS; includes respect each table's pattern before computing truncation;
+idempotency keys on insert; `If-Match` on delete; a total per-request budget
+for includes; equality filters use `@>` so the GIN index serves them; `FORCE
+ROW LEVEL SECURITY`; new rows count against `writesPerDay`; decide whether
+responses expose `owner_oid`; typed sort expressions shared by ORDER BY and
+cursor; cursor size limits. Full report:
+`~/.archon/workspaces/AZX-PBC-OSS/helix/artifacts/runs/54a28d92-69c3-4343-b696-7471dbf513f0/review-report.md`.
 
 ## Open questions
 
