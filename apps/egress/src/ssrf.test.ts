@@ -45,6 +45,9 @@ describe("isBlockedAddress — IPv6 forms now blocked", () => {
     "2001:0:0::1", // Teredo (2001::/23)
     "100::1", // discard-only
     "2001:db8::1", // documentation
+    "3fff:fff::1", // RFC 9637 documentation
+    "::8.8.8.8", // deprecated IPv4-compatible spelling
+    "::808:808", // same address after URL parsing
     "ff02::1", // multicast
   ])("blocks %s", (ip) => {
     expect(isBlockedAddress(ip)).toBe(true);
@@ -56,6 +59,8 @@ describe("isBlockedAddress — IPv6 public targets allowed", () => {
     "2606:4700:4700::1111", // Cloudflare DNS
     "2001:4860:4860::8888", // Google DNS
     "2a00:1450:4009:80f::200e", // Google
+    "2606:4700::a00:1", // ordinary IPv6 with private-looking low bits
+    "2606:4700::a9fe:a9fe", // ordinary IPv6 with link-local-looking low bits
     "::ffff:8.8.8.8", // public v4-mapped — extraction allows it
     "64:ff9b::8.8.8.8", // NAT64-to-public — extraction allows it
   ])("allows %s", (ip) => {
@@ -112,6 +117,16 @@ describe("IPv4 alternate literals are normalized by the URL parser, not isBlocke
 describe("resolveAndValidate — DNS AAAA rebind (mocked lookup)", () => {
   beforeEach(() => mockLookup.mockReset());
 
+  it("refuses a mixed DNS answer containing an IPv4-translated address", async () => {
+    resolveTo([
+      { address: "2606:4700::a00:1", family: 6 },
+      { address: "::ffff:0:a9fe:a9fe", family: 6 },
+    ]);
+    await expect(resolveAndValidate("api.partner.com", false)).rejects.toBeInstanceOf(
+      SsrfBlockedError,
+    );
+  });
+
   it("rejects a host whose AAAA is NAT64-embedded IMDS", async () => {
     resolveTo([{ address: "64:ff9b::a9fe:a9fe", family: 6 }]);
     await expect(resolveAndValidate("api.partner.com", false)).rejects.toBeInstanceOf(
@@ -164,6 +179,18 @@ describe("resolveAndValidate — DNS AAAA rebind (mocked lookup)", () => {
 
 describe("resolveAndValidate — IP-literal branch", () => {
   beforeEach(() => mockLookup.mockReset());
+
+  it.each([
+    "::ffff:0:7f00:1",
+    "::ffff:0:169.254.169.254",
+    "::ffff:0:0:7f00:1",
+    "::ffff:0:7f:1",
+    "::ffff:0:8.8.8.8",
+  ])("refuses the special-purpose literal %s before dialing", async (ip) => {
+    const { hostname } = new URL(`https://[${ip}]/`);
+    await expect(resolveAndValidate(hostname, false)).rejects.toBeInstanceOf(SsrfBlockedError);
+    expect(mockLookup).not.toHaveBeenCalled();
+  });
 
   it("strips brackets and blocks a mapped-loopback literal without a DNS lookup", async () => {
     await expect(resolveAndValidate("[::ffff:7f00:1]", false)).rejects.toBeInstanceOf(

@@ -57,6 +57,7 @@ describe("AppManifestSchema", () => {
     "https://[fd00::1]",
     "https://[fe80::1]",
     "https://[::ffff:192.168.1.1]",
+    "https://[::ffff:0:7f00:1]",
   ])("refuses %s in the manifest and the one-click origin grant", (origin) => {
     expect(CapabilitiesParse({ externalOrigins: [origin] }).success).toBe(false);
     expect(OriginGrantRequestSchema.safeParse({ origin }).success).toBe(false);
@@ -67,6 +68,7 @@ describe("AppManifestSchema", () => {
     "https://api.example.com/v1",
     "https://8.8.8.8",
     "https://[2606:4700:4700::1111]",
+    "https://[2606:4700::a00:1]",
   ])("permits %s in both external-origin write contracts", (origin) => {
     expect(CapabilitiesParse({ externalOrigins: [origin] }).success).toBe(true);
     expect(OriginGrantRequestSchema.safeParse({ origin }).success).toBe(true);
