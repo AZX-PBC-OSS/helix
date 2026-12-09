@@ -121,6 +121,7 @@ failure mode.
 | Event | Where |
 | --- | --- |
 | `boot.serving` | all four services, after `listen` |
+| `egress.dev_seam_enabled` | egress warns at startup when `EGRESS_ALLOW_PRIVATE` permits native loopback fixtures |
 | `db.pool_client_error` | every pooled DB client, all services |
 | `registry.load_failed` / `registry.never_loaded` / `registry.load_recovered` | `apps/edge/src/registry/listener.ts` |
 | `registry.operator_settings_failed` / `registry.operator_settings_recovered` | `apps/edge/src/registry/listener.ts` (warn once when the read starts failing, info when it recovers; apps keep serving, the anonymous pages keep the previous operator text) |

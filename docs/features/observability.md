@@ -20,6 +20,9 @@ Services export traces and metrics through OTLP. Vendor telemetry SDKs stay out
 of `apps/` and `packages/`; `infra/azure` configures the destination. Operators
 can use a different telemetry backend without changing service code.
 
+Egress emits a structured `egress.dev_seam_enabled` warning at startup when
+`EGRESS_ALLOW_PRIVATE` permits native loopback fixtures.
+
 ## Off unless configured
 
 `startTelemetry` constructs nothing — no provider, no exporter, no timer — and

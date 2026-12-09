@@ -69,7 +69,7 @@ export interface ProxyDeps {
   /** null ⇒ replay protection disabled (tests only); prod always sets it. */
   burnStore: InstructionBurnStore | null;
   limits: { maxBodyBytes: number; timeoutMs: number };
-  /** Dev/test seam — permit private/loopback targets (false in prod & adversarial tests). */
+  /** Dev/test seam — permit native loopback targets (false in prod & adversarial tests). */
   allowPrivate: boolean;
   /** Dev/test seam — permit secret injection into a cleartext http target (false in prod). */
   allowInsecureConnection: boolean;
