@@ -349,9 +349,8 @@ try {
       "Egress permits loopback targets for local development",
     );
   }
-  // A sub-three-label suffix (azure.com, co.uk) is a public-suffix-class pin —
-  // technically valid, practically a shared-zone grant. Warn, don't refuse: the
-  // operator may mean it, but they should have to read it once at boot.
+  // Short custom suffixes can still span many hosts. Known shared Azure AI
+  // zones and their parents have already been rejected by loadConfig.
   for (const rule of config.managedIdentityConnections) {
     if (rule.hostSuffix.split(".").length < 3) {
       app.log.warn(

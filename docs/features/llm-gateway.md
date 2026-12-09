@@ -308,8 +308,9 @@ The credential has two modes (ADR-0046 has the decision):
   Entra token (scope `https://ai.azure.com/.default`) per call, injecting `Authorization: Bearer`.
   Engaged only for connection names allowlisted in `EGRESS_MANAGED_IDENTITY_CONNECTIONS`
   (`foundry=<account-host>,foundry-openai=<account-host>`), only on the `llm` capability, and only
-  onto the pinned host — a forged instruction naming the connection but a foreign origin gets
-  nothing. When `infra/azure` creates the account (`deployFoundry`), all of this is wired by the
+  onto the account host or its subdomains. Egress refuses to start if a pin covers all of
+  `services.ai.azure.com`, `openai.azure.com`, or `cognitiveservices.azure.com`. For example,
+  use `foundry=contoso.services.ai.azure.com`. When `infra/azure` creates the account (`deployFoundry`), all of this is wired by the
   template; the account is deployed `disableLocalAuth` (no usable keys exist).
 - **Seeded key (local dev / BYO-with-key).** A stored `platform` row always wins over the mint, so
   dev — which has no managed identity — seeds the Foundry account key under the same connection
