@@ -195,22 +195,38 @@ describe("loadConfig", () => {
       const config = loadConfig({
         ...ENV,
         EGRESS_MANAGED_IDENTITY_CONNECTIONS:
-          "foundry=Services.AI.Azure.com, contoso=contoso.openai.azure.com",
+          "foundry=Contoso.Services.AI.Azure.com, contoso=contoso.openai.azure.com, speech=contoso.cognitiveservices.azure.com",
       });
       expect(config.managedIdentityConnections).toEqual([
-        { connection: "foundry", hostSuffix: "services.ai.azure.com" },
+        { connection: "foundry", hostSuffix: "contoso.services.ai.azure.com" },
         { connection: "contoso", hostSuffix: "contoso.openai.azure.com" },
+        { connection: "speech", hostSuffix: "contoso.cognitiveservices.azure.com" },
       ]);
+    });
+
+    it.each([
+      "services.ai.azure.com",
+      "openai.azure.com",
+      "cognitiveservices.azure.com",
+      " SERVICES.AI.AZURE.COM. ",
+      "ai.azure.com",
+      "azure.com",
+    ])("refuses a pin covering an entire shared Azure AI zone (%s)", (host) => {
+      expect(() =>
+        loadConfig({ ...ENV, EGRESS_MANAGED_IDENTITY_CONNECTIONS: `foundry=${host}` }),
+      ).toThrow(/pin the account host/);
     });
 
     it.each([
       ["foundry", "missing the =host-suffix half"],
       ["foundry=", "empty suffix"],
       ["foundry=.services.ai.azure.com", "leading-dot suffix"],
+      ["foundry=com.", "bare TLD with a root dot"],
+      ["foundry=contoso..services.ai.azure.com", "empty account label"],
       ["foundry=com", "bare TLD — would match the world"],
       ["foundry=https://services.ai.azure.com", "a URL, not a host suffix"],
-      ["Foundry=services.ai.azure.com", "a non-kebab connection name"],
-      ["foundry=services.ai.azure.com,foundry=openai.azure.com", "a duplicate connection"],
+      ["Foundry=contoso.services.ai.azure.com", "a non-kebab connection name"],
+      ["foundry=a.services.ai.azure.com,foundry=b.openai.azure.com", "a duplicate connection"],
     ])("refuses malformed entry %s (%s)", (value) => {
       expect(() => loadConfig({ ...ENV, EGRESS_MANAGED_IDENTITY_CONNECTIONS: value })).toThrow(
         /EGRESS_MANAGED_IDENTITY_CONNECTIONS/,

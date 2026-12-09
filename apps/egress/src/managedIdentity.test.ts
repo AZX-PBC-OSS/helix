@@ -25,7 +25,7 @@ import type { ResolvedConnection, SecretResolver } from "./secrets.js";
  * injection itself — not just the resolver's return value — is asserted.
  */
 
-const RULES = [{ connection: "foundry", hostSuffix: "services.ai.azure.com" }];
+const RULES = [{ connection: "foundry", hostSuffix: "contoso.services.ai.azure.com" }];
 const FOUNDRY_ORIGIN = "https://contoso.services.ai.azure.com";
 
 function stubTokenProvider(token = "mi-token"): TokenProvider & {
@@ -95,8 +95,9 @@ describe("ManagedIdentityResolver", () => {
   // connection but a foreign origin must get nothing.
   it.each([
     "https://attacker.example",
-    "https://evilservices.ai.azure.com", // suffix-lookalike, no dot boundary
-    "https://services.ai.azure.com.evil.example", // suffix-in-name trap
+    "https://other.services.ai.azure.com", // sibling account in the same shared zone
+    "https://evilcontoso.services.ai.azure.com", // suffix-lookalike, no dot boundary
+    "https://contoso.services.ai.azure.com.evil.example", // suffix-in-name trap
     "not a url",
   ])("refuses to mint onto foreign origin %s", async (origin) => {
     const tokens = stubTokenProvider();
@@ -105,7 +106,7 @@ describe("ManagedIdentityResolver", () => {
     expect(tokens.getToken).not.toHaveBeenCalled();
   });
 
-  it.each([FOUNDRY_ORIGIN, "https://a.b.services.ai.azure.com"])(
+  it.each([FOUNDRY_ORIGIN, "https://a.b.contoso.services.ai.azure.com"])(
     "accepts the pinned host or its subdomains (%s)",
     async (origin) => {
       const resolver = new ManagedIdentityResolver(stubInner(), stubTokenProvider(), RULES);

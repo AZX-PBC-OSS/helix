@@ -126,6 +126,14 @@ function requirePositiveMs(raw: string | undefined, fallback: number, name: stri
   return value;
 }
 
+// Each zone hosts endpoints for many Azure accounts. Rules match subdomains,
+// so pinning a zone or its parent would authorize every account beneath it.
+const SHARED_AZURE_AI_ZONES = [
+  "services.ai.azure.com", // Foundry accounts
+  "openai.azure.com", // Azure OpenAI accounts
+  "cognitiveservices.azure.com", // Azure AI Services accounts
+];
+
 /**
  * Parse `EGRESS_MANAGED_IDENTITY_CONNECTIONS`: comma-separated
  * `connection=host-suffix` pairs (`foundry=contoso.services.ai.azure.com` —
@@ -150,14 +158,19 @@ function parseManagedIdentityConnections(env: NodeJS.ProcessEnv): ManagedIdentit
         `EGRESS_MANAGED_IDENTITY_CONNECTIONS entry "${entry}" must be connection=host-suffix (kebab-case name)`,
       );
     }
-    if (
-      !/^[a-z0-9.-]+$/.test(hostSuffix) ||
-      !hostSuffix.includes(".") ||
-      hostSuffix.startsWith(".")
-    ) {
+    // Ignore the optional DNS root dot for validation only. Preserve the
+    // configured spelling for the resolver's existing dot-boundary match.
+    const dnsName = hostSuffix.replace(/\.$/, "");
+    if (!/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(dnsName)) {
       throw new Error(
         `EGRESS_MANAGED_IDENTITY_CONNECTIONS entry "${entry}" has an unusable host suffix ` +
           `(want a dotted DNS host like contoso.services.ai.azure.com — a bare TLD would match the world)`,
+      );
+    }
+    if (SHARED_AZURE_AI_ZONES.some((zone) => zone === dnsName || zone.endsWith(`.${dnsName}`))) {
+      throw new Error(
+        `EGRESS_MANAGED_IDENTITY_CONNECTIONS entry "${entry}" covers a shared Azure AI zone; ` +
+          `pin the account host (for example, contoso.services.ai.azure.com)`,
       );
     }
     if (seen.has(connection)) {
