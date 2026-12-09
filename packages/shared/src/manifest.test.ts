@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { OriginGrantRequestSchema } from "./api.js";
 import { AppManifestSchema, FetchConnectionSchema, isValidServiceWorkerScope } from "./manifest.js";
 import { VisibilitySchema } from "./visibility.js";
 
@@ -37,9 +38,38 @@ describe("AppManifestSchema", () => {
     expect(parsed.capabilities.externalOrigins).toEqual([]);
   });
 
-  it("rejects non-URL external origins", () => {
-    const result = CapabilitiesParse({ externalOrigins: ["not a url"] });
-    expect(result.success).toBe(false);
+  it.each([
+    "not a url",
+    "http://api.example.com",
+    "http://169.254.169.254",
+    "wss://api.example.com",
+    "https://localhost:8443",
+    "https://app.LOCALHOST.",
+    "https://printer.local.",
+    "https://printer",
+    "https://*.example.com",
+    "https://*.com",
+    "https://user@api.example.com",
+    "https://10.0.0.5",
+    "https://127.1",
+    "https://169.254.169.254",
+    "https://[::1]",
+    "https://[fd00::1]",
+    "https://[fe80::1]",
+    "https://[::ffff:192.168.1.1]",
+  ])("refuses %s in the manifest and the one-click origin grant", (origin) => {
+    expect(CapabilitiesParse({ externalOrigins: [origin] }).success).toBe(false);
+    expect(OriginGrantRequestSchema.safeParse({ origin }).success).toBe(false);
+  });
+
+  it.each([
+    "https://api.example.com:8443",
+    "https://api.example.com/v1",
+    "https://8.8.8.8",
+    "https://[2606:4700:4700::1111]",
+  ])("permits %s in both external-origin write contracts", (origin) => {
+    expect(CapabilitiesParse({ externalOrigins: [origin] }).success).toBe(true);
+    expect(OriginGrantRequestSchema.safeParse({ origin }).success).toBe(true);
   });
 
   it("parses the fetch capability with defaults and keyless/bound origins", () => {

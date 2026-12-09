@@ -59,7 +59,16 @@ describe("buildAppCsp — per-app external origins (§6.2)", () => {
   });
 
   it("drops invalid origins (fail-closed — never widen on garbage)", () => {
-    const d = parse(buildAppCsp(["not a url", ""]));
+    const d = parse(
+      buildAppCsp([
+        "not a url",
+        "",
+        "https://[::1]",
+        "http://169.254.169.254",
+        "https://*.example.com",
+      ]),
+    );
+    expect(d.get("img-src")).toBe(directives.get("img-src"));
     expect(d.get("connect-src")).toBe("'self'");
   });
 

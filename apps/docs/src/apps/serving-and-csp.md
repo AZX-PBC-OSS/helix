@@ -37,6 +37,11 @@ options:
   `/_api/fetch/<url>`. This needs a `fetch.origins` grant.
 - Ask for an `externalOrigins` grant, which adds the origin to `connect-src` and
   `img-src`. Use it for public, keyless APIs that allow cross-origin requests.
+  Specify an HTTPS URL for one host. The grant covers its entire origin,
+  including when the URL contains a path. Helix rejects wildcard hosts,
+  single-label names, `.localhost` and `.local` names, and private, loopback
+  or link-local IP literals. The browser resolves approved DNS names on the
+  user’s network.
 
 Both grants need admin approval. Each upload runs a CSP lint that warns about
 origins this policy will block, so read those warnings before you promote.
