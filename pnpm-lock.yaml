@@ -141,6 +141,9 @@ catalogs:
     globals:
       specifier: ^17.6.0
       version: 17.6.0
+    ipaddr.js:
+      specifier: 2.4.0
+      version: 2.4.0
     jose:
       specifier: ^6.2.3
       version: 6.2.9
@@ -841,6 +844,9 @@ importers:
 
   packages/shared:
     dependencies:
+      ipaddr.js:
+        specifier: 'catalog:'
+        version: 2.4.0
       jose:
         specifier: 'catalog:'
         version: 6.2.9
