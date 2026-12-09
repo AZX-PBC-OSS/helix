@@ -85,6 +85,20 @@ Span attributes are **stricter**: `spanUrlAttributes` drops the query wholesale
 rather than scanning it (ADR-0037 decision 6). A log line's query is
 occasionally useful for debugging; a span's never is.
 
+## Egress error logs
+
+A parser or vendor error can include plaintext credential material in its message,
+stack, cause, or custom fields. On egress, log the error under the top-level
+`err` key with a fixed description of the operation. The serializer records the
+error type, a recognized platform error code when available, and up to three
+source locations from known credential-handling modules. Each location identifies
+a module, line and column. The same code allowlist applies to `vaultCode`.
+Other error details are discarded. A bare error or an error passed with its own
+message gets the fixed log message `egress error`.
+
+Use the event and request ID to correlate an opaque response with its diagnostic.
+The request handler emits `egress.unhandled_error` for an unexpected exception.
+
 ## The `event` convention
 
 `event: "<domain>.<verb>"` — lowercase, snake_case verb, past tense for

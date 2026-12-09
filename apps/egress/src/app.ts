@@ -1,8 +1,8 @@
 import Fastify, { type FastifyServerOptions, type FastifyInstance } from "fastify";
 import { HealthStatusSchema, OUTCOME_HEADER } from "@azx-pbc/shared";
-import { traceContextMixin } from "@azx-pbc/telemetry/correlation";
+import { egressLogger } from "./errorLogging.js";
 import { BodyTooLargeError } from "@azx-pbc/shared/bodyCap";
-import { loggerOption, requestIdOptions } from "@azx-pbc/shared/logging";
+import { requestIdOptions } from "@azx-pbc/shared/logging";
 import type { EgressConfig } from "./config.js";
 import type { SecretResolver } from "./secrets.js";
 import type { InstructionBurnStore } from "./burn.js";
@@ -71,17 +71,11 @@ const UNWIRED_EXCHANGE: ExchangeDeps = {
 
 export function buildApp(
   deps: EgressDeps,
-  /** Test seam: replace the pino logger wholesale (a capture stream for the
-   * log-scan suites). Production always uses the redacting `loggerOption`. */
+  /** Test seam for capturing emitted log lines. */
   loggerOverride?: FastifyServerOptions["logger"],
 ): FastifyInstance {
-  // The same redacting serializer the edge and portal use (issue #20). Nothing
-  // here is query-borne today — `POST /proxy` carries the attested instruction
-  // in a header and the target in another — so this is for the next route, not
-  // a live leak.
   const app = Fastify({
-    logger:
-      loggerOverride ?? loggerOption(undefined, { prefix: "EGRESS", mixin: traceContextMixin }),
+    logger: egressLogger(loggerOverride),
     // The ONE service that adopts its caller's request id. Its only caller is
     // the edge, over a hop whose authority comes from the signed instruction
     // (ADR-0013) — and adopting it is what joins the two halves of a
@@ -108,7 +102,7 @@ export function buildApp(
   // secrets that is a leak channel, not just noise: V8 embeds a ~10-character
   // prefix of its input in a `JSON.parse` message, so a throw anywhere near
   // credential material would hand the app a fragment of a live key. Answer with
-  // a fixed opaque body and keep the detail on the log, where it belongs. Every
+  // a fixed opaque body. The egress logger retains bounded diagnostics. Every
   // deliberate refusal already returns through the proxy's own `fail()`, so
   // reaching here at all means an unhandled throw, or a streamed upstream body
   // that failed before its first chunk was flushed.
