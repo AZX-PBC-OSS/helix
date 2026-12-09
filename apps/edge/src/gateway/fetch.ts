@@ -46,10 +46,8 @@ import { withRootSpan } from "../telemetry.js";
  * refusal (`quota_blocked`), and a request body known to be over the cap
  * before minting (`too_large`). A body that trips the cap while streaming has
  * already reached egress and records `refusal`, status 413. See
- * `fetchPolicy.ts` for the reason. The target's query string is never persisted
- * (that is where credentials are conventionally placed) — but the path is, and
- * a path can carry a secret too: see `fetchPathOf` in `usage.ts` for why no
- * heuristic tries to spot one.
+ * `fetchPolicy.ts` for the reason. The ledger takes only the target pathname and masks
+ * credential-shaped segments before insertion (ADR-0021).
  */
 
 export interface FetchGatewayRuntime {

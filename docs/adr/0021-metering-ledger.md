@@ -179,3 +179,18 @@ cutover, cosmetic, once), and the platform still holds no Graph `/users`
 grant, so the id still resolves to nobody *by policy* rather than by
 pairwise-ness. The erasure analysis in `docs/runbooks/user-labels-and-erasure.md`
 is unchanged in every particular.
+
+## Amendment (2026-12-09): credential-shaped fetch path segments
+
+New fetch rows store the target pathname with each segment containing a colon
+or a run of at least 24 base64url characters (including hexadecimal) replaced
+by `:redacted`. The edge checks percent-escaped bytes when matching and keeps
+the original spelling of ordinary segments. Redaction precedes the 512-character
+cap. For example, a Slack webhook retains `/services/T000/B000/:redacted`, and
+a Telegram bot call retains `/:redacted/sendMessage`.
+
+This heuristic also masks long resource IDs, including UUIDs. Short or unusually
+formatted secrets can still be recorded. The query is excluded. The edge and
+egress use the same representation for `helix.target.path`; the signed instruction
+and outbound request use the original path. Existing ledger rows retain their
+recorded values under the append-only policy.

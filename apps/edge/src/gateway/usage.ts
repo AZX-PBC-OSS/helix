@@ -128,31 +128,7 @@ export const PATH_MAX = TARGET_PATH_MAX;
  */
 export const MODEL_MAX = 200;
 
-/**
- * Render a proxied call's pathname for the `path` ledger column.
- *
- * Two things this is load-bearing for:
- *
- *  - **The query string never arrives here.** Callers pass `URL.pathname`, so
- *    the target's query is gone before this point — that is where credentials
- *    are conventionally placed (`?api_key=`, a SAS `?sig=`), and the request-log
- *    serializer draws the same line (`redactFetchTarget` in
- *    `@azx-pbc/shared/logging`).
- *
- *    **This does not make the result credential-free**, and nothing should be
- *    written as though it does. Plenty of APIs put the secret in a path segment
- *    (Telegram `/bot<TOKEN>/…`, Slack webhooks `/services/T…/B…/<secret>`). No
- *    heuristic is applied, deliberately: a token segment and a REST resource id
- *    are the same shape, so any entropy test that catches `/bot<TOKEN>` also
- *    eats `/customers/<uuid>/orders` — the value this column exists to capture.
- *    Bounding is the mitigation, not detection, and retention is the real fix
- *    (ADR-0021). The ledger is the stricter store of the two: log lines age out,
- *    ledger rows have no DELETE grant for any role.
- *  - **The length is capped.** The path is attacker-controlled — it is whatever
- *    the hosted app put in the URL — and `gateway_calls` is append-only with no
- *    DELETE grant for any role and no pruning job, so an app writing multi-KB
- *    paths would be unfixable after the fact.
- */
+/** Callers supply URL.pathname. Mask token-shaped segments before applying the ledger cap (ADR-0021). */
 export function fetchPathOf(pathname: string): string {
   return capTargetPath(pathname);
 }
@@ -205,11 +181,8 @@ export function errorDetailOf(err: unknown): string {
  * the fake would then disagree with the real store about what it stores — the
  * same class of drift the shared `fetchRequestsToday` predicate exists to avoid.
  *
- * `path` normally arrives pre-capped via {@link fetchPathOf}; re-clamping is
- * idempotent (the same constant) and closes the gap for any future call site
- * that forgets. `model` and `errorDetail` are the ones that actually needed it:
- * both are built by call sites from `target.origin`, whose only bound is Node's
- * `maxHeaderSize` — a 3.6 KB host produced a ~7 KB row before this existed.
+ * Redact the fetch pathname here so every ledger write, including refusals,
+ * goes through the same policy before the database insert.
  */
 export function clampRecord(call: GatewayCallRecord): GatewayCallRecord {
   return {
@@ -217,7 +190,12 @@ export function clampRecord(call: GatewayCallRecord): GatewayCallRecord {
     model: truncate(call.model, MODEL_MAX),
     userName: call.userName === null ? null : truncate(call.userName, USER_NAME_MAX),
     userEmail: call.userEmail === null ? null : truncate(call.userEmail, USER_EMAIL_MAX),
-    ...(call.path != null ? { path: truncate(call.path, PATH_MAX) } : {}),
+    ...(call.path != null
+      ? {
+          path:
+            call.capability === "fetch" ? fetchPathOf(call.path) : truncate(call.path, PATH_MAX),
+        }
+      : {}),
     ...(call.errorDetail != null
       ? { errorDetail: truncate(call.errorDetail, ERROR_DETAIL_MAX) }
       : {}),

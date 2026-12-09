@@ -76,12 +76,18 @@ describe("egressSpanAttributes", () => {
     // Recording one value at two lengths is exactly what the edge's comment
     // exists to prevent, and the path is attacker-controlled on a retained
     // backend.
-    const long = `/${"a".repeat(TARGET_PATH_MAX * 2)}`;
+    const long = "/api".repeat(TARGET_PATH_MAX);
     const attrs = egressSpanAttributes({ "helix.target.path": long });
     const recorded = attrs["helix.target.path"] as string;
 
     expect(recorded.length).toBeLessThanOrEqual(TARGET_PATH_MAX + 1); // + the ellipsis
     expect(recorded.endsWith("…")).toBe(true);
+  });
+
+  it("masks credential-shaped target path segments on the egress span", () => {
+    expect(egressSpanAttributes({ "helix.target.path": "/bot123:fixture/sendMessage" })).toEqual({
+      "helix.target.path": "/:redacted/sendMessage",
+    });
   });
 
   it("leaves a short path untouched", () => {

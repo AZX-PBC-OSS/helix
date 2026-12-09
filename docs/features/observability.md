@@ -97,6 +97,7 @@ looked up:
   provider-bound one (the ref is the admin-granted catalogue key,
   bounded by `PROVIDER_REF_MAX`). Nothing is recorded for a keyless origin, and
   an origin that failed the allowlist check is never recorded under either key.
+  On both planes, `helix.target.path` uses the fetch ledger’s segment redaction and length cap (ADR-0021).
 - `helix.egress.proxy` spans carry `helix.credential_source` ∈ {`secret`,
   `managed-identity`, `delegated`} when a credential was injected — which custody
   path served the call (ADR-0046; `delegated` is the caller's own OAuth

@@ -69,8 +69,28 @@ describe("fetchPathOf", () => {
     expect(fetchPathOf("/users/octocat")).toBe("/users/octocat");
   });
 
+  it.each([
+    ["/bot123456:fixture/sendMessage", "/:redacted/sendMessage"],
+    ["/services/T000/B000/XXXXXXXXXXXXXXXXXXXXXXXX", "/services/T000/B000/:redacted"],
+    ["/v1/users/42/repos", "/v1/users/42/repos"],
+    ["/" + "x".repeat(23), "/" + "x".repeat(23)],
+    ["/hooks/" + "%61".repeat(24), "/hooks/:redacted"],
+    ["/bot123%3afake%zz/send", "/:redacted/send"],
+    ["/v1//a%2Fb/caf%C3%A9/", "/v1//a%2Fb/caf%C3%A9/"],
+    ["/tags/" + "0123abcd".repeat(3) + ".json", "/tags/:redacted"],
+  ])("records %s as %s", (path, expected) => {
+    expect(fetchPathOf(path)).toBe(expected);
+  });
+
+  it("redacts a token straddling the cap before truncating the path", () => {
+    const prefix = "/a".repeat(PATH_MAX / 2 - 4) + "/";
+    expect(fetchPathOf(prefix + "s".repeat(30))).toBe(
+      (prefix + ":redacted").slice(0, PATH_MAX) + "…",
+    );
+  });
+
   it("truncates a pathological path to the ledger column budget", () => {
-    const path = fetchPathOf(`/${"a".repeat(PATH_MAX + 200)}`);
+    const path = fetchPathOf("/api".repeat(PATH_MAX));
 
     expect(path).toHaveLength(PATH_MAX + 1);
     expect(path.endsWith("…")).toBe(true);
@@ -78,8 +98,7 @@ describe("fetchPathOf", () => {
 });
 
 /**
- * `clampRecord` — the store-level backstop. `path` arrives pre-capped via
- * `fetchPathOf`, but `model` and `errorDetail` are built by call sites from
+ * `clampRecord` — the store-level backstop. `model` and `errorDetail` are built by call sites from
  * `target.origin`, whose only bound is Node's `maxHeaderSize`. Shared by
  * `PgUsageStore` and the test fake so both agree on what gets stored.
  */
@@ -116,10 +135,17 @@ describe("clampRecord", () => {
   });
 
   it("is idempotent on an already-capped path", () => {
-    const once = clampRecord({ ...base, path: fetchPathOf(`/${"a".repeat(PATH_MAX + 100)}`) });
+    const once = clampRecord({ ...base, path: fetchPathOf("/api".repeat(PATH_MAX)) });
     const twice = clampRecord(once);
     expect(twice.path).toEqual(once.path);
     expect(twice.path).toHaveLength(PATH_MAX + 1);
+  });
+
+  it("keeps the ellipsis when a redacted segment ends exactly at the cap", () => {
+    const prefix = "/a".repeat((PATH_MAX - "/:redacted".length) / 2);
+    const once = clampRecord({ ...base, path: prefix + "/" + "a".repeat(24) + "/tail" });
+    expect(once.path).toBe(prefix + "/:redacted…");
+    expect(clampRecord(once).path).toBe(once.path);
   });
 
   it("leaves an absent path and errorDetail absent rather than nulling them", () => {

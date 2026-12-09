@@ -430,6 +430,34 @@ describe("/_api/fetch", () => {
     await app.close();
   });
 
+  it("redacts fetch ledger paths on success and refusal while signing and forwarding the original target", async () => {
+    const { app, usage, egress } = buildFetchEdge();
+    const path = "/services/T000/B000/" + "X".repeat(24);
+    const query = "?key=query-fixture";
+    try {
+      for (const [origin, status] of [
+        ["https://api.github.com", 200],
+        ["https://other.example", 403],
+      ] as const) {
+        const res = await app.inject({
+          method: "GET",
+          url: `/_api/fetch/${origin}${path}${query}`,
+          headers: { ...HOST, origin: ORIGIN },
+        });
+        expect(res.statusCode).toBe(status);
+        expect(usage.records.at(-1)).toMatchObject({
+          model: origin,
+          path: "/services/T000/B000/:redacted",
+        });
+      }
+      expect(egress.calls).toHaveLength(1);
+      expect(egress.calls[0]!.target).toBe(`https://api.github.com${path}${query}`);
+      expect(await decode(egress.calls[0]!.instruction)).toMatchObject({ path, query });
+    } finally {
+      await app.close();
+    }
+  });
+
   it("caps the origin it records for an absurd host", async () => {
     // `model` carries `target.origin` on a fetch row, and on a denial that
     // origin is whatever the app put in the URL — bounded only by Node's
@@ -451,7 +479,7 @@ describe("/_api/fetch", () => {
     const { app, usage } = buildFetchEdge();
     await app.inject({
       method: "GET",
-      url: `/_api/fetch/https://api.github.com/${"a".repeat(PATH_MAX + 200)}`,
+      url: `/_api/fetch/https://api.github.com${"/api".repeat(PATH_MAX)}`,
       headers: { ...HOST, origin: ORIGIN },
     });
     const record = usage.records.find((r) => r.capability === "fetch");
