@@ -317,7 +317,7 @@ async function meterPolicyDenial(
         outputTokens: 0,
         outcome,
         statusCode,
-        path: fetchPathOf(target.pathname),
+        path: target.pathname,
         method,
         errorDetail,
       })
@@ -428,7 +428,7 @@ export async function runFetchPolicy(
           outputTokens: 0,
           outcome: "quota_blocked",
           statusCode: 429,
-          path: fetchPathOf(target.pathname),
+          path: target.pathname,
           method,
         })
         .catch((err: unknown) => call.log.warn({ err }, "gateway usage record failed"));
@@ -518,9 +518,8 @@ export async function runFetchPolicy(
         durationMs,
         statusCode: extra.statusCode ?? null,
         errorDetail: extra.errorDetail ?? null,
-        // `pathname` only — the query is dropped and the value is capped. See
-        // `fetchPathOf`; the same line is drawn by the log serializer.
-        path: fetchPathOf(target.pathname),
+        // The store redacts credential-shaped segments. The query never enters the record.
+        path: target.pathname,
         method,
       })
       .catch((err: unknown) =>

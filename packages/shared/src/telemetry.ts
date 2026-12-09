@@ -1382,22 +1382,25 @@ export type EgressRetirePassOutcome = (typeof EGRESS_RETIRE_PASS_OUTCOMES)[numbe
  * Duration buckets in milliseconds. LLM streams often exceed OTel's default
  * 10-second upper bucket, so extend the range to measure tail latency.
  */
-/**
- * Maximum recorded target-path length before the ellipsis. Match the
- * gateway_calls.path cap on both edge and egress.
- *
- * This bounds attacker-controlled retained data; it does not redact secrets
- * embedded in path segments. See fetchPathOf in apps/edge/src/gateway/usage.ts.
- */
+/** Maximum recorded target-path length before the ellipsis, on both planes. */
 export const TARGET_PATH_MAX = 512;
 
-/**
- * Apply {@link TARGET_PATH_MAX}. Kept here rather than in either plane so the
- * one definition is reachable from both — this module imports nothing, which is
- * what lets egress use it without reaching into `apps/edge`.
- */
+/** Format a URL.pathname for the fetch ledger and the helix.target.path span attribute. */
 export function capTargetPath(pathname: string): string {
-  return pathname.length > TARGET_PATH_MAX ? `${pathname.slice(0, TARGET_PATH_MAX)}…` : pathname;
+  // URL.pathname percent-encodes a literal ellipsis. Preserve the truncation
+  // marker if a previously formatted path is passed through a second time.
+  const redacted = pathname.replace(/[^/…]+/gu, (segment) => {
+    // Inspect escaped bytes without changing the spelling of ordinary paths. A
+    // malformed escape must not hide other, valid escapes in the same segment.
+    const bytes = segment.includes("%")
+      ? segment.replace(/%([0-9a-f]{2})/gi, (_, hex: string) =>
+          String.fromCharCode(parseInt(hex, 16)),
+        )
+      : segment;
+    return /:|[A-Za-z0-9_-]{24}/.test(bytes) ? ":redacted" : segment;
+  });
+  // Classify complete segments first so truncation cannot retain a token prefix.
+  return redacted.length > TARGET_PATH_MAX ? `${redacted.slice(0, TARGET_PATH_MAX)}…` : redacted;
 }
 
 export const DURATION_BUCKETS_MS = [
