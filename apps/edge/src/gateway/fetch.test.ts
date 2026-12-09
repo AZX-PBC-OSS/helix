@@ -485,6 +485,70 @@ describe("/_api/fetch", () => {
     await app.close();
   });
 
+  describe("canonical fetch origins", () => {
+    // The registry stores the approved IDN (bücher.example) in ASCII form.
+    const origin = "https://xn--bcher-kva.example";
+    const connections = new Map<string, ProxiedOriginCredential>([
+      [origin, { kind: "secret", connection: "catalog" }],
+    ]);
+
+    it.each([
+      "https://xn--bcher-kva.example",
+      "https://XN--BCHER-KVA.EXAMPLE",
+      "https://xn--bcher-kva.example:443",
+      "https://%78n--bcher-kva.example",
+      encodeURI("https://bücher.example"),
+      encodeURIComponent("https://bücher.example"),
+    ])("forwards and signs the approved origin for %s", async (input) => {
+      const { app, egress } = buildFetchEdge({ connections });
+      try {
+        const res = await app.inject({
+          method: "GET",
+          url: `/_api/fetch/${input}/catalog?q=book`,
+          headers: { ...HOST, origin: ORIGIN },
+        });
+        expect(res.statusCode).toBe(200);
+        expect(egress.calls).toHaveLength(1);
+        const call = egress.calls[0]!;
+        expect(call.target).toBe(`${origin}/catalog?q=book`);
+        expect(await decode(call.instruction)).toMatchObject({
+          origin,
+          connection: "catalog",
+          path: "/catalog",
+          query: "?q=book",
+          method: "GET",
+        });
+      } finally {
+        await app.close();
+      }
+    });
+
+    it.each([
+      "https://xn--bcher-kva.example@other.example",
+      encodeURIComponent("https://xn--bcher-kva.example@other.example"),
+      "https://xn--bcher-kva.example%2eother.example",
+      "https://xn--bcher-kva.example.",
+      "https://xn--bcher-kva.example:8443",
+      "http://xn--bcher-kva.example",
+      encodeURI("https://büchér.example"),
+      "https://xn--bchr-dpa5i.example",
+    ])("refuses %s before forwarding to egress", async (input) => {
+      const { app, egress } = buildFetchEdge({ connections });
+      try {
+        const res = await app.inject({
+          method: "GET",
+          url: `/_api/fetch/${input}/catalog?q=book`,
+          headers: { ...HOST, origin: ORIGIN },
+        });
+        expect(res.statusCode).toBe(403);
+        expect(res.json().code).toBe("forbidden");
+        expect(egress.calls).toHaveLength(0);
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
   it("caps how many denials it meters, while still refusing every one", async () => {
     // The denial write is the one ledger append no other gate bounds: the
     // per-IP limiter skips authenticated callers, the allowlist check returns
