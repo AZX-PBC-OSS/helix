@@ -142,8 +142,8 @@ XML can execute script). The split:
   `/_api/*`), `form-action 'self'`, `frame-ancestors 'none'`, `base-uri 'self'`.
 - **Relaxed / code-provenance** (vibe-coded apps inline/eval freely): `script-src`/`style-src`
   with `'unsafe-inline' 'unsafe-eval'` + a curated CDN allowlist (cdnjs, jsDelivr, unpkg, esm.sh,
-  tailwind, Google Fonts). `img-src https: data: blob:` stays open — an acknowledged exfil-via-
-  navigation trade-off (§4.4).
+  tailwind, Google Fonts). By default, `img-src https: data: blob:` permits remote images without
+  a grant. With `EDGE_RESTRICT_IMAGE_ORIGINS=true`, the image baseline is `'self' data: blob:`.
 
 An app's approved `externalOrigins` (from its manifest, gated through the approvals
 write-gate) extend both `connect-src` and `img-src`. Origins are reduced to bare CSP sources

@@ -57,6 +57,7 @@ describe("loadConfig", () => {
     expect(config.blob.provider).toBe("azure");
     expect(config.blob.container).toBe("app-bundles");
     expect(config.allowUnauthenticated).toBe(false);
+    expect(config.restrictImageOrigins).toBe(false);
     expect(config.reconcileIntervalMs).toBe(60_000);
     expect(config.statementTimeoutMs).toBe(10_000);
     expect(config.auth).toBeNull();
@@ -86,6 +87,7 @@ describe("loadConfig", () => {
   it("honors overrides", () => {
     const config = loadConfig({
       ...ENV,
+      EDGE_RESTRICT_IMAGE_ORIGINS: "true",
       EDGE_BASE_DOMAIN: "AZX.Helix.AzxLabs.io",
       BLOB_CONTAINER: "bundles",
       EDGE_DEV_ALLOW_UNAUTHENTICATED: "true",
@@ -95,6 +97,7 @@ describe("loadConfig", () => {
     expect(config.baseDomain).toBe("azx.helix.azxlabs.io");
     expect(config.blob.container).toBe("bundles");
     expect(config.allowUnauthenticated).toBe(true);
+    expect(config.restrictImageOrigins).toBe(true);
     expect(config.reconcileIntervalMs).toBe(5000);
     expect(config.statementTimeoutMs).toBe(3000);
   });

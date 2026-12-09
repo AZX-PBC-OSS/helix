@@ -34,11 +34,18 @@ describe("APP_CSP strict data-flow directives", () => {
 });
 
 describe("APP_CSP relaxed code-provenance directives", () => {
-  it("permits inline scripts and eval (vibe-coded single-file apps)", () => {
-    const script = directives.get("script-src") ?? "";
-    expect(script).toContain("'unsafe-inline'");
-    expect(script).toContain("'unsafe-eval'");
-    expect(script).toContain("'wasm-unsafe-eval'");
+  it("pins the script execution modes and all five script CDNs", () => {
+    expect(directives.get("script-src")?.split(" ")).toEqual([
+      "'self'",
+      "'unsafe-inline'",
+      "'unsafe-eval'",
+      "'wasm-unsafe-eval'",
+      "https://cdnjs.cloudflare.com",
+      "https://cdn.jsdelivr.net",
+      "https://unpkg.com",
+      "https://esm.sh",
+      "https://cdn.tailwindcss.com",
+    ]);
   });
 
   it("keeps img-src open (honest trade-off, §4.4)", () => {
@@ -51,6 +58,19 @@ describe("buildAppCsp — per-app external origins (§6.2)", () => {
     const d = parse(buildAppCsp(["https://api.foo.com", "https://b.example.com"]));
     expect(d.get("connect-src")).toBe("'self' https://api.foo.com https://b.example.com");
     expect(d.get("img-src")).toBe("https: data: blob: https://api.foo.com https://b.example.com");
+  });
+
+  it("restricts only img-src and includes each valid approved origin once", () => {
+    const origins = [
+      "https://images.example.com:8443/a",
+      "https://images.example.com:8443/b",
+      "https://*.example.com",
+    ];
+    const restricted = parse(buildAppCsp(origins, true));
+    const expected = parse(buildAppCsp(origins));
+    expected.set("img-src", "'self' data: blob: https://images.example.com:8443");
+    expect(restricted).toEqual(expected);
+    expect(parse(buildAppCsp([], true)).get("img-src")).toBe("'self' data: blob:");
   });
 
   it("normalizes a URL with a path down to its origin and dedupes", () => {

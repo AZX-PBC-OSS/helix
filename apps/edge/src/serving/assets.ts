@@ -112,7 +112,7 @@ export function makeAssetHandler(deps: AssetHandlerDeps) {
     const relPath = path === "/" ? "index.html" : path.slice(1);
     const ifNoneMatch = firstHeader(req.headers["if-none-match"]);
     // Per-app CSP: baseline widened with this app's approved external origins.
-    const csp = buildAppCsp(entry.externalOrigins);
+    const csp = buildAppCsp(entry.externalOrigins, config.restrictImageOrigins);
 
     // Serve-time HTML rewrites: the fetch-proxy shim (§3.2), the connect
     // helper's opt-in grant (only the manifest's

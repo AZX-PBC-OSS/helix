@@ -49,6 +49,7 @@ beforeAll(async () => {
       appId: "a1",
       slug: "offline",
       blobPrefix: OFFLINE,
+      externalOrigins: ["https://images.example.com"],
       offline: { scope: "/app/" },
     }),
     registryEntry({ appId: "a2", slug: "plain", blobPrefix: PLAIN }),
@@ -74,7 +75,11 @@ beforeAll(async () => {
       },
     }),
   ]);
-  app = buildApp({ config: testEdgeConfig({ allowUnauthenticated: true }), registry, blob });
+  app = buildApp({
+    config: testEdgeConfig({ allowUnauthenticated: true, restrictImageOrigins: true }),
+    registry,
+    blob,
+  });
   await app.ready();
 });
 afterAll(async () => {
@@ -160,7 +165,14 @@ describe("GET /_helix/sw.js", () => {
     expect(res.headers["content-security-policy"]).toContain("connect-src 'self'");
     // Always revalidated, so a withdrawn grant converges on the next check.
     expect(res.headers["cache-control"]).toBe("no-cache");
-    expect(res.body).toContain("helix:apps/offline/1/");
+    const page = await app.inject({ url: "/app/index.html", headers: H("offline") });
+    expect(page.statusCode).toBe(200);
+    expect(res.headers["content-security-policy"]).toBe(page.headers["content-security-policy"]);
+    expect(page.headers["content-security-policy"]).toContain(
+      "img-src 'self' data: blob: https://images.example.com;",
+    );
+    // A worker update evicts cached documents carrying the previous broader CSP.
+    expect(res.body).toMatch(/var CACHE = "helix:apps\/offline\/1\/:[a-f0-9]{64}"/);
   });
 
   it("tombstones an app with no grant — WITH the scope header, or it can't install", async () => {
@@ -271,7 +283,7 @@ describe("a registry blip must not destroy the fleet's offline support", () => {
   // healthy. A failed update check leaves the working worker installed instead.
   function coldEdge(): FastifyInstance {
     return buildApp({
-      config: testEdgeConfig({ allowUnauthenticated: true }),
+      config: testEdgeConfig({ allowUnauthenticated: true, restrictImageOrigins: true }),
       registry: new FakeRegistry([], { loaded: false }),
       blob: new FakeBlobReader(),
     });
@@ -303,7 +315,7 @@ describe("a registry blip must not destroy the fleet's offline support", () => {
   it("503s a granted app mid-promote rather than unregistering over a race", async () => {
     // Row present, grant intact, nothing live yet — transient, not a revocation.
     const mid = buildApp({
-      config: testEdgeConfig({ allowUnauthenticated: true }),
+      config: testEdgeConfig({ allowUnauthenticated: true, restrictImageOrigins: true }),
       registry: new FakeRegistry([
         registryEntry({
           appId: "a4",

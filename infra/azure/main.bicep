@@ -70,6 +70,9 @@ param deployMaxBundleMb int = 250
 @minValue(1)
 param fetchMaxBodyMb int = 25
 
+@description('Restrict browser image loads to the app origin, data and blob URLs, and approved external origins.')
+param edgeRestrictImageOrigins bool = false
+
 @description('Blob container for app bundles.')
 param blobContainerName string = 'app-bundles'
 
@@ -1412,6 +1415,7 @@ module edgeApp 'modules/containerapp.bicep' = if (deployApps) {
         // and ARM's string(bool) yields 'True' — which would silently read as
         // false — so emit the lowercase literal explicitly. Same reason
         // EDGE_ALLOW_DEV_MODE below is a literal.
+        { name: 'EDGE_RESTRICT_IMAGE_ORIGINS', value: string(edgeRestrictImageOrigins) }
         { name: 'EDGE_ALLOW_PUBLIC_APPS', value: allowPublicApps ? 'true' : 'false' }
         { name: 'EDGE_ALLOW_PASSWORD_APPS', value: allowPasswordApps ? 'true' : 'false' }
         // LLM upstreams (ADR-0046): first-party by default, the Foundry account

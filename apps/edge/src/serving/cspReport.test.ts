@@ -24,6 +24,7 @@ function testConfig(): EdgeConfig {
     },
     auth: null,
     allowUnauthenticated: true,
+    restrictImageOrigins: false,
     allowPublicApps: true,
     allowPasswordApps: true,
     publicScheme: "https",
