@@ -197,6 +197,11 @@ describe("RegistryProjection", () => {
       querierFor([
         [
           { ...ROW, slug: "granted", capabilities: { externalOrigins: ["https://api.foo.com"] } },
+          {
+            ...ROW,
+            slug: "legacy-local",
+            capabilities: { externalOrigins: ["https://api.foo.com", "https://10.0.0.5"] },
+          },
           { ...ROW, slug: "none", capabilities: {} },
           { ...ROW, slug: "bad-json", capabilities: "not-an-object" },
         ],
@@ -204,6 +209,7 @@ describe("RegistryProjection", () => {
     );
     await projection.load();
     expect(projection.getApp("granted")?.externalOrigins).toEqual(["https://api.foo.com"]);
+    expect(projection.getApp("legacy-local")?.externalOrigins).toEqual([]);
     expect(projection.getApp("none")?.externalOrigins).toEqual([]);
     expect(projection.getApp("bad-json")?.externalOrigins).toEqual([]);
   });

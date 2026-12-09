@@ -10,6 +10,7 @@
     "./bundlePlan": "./src/bundlePlan.ts",
     "./contracts": "./src/contracts/index.ts",
     "./devToken": "./src/devToken.ts",
+    "./ipRanges": "./src/ipRanges.ts",
     "./jobsSigning": "./src/jobsSigning.ts",
     "./jobsSigningVectors": "./src/jobsSigningVectors.ts",
     "./lifecycle": "./src/lifecycle.ts",

@@ -1,3 +1,5 @@
+import { externalOriginOf } from "@azx-pbc/shared";
+
 /**
  * CSP for every app response (architecture §4.4, ADR-0009). Approved
  * externalOrigins extend connect-src/img-src; report-uri sends violations to
@@ -41,12 +43,8 @@ export const CSP_REPORT_PATH = "/_csp-report";
 function originSources(origins: readonly string[]): string[] {
   const out: string[] = [];
   for (const o of origins) {
-    try {
-      const origin = new URL(o).origin;
-      if (origin !== "null" && !out.includes(origin)) out.push(origin);
-    } catch {
-      // skip
-    }
+    const origin = externalOriginOf(o);
+    if (origin !== null && !out.includes(origin)) out.push(origin);
   }
   return out;
 }

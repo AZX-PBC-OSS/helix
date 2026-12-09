@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { APP_DESCRIPTION_MAX, AppSchema } from "./app.js";
-import { CapabilitiesSchema } from "./manifest.js";
+import { CapabilitiesSchema, ExternalOriginSchema } from "./manifest.js";
 import { VersionSchema } from "./version.js";
 import { WritableVisibilitySchema } from "./visibility.js";
 
@@ -88,7 +88,7 @@ export type CspWarning = z.infer<typeof CspWarningSchema>;
 
 /** `POST /api/v1/apps/:slug/access/origin` body — request one external origin. */
 export const OriginGrantRequestSchema = z.object({
-  origin: z.url(),
+  origin: ExternalOriginSchema,
   reason: z.string().max(2000).optional(),
 });
 export type OriginGrantRequest = z.infer<typeof OriginGrantRequestSchema>;

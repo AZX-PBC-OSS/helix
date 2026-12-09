@@ -37,7 +37,11 @@
         "externalOrigins": {
           "default": [],
           "type": "array",
-          "items": { "type": "string", "format": "uri" }
+          "items": {
+            "type": "string",
+            "format": "uri",
+            "description": "Direct browser grant for one HTTPS host. Local names, wildcard hosts and blocked IP literals are refused. Paths grant the whole origin."
+          }
         },
         "fetch": {
           "type": "object",

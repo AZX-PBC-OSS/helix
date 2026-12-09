@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isBlockedIpLiteral } from "./ipRanges.js";
 import { QualifiedJobTypeSchema, strictWireObject } from "./jobs.js";
 import { ProviderRefSchema } from "./providers.js";
 import { VisibilitySchema } from "./visibility.js";
@@ -314,6 +315,42 @@ export const OfflineCapabilitySchema = z.object({
 export type OfflineCapability = z.infer<typeof OfflineCapabilitySchema>;
 
 /**
+ * Return the CSP source a direct browser grant would add. Check the parsed
+ * hostname so alternate IP spellings and internationalized names are checked
+ * in the same form the browser uses. DNS resolution belongs to the browser.
+ */
+export function externalOriginOf(value: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.username || url.password) return null;
+
+  const host = url.hostname.replace(/\.$/, "");
+  if (host.startsWith("[")) {
+    return isBlockedIpLiteral(host.slice(1, -1), 6) ? null : url.origin;
+  }
+  if (/^[\d.]+$/.test(host)) return isBlockedIpLiteral(host, 4) ? null : url.origin;
+
+  // Require a concrete DNS name. Single labels can use a local search
+  // domain, and a wildcard would grant additional hosts in a CSP directive.
+  if (!/^(?:[a-z0-9-]+\.)+[a-z0-9-]+$/i.test(host)) return null;
+  if (host.endsWith(".localhost") || host.endsWith(".local")) return null;
+  return url.origin;
+}
+
+export const ExternalOriginSchema = z
+  .url()
+  .refine((value) => externalOriginOf(value) !== null, {
+    message: "Use an HTTPS URL with a concrete, non-local hostname or public IP address.",
+  })
+  .describe(
+    "Direct browser grant for one HTTPS host. Local names, wildcard hosts and blocked IP literals are refused. Paths grant the whole origin.",
+  );
+
+/**
  * The parsed capabilities shape — the transform below normalizes the legacy
  * shim alias, so this is declared by hand rather than inferred: inferring the
  * transform's object-literal return marks every optional key
@@ -341,7 +378,7 @@ export const CapabilitiesSchema = z
     /** Platform-registered MCP servers this app may reach (§6.1, exposed as REST). */
     mcp: z.array(z.string()).default([]),
     /** Extra CSP `connect-src` origins for **direct** browser calls (§4.4). */
-    externalOrigins: z.array(z.url()).default([]),
+    externalOrigins: z.array(ExternalOriginSchema).default([]),
     /** Governed outbound HTTP via the fetch-proxy / egress plane (in build, M4.5). */
     fetch: FetchCapabilitySchema.optional(),
     /** Platform-owned, scope-confined service worker for offline cold boot (ADR-0035). */
