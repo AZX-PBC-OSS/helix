@@ -518,6 +518,8 @@ export interface EdgeConfig extends GatewayConfig {
    * ("serve at all") narrows to "skip the session gate" once auth lands.
    */
   allowUnauthenticated: boolean;
+  /** Limit browser image loads to local sources and the app’s approved external origins. */
+  restrictImageOrigins: boolean;
   /**
    * Whether this deployment permits `public` (anonymous, no-gate) apps. When
    * false, the edge refuses to serve a public app — assets 403, `/_api/*`
@@ -1075,6 +1077,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): EdgeConfig {
     blob,
     auth: loadAuthConfig(env),
     allowUnauthenticated,
+    restrictImageOrigins: env.EDGE_RESTRICT_IMAGE_ORIGINS === "true",
     // "Allow" polarity, default off: a mode is permitted only when explicitly
     // set to "true". This is the opt-in platform default (see the field docs on
     // EdgeConfig); a deployment opts a surface back in per environment.

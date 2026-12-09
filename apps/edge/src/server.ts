@@ -398,6 +398,7 @@ try {
       port,
       baseDomain: config.baseDomain,
       allowUnauthenticated: config.allowUnauthenticated,
+      restrictImageOrigins: config.restrictImageOrigins,
       allowPublicApps: config.allowPublicApps,
       allowPasswordApps: config.allowPasswordApps,
       tls: https !== null,

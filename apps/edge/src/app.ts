@@ -1041,7 +1041,8 @@ export function buildApp(deps: EdgeDeps): FastifyInstance {
       // own execution context — served bare, its fetch() would be unbounded by
       // `connect-src 'self'`. This keeps the worker inside the same data-flow
       // containment as the page it serves.
-      reply.header("content-security-policy", buildAppCsp(entry.externalOrigins));
+      const csp = buildAppCsp(entry.externalOrigins, config.restrictImageOrigins);
+      reply.header("content-security-policy", csp);
       // The one route on the platform that emits this. The script lives at
       // `/_helix/`, so its default max scope is `/_helix/` — controlling the
       // app's prefix requires widening it explicitly. Here the value is the
@@ -1049,7 +1050,11 @@ export function buildApp(deps: EdgeDeps): FastifyInstance {
       // never a `_` namespace); the claimed scope only had to match it.
       reply.header("service-worker-allowed", grantedScope);
       await reply.send(
-        buildServiceWorkerScript({ scope: grantedScope, cacheVersion: entry.blobPrefix }),
+        buildServiceWorkerScript({
+          scope: grantedScope,
+          cacheVersion: entry.blobPrefix,
+          restrictedCsp: config.restrictImageOrigins ? csp : undefined,
+        }),
       );
     },
   });

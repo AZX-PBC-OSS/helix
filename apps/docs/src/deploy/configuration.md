@@ -148,9 +148,35 @@ first-party defaults, or pointed at an existing Foundry account per the
 | `platformMonthlyUsdCap` | `1000` | Display-only LLM spend line on the admin Activity page. `0` hides it. Nothing enforces it — per-app daily budgets are the real limit |
 | `deployMaxFileMb` | `50` | Max uncompressed size of any single file in a deployed bundle |
 | `deployMaxBundleMb` | `250` | Max uncompressed size of the whole bundle (and the compressed upload). Raising it a lot wants more CPU/memory on the portal container |
+| `edgeRestrictImageOrigins` | `false` | Require an approved external origin for remote images in hosted apps. See [Browser image policy](#browser-image-policy). |
 | `fetchMaxBodyMb` | `25` | Max size of each direction of a `/_api/fetch` call (the request body and the response body). Sets `EDGE_FETCH_MAX_BODY_BYTES` on the edge and dev gateway and `EGRESS_MAX_BODY_BYTES` on egress; each hop enforces it, and a call over it gets a 413 |
 | `imageRegistry` / `imageTag` | `ghcr.io/azx-pbc-oss` / `latest` | Where the three service images come from |
 | `logLevel` | `info` | Log level for all four services. `debug` on the edge puts app-request detail in Log Analytics (30-day retention) — treat it as a data decision, not a volume one |
+
+### Browser image policy
+
+By default a hosted app can load images from any HTTPS host. A generated app can
+display a logo, avatar, or product photo without an administrator reviewing each
+image host. Repeated requests for routine assets create review fatigue and can
+make a request for direct API access easier to overlook. Browser `fetch`, XHR,
+and WebSocket connections are limited to the app’s own origin and its approved
+`capabilities.externalOrigins`.
+
+An image request can disclose app data in its URL even when the browser cannot
+read the response. Set `param edgeRestrictImageOrigins = true` in your install’s
+Bicep parameter file and deploy the edge to restrict this channel. Outside Azure,
+set `EDGE_RESTRICT_IMAGE_ORIGINS=true`. The browser then allows images from the
+app itself, `data:` and `blob:` URLs, and the app’s approved external origins.
+Existing remote images may stop displaying. Bundling an image with the app
+avoids a new grant. Approving its host also permits direct browser connections
+to that origin. Offline apps pick up the policy when their worker updates online
+and discards responses cached under the previous policy.
+
+The switch applies to images. Generated apps can still use inline scripts, eval,
+WebAssembly and the five supported script CDNs. Inline scripts also support the
+platform’s fetch shim and offline registration. Page navigation can still send
+data to another site. See [Serving rules and CSP](/apps/serving-and-csp) for the
+full policy and CDN list.
 
 ## Observability and alerts
 

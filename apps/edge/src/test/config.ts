@@ -65,6 +65,7 @@ export function testEdgeConfig(overrides: Partial<EdgeConfig> = {}): EdgeConfig 
     // Both open surfaces opted in for the fixture so serving suites can exercise
     // them. NB the shipped default is now off (opt-in) — suites exercising the
     // disallow path override these to false.
+    restrictImageOrigins: false,
     allowPublicApps: true,
     allowPasswordApps: true,
     publicScheme: "https",

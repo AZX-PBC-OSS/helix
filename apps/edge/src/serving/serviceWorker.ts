@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { CSP_REPORT_PATH } from "./csp.js";
 import { jsonInline } from "./shim.js";
 
@@ -80,6 +81,8 @@ export interface ServiceWorkerOptions {
    * pointer-flip contract without any extra endpoint.
    */
   cacheVersion: string;
+  /** Cached responses carry their CSP. Rotate them when the restricted policy changes. */
+  restrictedCsp?: string;
 }
 
 /**
@@ -88,10 +91,13 @@ export interface ServiceWorkerOptions {
  * app's origin, so it stays small enough to read in one sitting.
  */
 export function buildServiceWorkerScript(opts: ServiceWorkerOptions): string {
+  const policySuffix = opts.restrictedCsp
+    ? ":" + createHash("sha256").update(opts.restrictedCsp).digest("hex")
+    : "";
   return `(function () {
   "use strict";
   var SCOPE = ${JSON.stringify(opts.scope)};
-  var CACHE = ${JSON.stringify(`${CACHE_NS}:${opts.cacheVersion}`)};
+  var CACHE = ${JSON.stringify(`${CACHE_NS}:${opts.cacheVersion}${policySuffix}`)};
   var RESERVED = ${JSON.stringify([...RESERVED_PREFIXES, CSP_REPORT_PATH])};
   var MAX_PRECACHE = ${MAX_PRECACHE_URLS};
   var MAX_PRECACHE_URL = ${MAX_PRECACHE_URL_LENGTH};

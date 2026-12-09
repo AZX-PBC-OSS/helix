@@ -11,7 +11,7 @@ them before choosing libraries or a build layout.
 
 ## The Content-Security-Policy
 
-Every app response carries this policy:
+With the default install settings and no approved external origins, app assets carry this policy:
 
 ```
 default-src 'self';
@@ -28,6 +28,10 @@ report-uri /_csp-report
 
 `<CDNs>` stands for these hosts, which need no grant: `cdnjs.cloudflare.com`,
 `cdn.jsdelivr.net`, `unpkg.com`, `esm.sh`, and `cdn.tailwindcss.com`.
+
+If your install restricts image origins, the baseline `img-src` is
+`'self' data: blob:`. Bundle images with the app or request an
+`externalOrigins` grant for the image host. [Browser image policy](/deploy/configuration#browser-image-policy)
 
 The rule that matters most is **`connect-src 'self'`**: the page can't
 `fetch()`, open a WebSocket to, or stream from any other origin. You have two

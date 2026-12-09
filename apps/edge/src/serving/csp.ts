@@ -9,8 +9,8 @@ import { externalOriginOf } from "@azx-pbc/shared";
  * Apps are untrusted. Restrict connections to approved destinations, forms to
  * self, framing to none, and base URLs to self. form-action must be explicit;
  * it does not inherit default-src. Inline scripts/styles, eval, wasm, and
- * curated CDNs are allowed for generated-app compatibility. Open HTTPS images
- * and navigation remain possible data-exfiltration channels.
+ * curated CDNs are allowed for generated-app compatibility. Any HTTPS image host is allowed by
+ * default. Installs can restrict image hosts. Navigation is possible in either mode.
  *
  * Keep unsafe-inline: the fetch shim and offline registration are inlined so
  * they work on offline startup, and apps may have their own inline scripts.
@@ -49,13 +49,11 @@ function originSources(origins: readonly string[]): string[] {
   return out;
 }
 
-/**
- * Build an app's CSP. With no approved origins this is the static baseline (the
- * strict data-flow directives are the containment — see the module doc). Each
- * approved origin widens `connect-src` (the meaningful grant; `img-src` already
- * permits any https) and `img-src`.
- */
-export function buildAppCsp(externalOrigins: readonly string[] = []): string {
+/** Approved browser origins extend both connect-src and img-src. */
+export function buildAppCsp(
+  externalOrigins: readonly string[] = [],
+  restrictImageOrigins = false,
+): string {
   const extra = originSources(externalOrigins);
   const suffix = extra.length ? ` ${extra.join(" ")}` : "";
   return [
@@ -63,7 +61,7 @@ export function buildAppCsp(externalOrigins: readonly string[] = []): string {
     `script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' ${CDNS}`,
     `style-src 'self' 'unsafe-inline' https://fonts.googleapis.com ${CDNS}`,
     `font-src 'self' data: https://fonts.gstatic.com ${CDNS}`,
-    `img-src https: data: blob:${suffix}`,
+    `img-src ${restrictImageOrigins ? "'self'" : "https:"} data: blob:${suffix}`,
     "media-src 'self' data: blob:",
     `connect-src 'self'${suffix}`,
     "worker-src 'self' blob:",

@@ -55,6 +55,9 @@ param deployJobs = false
 // installs — see README "Optional: the egress firewall".
 param deployFirewall = true
 
+// Require approved origins for external browser images.
+param edgeRestrictImageOrigins = false
+
 // Fixed outbound IPv4 for API allowlists. Set deployFirewall=false to enable.
 // Keep this flag identical in bootstrap and normal deployment parameters.
 // See README "Optional: static outbound IP" for migration and cleanup.

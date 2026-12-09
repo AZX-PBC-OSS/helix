@@ -29,6 +29,7 @@ function testConfig(overrides: Partial<EdgeConfig> = {}): EdgeConfig {
     },
     auth: null,
     allowUnauthenticated: true,
+    restrictImageOrigins: false,
     allowPublicApps: true,
     allowPasswordApps: true,
     publicScheme: "https",
