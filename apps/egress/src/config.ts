@@ -92,7 +92,7 @@ export interface EgressConfig {
    * live spike and sovereign clouds, validated as a bare https origin.
    */
   managedIdentityResource?: string;
-  /** Permit private/loopback targets — dev/test only; refused in production. */
+  /** Permit native loopback targets — dev/test only; refused in production. */
   allowPrivate: boolean;
   /**
    * Permit injecting a connection secret into a cleartext `http://` target —

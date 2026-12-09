@@ -24,8 +24,8 @@ export class SsrfBlockedError extends Error {
 }
 
 /** Refuse unrecognized input as well as addresses in a blocked range. */
-export function isBlockedAddress(ip: string): boolean {
-  return isBlockedIpLiteral(ip, isIP(ip) === 6 ? 6 : 4);
+export function isBlockedAddress(ip: string, allowLoopback = false): boolean {
+  return isBlockedIpLiteral(ip, isIP(ip) === 6 ? 6 : 4, allowLoopback);
 }
 
 export interface ValidatedTarget {
@@ -43,14 +43,14 @@ export interface ValidatedTarget {
  */
 export async function resolveAndValidate(
   hostname: string,
-  allowPrivate: boolean,
+  allowLoopback: boolean,
 ): Promise<ValidatedTarget[]> {
   // URL.hostname keeps IPv6 brackets ("[::1]"); strip them for isIP/lookup.
   const host =
     hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
   const literal = isIP(host);
   if (literal) {
-    if (!allowPrivate && isBlockedAddress(host)) {
+    if (isBlockedAddress(host, allowLoopback)) {
       throw new SsrfBlockedError(`${host} is a blocked address`);
     }
     return [{ address: host, family: literal === 6 ? 6 : 4 }];
@@ -58,11 +58,9 @@ export async function resolveAndValidate(
 
   const addrs = await dnsLookup(host, { all: true });
   if (addrs.length === 0) throw new SsrfBlockedError(`${host} did not resolve`);
-  if (!allowPrivate) {
-    for (const a of addrs) {
-      if (isBlockedAddress(a.address)) {
-        throw new SsrfBlockedError(`${hostname} resolves to blocked ${a.address}`);
-      }
+  for (const a of addrs) {
+    if (isBlockedAddress(a.address, allowLoopback)) {
+      throw new SsrfBlockedError(`${hostname} resolves to blocked ${a.address}`);
     }
   }
   return addrs.map((a) => ({ address: a.address, family: a.family === 6 ? 6 : 4 }));
@@ -92,12 +90,12 @@ export async function resolveAndValidate(
  * inherit them.
  */
 export function makeValidatingConnector(
-  allowPrivate: boolean,
+  allowLoopback: boolean,
   timeoutMs: number,
 ): buildConnector.connector {
   const base = buildConnector({ timeout: timeoutMs });
   return function connect(opts, callback): void {
-    resolveAndValidate(opts.hostname, allowPrivate).then(
+    resolveAndValidate(opts.hostname, allowLoopback).then(
       (targets) => {
         // Dial the validated addresses in resolver order; the first that
         // CONNECTS wins. A host legitimately publishes ::1 and 127.0.0.1 while
@@ -149,8 +147,8 @@ export function makeValidatingConnector(
 }
 
 /** An {@link Agent} over {@link makeValidatingConnector} — the pinned dispatcher. */
-export function makePinnedDispatcher(allowPrivate: boolean, timeoutMs: number): Agent {
+export function makePinnedDispatcher(allowLoopback: boolean, timeoutMs: number): Agent {
   return new Agent({
-    connect: makeValidatingConnector(allowPrivate, timeoutMs),
+    connect: makeValidatingConnector(allowLoopback, timeoutMs),
   });
 }

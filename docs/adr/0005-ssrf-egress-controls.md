@@ -61,6 +61,15 @@ verifier, which refuses to construct. Both flags keep their boot-time `warn` for
 the dev case. Neither was ever set in a deployment (checked 2026-08-06); this
 closes the way one could be.
 
+## Amendment (2026-12-09, loopback-only development fixtures)
+
+`EGRESS_ALLOW_PRIVATE=true` permits native IPv4 loopback (`127.0.0.0/8`) and
+IPv6 loopback (`::1`) for local upstream fixtures. The connector checks literal
+targets and every address in a DNS answer. Private and link-local addresses,
+including the metadata address, remain blocked. Embedded IPv4 addresses receive
+the ordinary IPv4 checks. Egress logs `egress.dev_seam_enabled` at startup
+when this exception is active. Production startup still refuses the flag.
+
 ## Deployment note (2026-07-23, `deployFirewall`)
 
 The network-zone egress allow-list named here as the **primary control** is

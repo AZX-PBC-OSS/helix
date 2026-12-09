@@ -169,16 +169,40 @@ describe("resolveAndValidate — DNS AAAA rebind (mocked lookup)", () => {
     );
   });
 
-  it("bypasses validation under the allowPrivate dev/test seam", async () => {
-    resolveTo([{ address: "64:ff9b::a9fe:a9fe", family: 6 }]);
-    await expect(resolveAndValidate("api.partner.com", true)).resolves.toEqual([
-      { address: "64:ff9b::a9fe:a9fe", family: 6 },
+  it("rejects all DNS answers when one is link-local, even with the dev flag", async () => {
+    resolveTo([
+      { address: "127.0.0.1", family: 4 },
+      { address: "169.254.169.254", family: 4 },
     ]);
+    await expect(resolveAndValidate("vendor.test", true)).rejects.toBeInstanceOf(SsrfBlockedError);
   });
 });
 
 describe("resolveAndValidate — IP-literal branch", () => {
   beforeEach(() => mockLookup.mockReset());
+
+  it.each([
+    "169.254.169.254",
+    "10.0.0.1",
+    "[fe80::1]",
+    "[fd00::1]",
+    "0.0.0.0",
+    "[::]",
+    "[::ffff:169.254.169.254]",
+    "[64:ff9b::a9fe:a9fe]",
+    "[64:ff9b::7f00:1]",
+    "[::ffff:127.0.0.1]",
+  ])("keeps %s blocked with the dev flag", async (host) => {
+    await expect(resolveAndValidate(host, true)).rejects.toBeInstanceOf(SsrfBlockedError);
+  });
+
+  it.each(["127.0.0.1", "127.255.255.254", "[::1]"])(
+    "permits %s only with the dev flag",
+    async (host) => {
+      await expect(resolveAndValidate(host, false)).rejects.toBeInstanceOf(SsrfBlockedError);
+      await expect(resolveAndValidate(host, true)).resolves.toHaveLength(1);
+    },
+  );
 
   it.each([
     "::ffff:0:7f00:1",

@@ -344,7 +344,10 @@ try {
     `${SERVICE_NAME} serving`,
   );
   if (config.allowPrivate) {
-    app.log.warn("EGRESS_ALLOW_PRIVATE is set — private/loopback targets are NOT blocked");
+    app.log.warn(
+      { event: "egress.dev_seam_enabled", flag: "EGRESS_ALLOW_PRIVATE" },
+      "Egress permits loopback targets for local development",
+    );
   }
   // A sub-three-label suffix (azure.com, co.uk) is a public-suffix-class pin —
   // technically valid, practically a shared-zone grant. Warn, don't refuse: the

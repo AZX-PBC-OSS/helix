@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import {
   GatewayAuditPageSchema,
   type GatewayAuditPage,
@@ -65,11 +65,13 @@ const must = <T>(value: T | undefined, what: string): T => {
 };
 
 beforeAll(async () => {
+  vi.stubEnv("EGRESS_LOG_LEVEL", "warn");
   stack = await startRealStack({ label: "journey" });
   origin = await startJsonOrigin();
 }, 240_000);
 
 afterAll(async () => {
+  vi.unstubAllEnvs();
   await origin?.close();
   if (stack) await stack.close();
 });
@@ -193,6 +195,17 @@ async function awaitOriginArrival(path: string, hold: { arrived: Promise<void> }
 // ── the journey ──────────────────────────────────────────────────────────────
 
 describe("the hosted-app and development jobs journey", () => {
+  test("egress warns at boot about the stack's loopback fixture exception", () => {
+    const warning = stack
+      .logTail("egress", 400)
+      .split("\n")
+      .find((line) => line.includes('"event":"egress.dev_seam_enabled"'));
+    expect(JSON.parse(warning ?? "null")).toMatchObject({
+      level: 40,
+      flag: "EGRESS_ALLOW_PRIVATE",
+    });
+  });
+
   test(
     "leg 1: an owner creates, deploys and grants jobs through the portal",
     { timeout: 120_000 },
