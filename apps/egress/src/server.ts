@@ -378,6 +378,6 @@ try {
     }
   }
 } catch (err) {
-  app.log.error(err);
+  app.log.error({ err }, "egress startup failed");
   process.exit(1);
 }

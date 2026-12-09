@@ -234,6 +234,8 @@ export interface LoggerOptions {
    * in by each service's `app.ts`.
    */
   mixin?: () => object;
+  /** Additional top-level pino field serializers, such as the egress error serializer. */
+  serializers?: Record<string, (value: unknown) => unknown>;
 }
 
 /**
@@ -241,7 +243,7 @@ export interface LoggerOptions {
  * and the dev gateway: quiet in tests, otherwise the stock request serializer
  * with a redacted `url`. Mirrors Fastify 5's default field-for-field
  * (`lib/logger-pino.js:46-56`) so log consumers see the same shape; Fastify
- * merges this over its defaults, so the `res`/`err` serializers are untouched.
+ * merges this over its defaults. A service can supply its own `err` serializer.
  *
  * Exported as a function rather than inlined at each `Fastify({…})` call so the
  * test-quiet branch is assertable — otherwise nothing catches a service that
@@ -256,6 +258,7 @@ export function loggerOption(
     level: resolveLogLevel(options.prefix, options.env),
     ...(options.mixin ? { mixin: options.mixin } : {}),
     serializers: {
+      ...options.serializers,
       /**
        * Any top-level `url` field, redacted — `req.log.warn({ url }, "…")` is
        * covered automatically.

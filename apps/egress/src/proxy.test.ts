@@ -169,6 +169,92 @@ async function mint(claims: {
   return jwt.sign(key);
 }
 
+describe("egress error logs", () => {
+  it("keeps credential fragments out of the unhandled-error response and log", async () => {
+    const logs: string[] = [];
+    const app = makeApp(false, null, logs);
+    const fragment = "KEYFRAG";
+    app.get("/throw", async () => JSON.parse(fragment));
+    try {
+      // Ensure the fixture actually exercises a parser message containing the input.
+      expect(() => JSON.parse(fragment)).toThrow(fragment);
+      const reply = await app.inject({ method: "GET", url: "/throw" });
+      expect(reply.statusCode).toBe(500);
+      expect(reply.json()).toEqual({ code: "upstream_error", message: "egress request failed" });
+      expect(logs.join("")).not.toContain(fragment);
+      const event = logs
+        .map((line) => JSON.parse(line))
+        .find((line) => line.event === "egress.unhandled_error");
+      expect(event).toMatchObject({
+        level: 50,
+        reqId: expect.any(String),
+        msg: "unhandled error in egress",
+      });
+      expect(event.err.type).toBe("SyntaxError");
+      expect(event.err).not.toHaveProperty("stack");
+      expect(event.err).not.toHaveProperty("message");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("keeps bounded diagnostics on root and child logger error paths", async () => {
+    const logs: string[] = [];
+    const app = makeApp(false, null, logs);
+    const marker = "PRIVATE_FIXTURE";
+    const err = Object.assign(
+      new TypeError(marker + "\n    at /apps/egress/src/proxy.ts:99:1", {
+        cause: new Error(marker),
+      }),
+      { code: "ECONNRESET", detail: marker },
+    );
+    err.stack = [
+      err.toString(),
+      `    at ${marker} (file:///apps/egress/src/proxy.ts:40:8)`,
+      `    at file:///apps/egress/src/${marker}.ts:1:2`,
+      `    at https://example.test/code.js?token=${marker}:1:3`,
+      "    at /app/packages/secret-store/src/keyvault.ts:12:3",
+      "    at /app/apps/egress/src/exchange.ts:21:9",
+      "    at /app/apps/egress/src/server.ts:17:1",
+    ].join("\n");
+    const expected = {
+      type: "TypeError",
+      code: "ECONNRESET",
+      frames: [
+        "apps/egress/src/proxy.ts:40:8",
+        "packages/secret-store/src/keyvault.ts:12:3",
+        "apps/egress/src/exchange.ts:21:9",
+      ],
+    };
+    try {
+      app.log.error(err);
+      const child = app.log.child({ pool: "secrets" });
+      child.warn({ err });
+      child.error({ err }, err.message);
+      child.error(
+        { err: Object.assign(new Error(marker), { code: marker }), vaultCode: marker },
+        "connection secret resolution failed",
+      );
+      child.warn(
+        { err: { message: marker, cause: marker }, vaultCode: "SecretNotFound" },
+        "vault request failed",
+      );
+      expect(logs.join("")).not.toContain(marker);
+      const lines = logs.map((line) => JSON.parse(line));
+      expect(lines).toHaveLength(5);
+      for (const line of lines.slice(0, 3)) {
+        expect(line.err).toEqual(expected);
+        expect(line.msg).toBe("egress error");
+      }
+      expect(lines[3].err).toEqual({ type: "Error" });
+      expect(lines[3]).not.toHaveProperty("vaultCode");
+      expect(lines[4]).toMatchObject({ err: { type: "Unknown" }, vaultCode: "SecretNotFound" });
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 describe("egress /proxy", () => {
   it("proxies a keyless GET and streams the upstream body back", async () => {
     const app = makeApp(true);
