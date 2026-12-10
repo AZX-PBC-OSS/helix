@@ -1410,12 +1410,12 @@ module edgeApp 'modules/containerapp.bicep' = if (deployApps) {
         // for when it does.
         { name: 'EDGE_OIDC_GROUPS_CLAIM', value: 'groups' }
         { name: 'EDGE_OIDC_SCOPES', value: 'openid profile email' }
+        { name: 'EDGE_RESTRICT_IMAGE_ORIGINS', value: string(edgeRestrictImageOrigins) }
         // Operator visibility policy — the serving half of the pair (the portal
         // holds the authoring half). The app parses these STRICTLY (`=== "true"`),
         // and ARM's string(bool) yields 'True' — which would silently read as
         // false — so emit the lowercase literal explicitly. Same reason
         // EDGE_ALLOW_DEV_MODE below is a literal.
-        { name: 'EDGE_RESTRICT_IMAGE_ORIGINS', value: string(edgeRestrictImageOrigins) }
         { name: 'EDGE_ALLOW_PUBLIC_APPS', value: allowPublicApps ? 'true' : 'false' }
         { name: 'EDGE_ALLOW_PASSWORD_APPS', value: allowPasswordApps ? 'true' : 'false' }
         // LLM upstreams (ADR-0046): first-party by default, the Foundry account
