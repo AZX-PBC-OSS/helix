@@ -84,6 +84,21 @@ describe("loadConfig", () => {
     expect(loadConfig({ ...ENV, EDGE_ALLOW_PUBLIC_APPS: "1" }).allowPublicApps).toBe(false);
   });
 
+  it.each([
+    ["True", true],
+    ["False", false],
+  ] as const)("reads EDGE_RESTRICT_IMAGE_ORIGINS=%s from Azure", (value, expected) => {
+    expect(loadConfig({ ...ENV, EDGE_RESTRICT_IMAGE_ORIGINS: value }).restrictImageOrigins).toBe(
+      expected,
+    );
+  });
+
+  it("rejects a mistyped EDGE_RESTRICT_IMAGE_ORIGINS", () => {
+    expect(() => loadConfig({ ...ENV, EDGE_RESTRICT_IMAGE_ORIGINS: "ture" })).toThrow(
+      /EDGE_RESTRICT_IMAGE_ORIGINS/,
+    );
+  });
+
   it("honors overrides", () => {
     const config = loadConfig({
       ...ENV,

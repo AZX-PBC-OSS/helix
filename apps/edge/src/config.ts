@@ -1,3 +1,4 @@
+import { parseBooleanEnv } from "@azx-pbc/shared/lifecycle";
 import { llmDestinations } from "@azx-pbc/shared/llmDestinations";
 import { z } from "zod";
 
@@ -1077,7 +1078,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): EdgeConfig {
     blob,
     auth: loadAuthConfig(env),
     allowUnauthenticated,
-    restrictImageOrigins: env.EDGE_RESTRICT_IMAGE_ORIGINS === "true",
+    restrictImageOrigins: parseBooleanEnv(env, "EDGE_RESTRICT_IMAGE_ORIGINS", false),
     // "Allow" polarity, default off: a mode is permitted only when explicitly
     // set to "true". This is the opt-in platform default (see the field docs on
     // EdgeConfig); a deployment opts a surface back in per environment.

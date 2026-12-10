@@ -4,10 +4,21 @@ import {
   DEFAULT_SHUTDOWN_GRACE_MS,
   developerLocalOverridesSkipped,
   installGracefulShutdown,
+  parseBooleanEnv,
   resolveServicePort,
   resolveShutdownGraceMs,
   type ShutdownLogger,
 } from "./lifecycle.js";
+
+describe("parseBooleanEnv", () => {
+  it("uses the declared default only when the variable is absent", () => {
+    expect(parseBooleanEnv({}, "FLAG", true)).toBe(true);
+    expect(parseBooleanEnv({ FLAG: "fAlSe" }, "FLAG", true)).toBe(false);
+    for (const value of ["", " true ", "1", "yes"]) {
+      expect(() => parseBooleanEnv({ FLAG: value }, "FLAG", true)).toThrow(/FLAG/);
+    }
+  });
+});
 
 type SignalHandler = (signal: NodeJS.Signals) => void;
 /** The one mocked `process.exit` shape the drain tests wait on. */

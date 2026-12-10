@@ -57,6 +57,20 @@ export function developerLocalOverridesSkipped(env: NodeJS.ProcessEnv): boolean 
   return env.HELIX_STACK_ENV === "1" || env.HELIX_STACK_ENV === "true";
 }
 
+/** ARM renders boolean template parameters as "True" or "False" in environment variables. */
+export function parseBooleanEnv(env: NodeJS.ProcessEnv, key: string, fallback: boolean): boolean {
+  const raw = env[key];
+  if (raw === undefined) return fallback;
+  switch (raw.toLowerCase()) {
+    case "true":
+      return true;
+    case "false":
+      return false;
+    default:
+      throw new Error(`${key} must be true or false`);
+  }
+}
+
 /**
  * Resolve a service's TCP port from the environment: the first listed key
  * that is **set** wins, else the fallback.
