@@ -14,6 +14,8 @@
 @description('Azure region for all network resources.')
 param location string
 
+param restrictEgressPrivateRanges bool
+
 @description('Resource name prefix, e.g. "helix-prod".')
 param namePrefix string
 
@@ -37,6 +39,97 @@ var appsSubnetPrefix = '10.0.2.0/23'
 var egressSubnetPrefix = '10.0.4.0/23'
 var postgresSubnetPrefix = '10.0.6.0/24'
 var privateEndpointSubnetPrefix = '10.0.7.0/24'
+
+// Identify the vault endpoints by membership; Azure assigns their private IPs.
+resource vaultEndpoints 'Microsoft.Network/applicationSecurityGroups@2024-05-01' = {
+  name: '${namePrefix}-vault-endpoints'
+  location: location
+}
+
+var outbound = {
+  direction: 'Outbound'
+  sourceAddressPrefix: '*'
+  sourcePortRange: '*'
+}
+
+var privateRangeRules = [
+  {
+    name: 'AllowEnvironment'
+    properties: union(outbound, {
+      priority: 100
+      access: 'Allow'
+      protocol: '*'
+      destinationAddressPrefix: egressSubnetPrefix
+      destinationPortRange: '*'
+    })
+  }
+  {
+    name: 'AllowPostgres'
+    properties: union(outbound, {
+      priority: 110
+      access: 'Allow'
+      protocol: 'Tcp'
+      destinationAddressPrefix: postgresSubnetPrefix
+      destinationPortRange: '5432'
+    })
+  }
+  {
+    name: 'AllowVaults'
+    properties: union(outbound, {
+      priority: 120
+      access: 'Allow'
+      protocol: 'Tcp'
+      destinationApplicationSecurityGroups: [{ id: vaultEndpoints.id }]
+      destinationPortRange: '443'
+    })
+  }
+  {
+    name: 'DenyPrivateRanges'
+    properties: union(outbound, {
+      priority: 200
+      access: 'Deny'
+      protocol: '*'
+      destinationAddressPrefixes: [
+        '10.0.0.0/8'
+        '172.16.0.0/12'
+        '192.168.0.0/16'
+      ]
+      destinationPortRange: '*'
+    })
+  }
+]
+
+// TCP to the VM metadata address already failed from the tested Container Apps
+// replicas before NSG attachment. The tests did not identify the blocking layer.
+// Azure uses the platform service tag to explicitly filter IMDS traffic.
+resource egressNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
+  name: '${namePrefix}-egress-nsg'
+  location: location
+  properties: {
+    securityRules: concat(restrictEgressPrivateRanges ? privateRangeRules : [], [
+      {
+        name: 'DenyPlatformMetadata'
+        properties: union(outbound, {
+          priority: 190
+          access: 'Deny'
+          protocol: '*'
+          destinationAddressPrefix: 'AzurePlatformIMDS'
+          destinationPortRange: '*'
+        })
+      }
+      {
+        name: 'DenyLinkLocal'
+        properties: union(outbound, {
+          priority: 210
+          access: 'Deny'
+          protocol: '*'
+          destinationAddressPrefix: '169.254.0.0/16'
+          destinationPortRange: '*'
+        })
+      }
+    ])
+  }
+}
 
 resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
   name: '${namePrefix}-vnet'
@@ -77,6 +170,7 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
         name: 'snet-egress'
         properties: {
           addressPrefix: egressSubnetPrefix
+          networkSecurityGroup: { id: egressNsg.id }
           natGateway: empty(egressNatGatewayId) ? null : { id: egressNatGatewayId }
           routeTable: {
             id: egressRouteTableId
@@ -142,6 +236,7 @@ resource peSubnet 'Microsoft.Network/virtualNetworks/subnets@2024-05-01' existin
   name: 'snet-pe'
 }
 
+output vaultSecurityGroupId string = vaultEndpoints.id
 output vnetId string = vnet.id
 output vnetName string = vnet.name
 output firewallSubnetId string = firewallSubnet.id

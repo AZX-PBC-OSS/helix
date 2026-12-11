@@ -407,8 +407,11 @@ param llmMonthlyBudgetUsd int = 1000
 @description('Budget start date. Must be the first of a month and, for a monthly budget, no earlier than the current one — so it defaults to the first of the current month at deploy time rather than a date that would age out of validity. Pin it in the .bicepparam if you want deploys to stop touching it.')
 param budgetStartDate string = utcNow('yyyy-MM-01')
 
-@description('Deploy the Azure Firewall that enforces the egress-only network zone (ADR-0001) — the PRIMARY SSRF/egress control per ADR-0005. Default true (secure by default). Setting false SKIPS the firewall + its forced-tunnel routes to save ~$900/mo: the apps subnet then gets default internet egress, so a compromised edge can reach the internet and the only remaining outbound control is the egress app-level denylist (defense-in-depth). Data services stay private (private endpoints) either way. Only disable for dev / smoketest / trusted single-tenant installs — NOT production or untrusted-app hosting. See README "Optional: the egress firewall".')
+@description('Deploy the Azure Firewall that enforces the egress-only network zone (ADR-0001) — the PRIMARY SSRF/egress control per ADR-0005. Default true (secure by default). Setting false SKIPS the firewall + its forced-tunnel routes to save ~$900/mo: the apps subnet then gets default internet egress, so a compromised edge can reach the internet while egress retains its subnet NSG and application-level destination checks. Data services stay private (private endpoints) either way. Only disable for dev / smoketest / trusted single-tenant installs — NOT production or untrusted-app hosting. See README "Optional: the egress firewall".')
 param deployFirewall bool = true
+
+@description('Deny outbound RFC 1918 traffic from the egress subnet except within the Container Apps environment, to PostgreSQL on 5432, and to vault private endpoints on 443. Start new installs and upgrades with false to register vault endpoints and verify connectivity before enforcement. Link-local and platform metadata denies apply in both modes.')
+param restrictEgressPrivateRanges bool = false
 
 @description('Give snet-egress one static outbound IPv4 through a Standard NAT Gateway. Requires deployFirewall=false. Provides a fixed source IP, not outbound filtering. Keep this setting consistent between bootstrap and normal deployments; see README for migration and cleanup.')
 param deployNatGateway bool = false
@@ -484,6 +487,7 @@ module network 'modules/network.bicep' = {
     namePrefix: namePrefix
     appsRouteTableId: routing.outputs.appsRouteTableId
     egressRouteTableId: routing.outputs.egressRouteTableId
+    restrictEgressPrivateRanges: restrictEgressPrivateRanges
     egressNatGatewayId: effectiveDeployNatGateway ? natGateway!.outputs.natGatewayId : ''
   }
 }
@@ -623,6 +627,7 @@ module keyvault 'modules/keyvault.bicep' = {
     connectionsVaultName: connectionsVaultName
     delegatedVaultName: delegatedVaultName
     privateEndpointSubnetId: network.outputs.privateEndpointSubnetId
+    vaultSecurityGroupId: network.outputs.vaultSecurityGroupId
     keyVaultPrivateDnsZoneId: privateDns.outputs.keyVaultZoneId
   }
 }

@@ -79,9 +79,8 @@ trade-offs below.
 
 - The firewall and its forced-tunnel routes are not created; both app subnets get
   **default internet egress**. A compromised **edge can now reach the internet**
-  directly, and the primary egress control is gone — only the egress app-level
-  denylist (defense-in-depth, a validation surface that must be kept current)
-  remains, and it only governs traffic that actually goes _through_ egress.
+  directly, and the primary egress control is gone — the egress subnet rules and
+  application-level denylist govern traffic through egress.
 - The isolation guarantee in the diagram above no longer holds; the
   isolation-verification checks below invert (edge outbound **succeeds**).
 
@@ -90,8 +89,8 @@ and both Key Vaults remain private-endpoint-only (`publicNetworkAccess` disabled
 regardless of this flag. Turning the firewall off does **not** expose them.
 
 **When off is acceptable:** dev, smoketest/integration scaffolding, or a trusted
-single-tenant install where you accept the app-level denylist as the outbound
-control. **When it is not:** production, or any install hosting untrusted /
+single-tenant install where you accept the narrower scope of the egress subnet rules
+and application-level checks. **When it is not:** production, or any install hosting untrusted /
 multi-tenant apps — keep the firewall (or your own equivalent network egress
 control). Cheaper options if you want _some_ always-on control: Azure Firewall
 **Basic** (~$290/mo, same FQDN model) or — losing FQDN filtering — NAT Gateway +
@@ -100,6 +99,38 @@ posture because the platform image pulls (GHCR/MCR) require **FQDN** rules NSGs
 can't express, which is why a firewall was chosen in the first place. For a
 temporary install, `az network firewall deallocate` also stops the hourly charge
 between test sessions without losing config.
+
+## Egress subnet rules
+
+The template attaches an outbound NSG to `snet-egress` in every routing mode.
+It denies Azure platform metadata (`AzurePlatformIMDS`) and IPv4 link-local
+destinations. In live tests with and without NAT, TCP to the VM metadata address
+already failed before attachment. Managed identity continued working with the
+deny active. The tests did not establish why the baseline connection failed.
+
+New installs and upgrades follow the same two-stage rollout.
+
+1. **Start with `restrictEgressPrivateRanges = false` in both parameter files.**
+   This is the template and sample default. The first apply registers the three
+   Key Vault private endpoints in `<namePrefix>-vault-endpoints`. The metadata
+   and link-local denies take effect immediately. On a new install, keep the
+   setting false through bootstrap and the first app deployment.
+2. **Establish a working baseline.** Verify that all three vault private
+   endpoints belong to the group. Run a read-only, approved secret-backed call
+   through the app gateway and confirm success. Review any additional private
+   destinations the installation needs before enabling the broader deny.
+3. **Set `restrictEgressPrivateRanges = true` in both files and reapply with the
+   normal deployment parameters.** Egress now denies RFC 1918 destinations
+   except its own Container Apps subnet, the PostgreSQL subnet on TCP 5432, and
+   the vault endpoint group on TCP 443.
+4. **Verify enforcement before opening a new install to users.** Repeat the
+   secret-backed call. Check PostgreSQL, telemetry, and public HTTPS from egress.
+   A fresh connection from egress to the private Blob endpoint should time out.
+   If NAT is configured, verify the expected public source IP.
+
+If enforcement breaks a required connection, set the flag back to `false` in
+both files, reapply with the normal parameters, and repeat the baseline check.
+The metadata and link-local denies remain active during rollback.
 
 ## Optional: static outbound IP (`deployNatGateway`)
 

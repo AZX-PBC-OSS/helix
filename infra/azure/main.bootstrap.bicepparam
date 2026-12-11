@@ -64,10 +64,14 @@ param deployJobs = false
 // Egress firewall (ADR-0001/0005). true = deploy the Azure Firewall that enforces
 // the egress-only network zone (the PRIMARY SSRF/egress control). Secure default.
 // false skips it to save ~$900/mo but drops that control (a compromised edge can
-// then reach the internet; only the egress app-level denylist remains). Data
+// then reach the internet directly). The egress subnet NSG still applies. Data
 // services stay private either way. Disable ONLY for dev/smoketest/trusted
 // installs — see README "Optional: the egress firewall".
 param deployFirewall = true
+
+// Start with false through the first app connectivity check. Then set true in
+// both parameter files and reapply (README, Egress subnet rules).
+param restrictEgressPrivateRanges = false
 
 // Require approved origins for external browser images.
 param edgeRestrictImageOrigins = false

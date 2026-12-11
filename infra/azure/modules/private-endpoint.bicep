@@ -22,6 +22,8 @@ param groupId string
 @description('Resource id of the private DNS zone for this service.')
 param privateDnsZoneId string
 
+param applicationSecurityGroupId string = ''
+
 resource privateEndpoint 'Microsoft.Network/privateEndpoints@2024-05-01' = {
   name: name
   location: location
@@ -29,6 +31,9 @@ resource privateEndpoint 'Microsoft.Network/privateEndpoints@2024-05-01' = {
     subnet: {
       id: subnetId
     }
+    ...(empty(applicationSecurityGroupId) ? {} : {
+      applicationSecurityGroups: [{ id: applicationSecurityGroupId }]
+    })
     privateLinkServiceConnections: [
       {
         name: name

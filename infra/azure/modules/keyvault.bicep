@@ -36,6 +36,8 @@ param delegatedVaultName string
 @description('Subnet id for the private endpoints (snet-pe).')
 param privateEndpointSubnetId string
 
+param vaultSecurityGroupId string
+
 @description('Resource id of the privatelink.vaultcore.azure.net private DNS zone.')
 param keyVaultPrivateDnsZoneId string
 
@@ -93,6 +95,7 @@ module platformPe 'private-endpoint.bicep' = {
     subnetId: privateEndpointSubnetId
     targetResourceId: platformVault.id
     groupId: 'vault'
+    applicationSecurityGroupId: vaultSecurityGroupId
     privateDnsZoneId: keyVaultPrivateDnsZoneId
   }
 }
@@ -105,6 +108,7 @@ module connectionsPe 'private-endpoint.bicep' = {
     subnetId: privateEndpointSubnetId
     targetResourceId: connectionsVault.id
     groupId: 'vault'
+    applicationSecurityGroupId: vaultSecurityGroupId
     privateDnsZoneId: keyVaultPrivateDnsZoneId
   }
 }
@@ -117,6 +121,7 @@ module delegatedPe 'private-endpoint.bicep' = {
     subnetId: privateEndpointSubnetId
     targetResourceId: delegatedVault.id
     groupId: 'vault'
+    applicationSecurityGroupId: vaultSecurityGroupId
     privateDnsZoneId: keyVaultPrivateDnsZoneId
   }
 }
