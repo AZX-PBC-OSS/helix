@@ -69,9 +69,9 @@ This directory records the significant architecture decisions for Helix (the AZX
 | [0052](0052-evergreen-agent-skill-and-npx-cli.md) | Evergreen agent skill, docs-first reference, and the npx CLI | Accepted |
 | [0053](0053-app-authored-jobs.md) | App-authored jobs: app code that keeps working on the server, run in QuickJS compiled to WebAssembly | Proposed |
 | [0054](0054-openapi-generated-from-zod-route-contracts.md) | OpenAPI specs generated from zod route contracts | Proposed |
+| [0057](0057-app-tables.md) | App tables: relational storage for hosted apps, with fixed access patterns | Proposed |
 
 - [0055 — Production transport protection](0055-production-transport.md)
 
 - [0056 — Published app contracts](0056-published-app-contracts.md) (Accepted)
 
-- [0057 — App tables](0057-app-tables.md) (Proposed)

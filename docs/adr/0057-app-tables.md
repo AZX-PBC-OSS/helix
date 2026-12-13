@@ -1,107 +1,345 @@
-# 0057. App tables: relational storage for hosted apps
+# 0057. App tables: relational storage for hosted apps, with fixed access patterns
 
-**Status:** Proposed (2026-12-08). Nothing built.
+**Status:** Proposed _(2026-12-08, for review by the Helix owners. Nothing built.)_
 
-**Related:** ADR-0002 (role split and RLS), ADR-0015 (three-scope app data),
-ADR-0016 (approval classifier), ADR-0017 (registry projection), ADR-0021
-(metering), ADR-0041 (write concurrency), ADR-0048 (canonical `oid`).
-**Design:** [App tables design](../superpowers/specs/2026-12-07-app-relational-storage-design.md).
-**Open questions:** [Concerns and answers](../superpowers/specs/2026-12-08-app-tables-concerns.md).
+**Related:**
+- [`docs/superpowers/specs/2026-12-07-app-relational-storage-design.md`](../superpowers/specs/2026-12-07-app-relational-storage-design.md): the design that implements this ADR, cited as `[design §n]`. It has the SQL, the route contracts, the cursor formats and the tests.
+- [`docs/superpowers/specs/2026-12-08-app-tables-concerns.md`](../superpowers/specs/2026-12-08-app-tables-concerns.md): the questions maintainers, security reviewers, admins, app authors and operators are expected to ask, with answers, cited as `[concerns Xn]`.
+- ADR [0015](0015-app-data-three-scope-model.md), [0041](0041-app-data-write-concurrency.md), [0042](0042-shared-prefix-grants-and-list-verb.md): the key-value app data this sits beside. It changes none of them.
+- ADR [0002](0002-postgres-role-split-rls.md): the role split and RLS that the tables extend.
+- ADR [0016](0016-capability-manifest-approval-classifier.md): the approval classifier, which gains a `db` area.
+- ADR [0017](0017-registry-listen-notify-projection.md) and [0025](0025-registry-projection-hardening.md): the edge decides from its projection. This ADR adds a revision check in the database, not a per-request registry read.
+- ADR [0021](0021-metering-ledger.md): table writes count against the existing `data.writesPerDay`.
+- ADR [0048](0048-canonical-principal-oid.md): the author of a row is the session's canonical `oid`.
+- ADR [0053](0053-app-authored-jobs.md): custom jobs, the route to rules that no fixed pattern can express.
+- Evidence: the field-sales planner (ListGen) data model and its two draft requests to Helix (app-data read scaling, 2026-12-12), and three model reviews of the design (Astra once, Kimi twice), mapped in the design's Appendix A.
 
-## Context
+## Summary
 
-Most hosted apps keep relational data, and the app-data gateway offers only
-key-addressed JSON values. One deployed field-sales planner shows the cost.
-It needed about 20 key prefixes and a 314-line key builder, and it packed
-records 50 to a value to stay under the 64 KiB cap. With no delete, it wrote
-empty records over obsolete ones. It synced by listing nine prefixes and
-diffing them. Its write rules were not a security boundary, because grants are
-app-wide and any signed-in user can call the gateway directly.
+An app may declare **tables** in its manifest: typed fields, references between tables, and one of six **access patterns** per table. The edge serves them at `/_api/db/*`. An app can filter, sort, page, follow references and sync, without writing SQL or a policy.
 
-App authors need to declare tables and then filter, page, relate and change
-rows. Each table needs per-row access rules. Every frontend stays hostile, and
-no app-written policy or SQL may reach the database.
+- **Storage:** rows are JSONB documents in shared platform tables, partitioned by app and env tier. No per-app DDL; a schema change is a manifest change.
+- **Access:** each table picks `private`, `authored`, `shared`, `curated`, `team` or `inbox`. The edge enforces the pattern, and Postgres RLS enforces it again.
+- **Who:** only apps with sign-in visibility (internal or group), because every pattern rests on a stable author identity.
+- **Approval:** `private` and `inbox` tables are baseline; the other four are elevated and go through the existing classifier, one table at a time, including at app creation.
+- **Sync:** a `changes()` feed that cannot skip a slow commit, with tombstones for deletes.
 
-## Decision
+Values still to be set are in [Proposals awaiting a decision](#proposals-awaiting-a-decision). The build waits on [Evidence before building](#evidence-before-building).
 
-Apps declare **tables** in a new `db` manifest capability. The edge serves
-them at `/_api/db/*`.
+## How an app uses tables
 
-- **Storage.** Rows are JSONB documents in shared, portal-owned platform
-  tables, partitioned by app and env tier. A second table holds unique-value
-  reservations. There is no per-app DDL: a schema change is a manifest change.
-  The edge validates fields, types and references against the manifest, using
-  fixed, parameterised SQL. It adds no dependency and no ORM.
-- **Access.** Each table picks one of six named patterns:
-  - `private`: authors read and change their own rows.
-  - `authored`: everyone reads; authors change their own rows.
-  - `shared`: everyone reads and changes.
-  - `curated`: everyone reads; a group changes.
-  - `team`: a group reads and changes.
-  - `inbox`: anyone writes; a group reads.
+```yaml
+capabilities:
+  db:
+    groups:
+      program-team: 3f1c9a2e-…            # Entra group id
+    tables:
+      properties:
+        access: curated                   # everyone reads; program-team writes
+        group: program-team
+        fields:
+          name:   { type: text, required: true, sortable: true }
+          county: { type: text, required: true }
+          apiId:  { type: text, unique: true }
+      routes:
+        access: private                   # each person sees only their own
+        fields:
+          name: { type: text, required: true, unique: true }   # unique per author
+        relations:
+          stops: { table: stops, field: route }
+      stops:
+        access: private
+        fields:
+          route:    { ref: routes, required: true }
+          property: { ref: properties, required: true }
+          position: { type: number, required: true, default: 0, sortable: true }
+  data:
+    writesPerDay: 50000                   # table writes use the existing budget
+```
 
-  The author is stamped from the session by a database trigger. The edge
-  enforces the pattern, and Postgres RLS enforces it again under `helix_edge`
-  and `helix_dev`.
-- **Who can use them.** Only apps with SSO visibility (internal or group).
-  Password and public apps have no stable identity per person, so they keep
-  the existing scopes.
-- **Approval.** `private` and `inbox` tables are baseline. The other patterns
-  are elevated and go through the existing classifier, one table per approval.
-  A table is approved only if every effective state along the way is valid.
-  App creation is classified too, so an elevated table stays pending until an
-  admin approves it. A pattern change applies immediately only if, for every
-  verb, it narrows who may act.
-- **Reading.** A JSON query language is compiled to parameterised SQL. It
-  supports equality and range filters, includes along declared references, and
-  keyset pages sorted by id, `createdAt` or `updatedAt`. Cursors are signed and
-  bound to the app, tier, table, caller and table declaration.
-- **Sync.** A `changes()` feed is ordered by transaction id, read only up to
-  the snapshot horizon, so a slow commit is never skipped. Deletes leave
-  tombstones for 30 days. A cursor older than a purge gets 410 and must resync.
-- **Schema change.** Every transaction checks the app's database revision, so
-  an edge with a stale declaration never writes under removed fields.
-  Required fields are backfilled in steps. A uniqueness change blocked by
-  existing duplicates is held, and the portal shows the conflicting rows. The
-  app fixes them, and the change then applies by itself.
-- **Limits.** `rowsMax` per app and tier is enforced atomically. Writes count
-  against `data.writesPerDay`, which a `db` capability requires.
-- **Owner side.** The portal can browse, export and delete rows. Owners cannot
-  edit rows.
+```ts
+const db = createDb<Schema>();            // types generated by `helix types`
+
+const page = await db.from("routes")
+  .where("name", "gte", "A")
+  .order("name", "asc")
+  .include("stops", { include: ["property"] })
+  .list();                                // { rows, next }
+
+await db.from("stops").insert({ route: r.id, property: p.id, position: 3 });
+await db.from("stops").update(s.id, { position: 4 }, { ifVersion: s.version });
+
+let cursor = null;                        // sync: first call returns every live row
+const { rows, next } = await db.from("properties").changes({ since: cursor });
+```
+
+1. **Declare.** The manifest names tables, fields, references and a pattern. The portal validates it and classifies the change.
+2. **Approve.** Baseline tables apply at once. Elevated ones wait for an admin.
+3. **Use.** The edge resolves the table from the approved declaration, validates the request, and runs fixed SQL with parameters only. RLS checks the same rule again.
+4. **Change.** Adding fields is immediate. Adding a required field is backfilled. A uniqueness change that existing data blocks waits until the app fixes the rows.
+
+## Glossary
+
+| Term | Meaning |
+|---|---|
+| **Table**, **row** | A declared table, and one JSONB document in it with an id, a version, timestamps and an author |
+| **Author** | The row's creator, stamped from the session's `oid` by a database trigger. The app cannot set or change it |
+| **Access pattern** | One of six fixed rules saying who may read, create and modify a table's rows |
+| **Group** | One Entra group per table, named in the manifest's `groups` map |
+| **Effective declaration** | The approved declaration. The edge and the database see only this, never the requested one |
+| **Db revision** | A counter per app and tier, bumped on every change to the effective declaration |
+| **Reservation** | A row in a separate table that holds a unique value, so uniqueness is enforced across concurrent writes |
+| **Tombstone** | A deleted row with its data cleared, kept so `changes()` can report the delete |
+| **Blocked by data** | A schema change that is approved, or needs no approval, but would break a rule on existing rows. It waits until the rows are fixed |
+
+## Context and problem statement
+
+### What apps cannot do today
+
+Almost every app Helix hosts has relational data. The app-data gateway stores key-addressed JSON values of at most 64 KiB in three scopes (ADR-0015), with write prefixes and a list verb (ADR-0042). ListGen, the motivating app, shows the cost of building relational data on that:
+
+- **Relations are encoded in keys.** About 20 key prefixes and a 314-line key builder.
+- **Records are packed.** 50 properties per value to stay under 64 KiB, with sidecars, continuation parts and a repacker. At 10,000 properties a first load is about 414 GETs and 7 MB.
+- **No delete on shared data.** Obsolete records are overwritten with empty ones or left in place.
+- **No sync.** With no changed-since list or bulk read, listing every prefix cost 12–20 requests every 10 seconds per open tab. On 2026-12-10 ListGen gave up live updates: people now see each other's changes on reload.
+- **No per-person rules.** Grants are app-wide, so ListGen keeps its own write policy for 14 shared prefixes, which its documentation says is not a security boundary: anyone signed in can call the gateway directly.
+- **Every key layout change waits for an admin.** ListGen moved to bare-name prefix grants so that future layouts need no new approval.
+
+ListGen's request to Helix asks for bulk reads, then changed-since lists, then larger values. Adding those to key-value storage fixes sync but leaves relations, deletes and per-person rules where they are.
+
+### The constraint: hostile frontends and agent authors
+
+Every app frontend is untrusted (architecture decision 1), and most apps are written by agents. So:
+
+- No app-written policy, predicate or SQL may reach the database.
+- No rule may depend on anything the frontend sends rather than the verified session and the approved manifest.
+- An admin must be able to read and approve what a table allows in one sentence.
+
+### Decision drivers
+
+1. Developer experience for relational data: declare, query, relate, page, sync.
+2. Per-row access that holds against a direct caller, enforced twice.
+3. Approvals an admin can actually judge.
+4. No new infrastructure, and no new runtime dependency or ORM in the edge (ADR-0003).
+5. A manifest edit by an agent never destroys data, and access never widens before approval.
+6. Existing app-data keeps working unchanged.
+
+### How others do it
+
+| System | What it does | Lesson |
+|---|---|---|
+| Supabase (PostgREST) | Exposes Postgres to the browser; the developer writes RLS policies in SQL | Works when the policy author is trusted. Here authors are agents, and an admin cannot safely approve arbitrary SQL predicates |
+| Firebase (Firestore) | Documents and collections; the developer writes Security Rules in a rules language; realtime listeners | The rules are a program. Misconfigured rules are a well-known source of exposed data |
+| PocketBase | Collections with one rule expression per verb (list, view, create, update, delete) | Rules per verb per collection is the right shape; free-form expressions are the part we cannot approve |
+| Convex | Queries and mutations are developer-written server functions; authorization lives in code | Rules richer than a fixed set need server code. For Helix that is custom jobs (ADR-0053), not this ADR |
+
+## Considered options
+
+### Storage
+
+1. **Rows as JSONB documents in shared platform tables** (chosen).
+2. **A Postgres schema per app**, with DDL generated from the manifest.
+3. **A database per app** (SQLite, libSQL, or a Postgres database).
+4. **Expose Postgres** through Supabase or PostgREST.
+5. **A managed document database** such as Cosmos DB.
+6. **Extend key-value app data** with bulk reads, changed-since lists and larger values.
+
+### Access rules
+
+1. **A fixed set of named patterns, approved by an admin** (chosen).
+2. **RLS expressions written by the app's agent.**
+3. **App-wide grants, with only ergonomic improvements.**
+4. **Independent read and write rules per table.**
+
+## Decision outcome
+
+Chosen: **JSONB rows in shared platform tables, with six fixed access patterns**. It is the only option that meets drivers 2–4 together. It reuses the role split and RLS model the platform already trusts, needs no infrastructure, and keeps every rule something an admin can read. The API never exposes SQL, so moving a large app to real tables later stays possible.
+
+### Invariants
+
+Cite as "0057 I3".
+
+- **I1. No app-supplied policy, predicate or SQL reaches the database.** The edge compiles a closed query language to parameterised SQL. Field names are parameters, never SQL text.
+- **I2. Every rule is decided from the verified session and the effective declaration.** The author comes from a trigger, not the request.
+- **I3. Every pattern is enforced twice.** By the edge's own SQL, and by RLS under `helix_edge` and `helix_dev`. Tests run every case with the edge's predicate removed, to prove RLS alone denies.
+- **I4. Access never widens before approval,** including at app creation, and including through a pattern change that widens one verb while narrowing another.
+- **I5. A stale edge cannot act on a superseded declaration.** The database refuses any statement whose revision is not current.
+- **I6. In every pattern, whoever may modify a row may read it.** Patterns that break this either cannot work under RLS or leak through uniqueness.
+- **I7. A field declared `unique` never holds duplicate values,** under concurrency and across schema changes.
+- **I8. A reference never reveals a row the caller cannot read.** Reference values are resolved on every read, filter and include.
+- **I9. An agent's manifest edit never destroys data.** Removing a field hides it; removing a table keeps its rows until the owner deletes them.
+
+### Decision 1. Storage: JSONB rows in platform tables
+
+`app_rows` holds every row of every app: app, tier, table id, id, author, version, `data`, timestamps, a transaction id and a tombstone mark. `app_row_uniques` holds reservations. `app_db_tables` and `app_db_state` hold each table's effective pattern and group, and each app's revision and live row count. The portal owns the migration; the edge uses hand-written SQL [design §5.5].
+
+The edge validates field types, required fields, enums and lengths against the effective declaration. Types are `text`, `number`, `boolean`, `timestamp`, `json` and `ref`. A row's `data` is at most 64 KiB, as in `app_data`.
+
+### Decision 2. Six access patterns
+
+| Pattern | Read | Create | Modify (update, delete) |
+|---|---|---|---|
+| `private` | author | any signed-in user | author |
+| `authored` | any signed-in user | any signed-in user | author |
+| `shared` | any signed-in user | any signed-in user | any signed-in user |
+| `curated` | any signed-in user | group | group |
+| `team` | group | group | group |
+| `inbox` | group | any signed-in user | nobody (owners delete in the portal) |
+
+Groups are checked against the session's re-checked group snapshot. New patterns are added only when an app needs one, each through review; the first candidate is a group-scoped `authored`.
+
+### Decision 3. Only apps with sign-in visibility
+
+The manifest validator refuses a `db` capability on an app with `password` or `public` visibility, and the portal refuses a visibility change away from sign-in while the app has one. Password apps mint a new pseudonym per login, so a `private` row would be lost at the next login; public apps have no identity for anonymous visitors. Those apps keep key-value app data, and anonymous submissions keep using write-only collections.
+
+### Decision 4. Approval through the classifier, one table per unit
+
+- Adding a `private` or `inbox` table is baseline. Adding an `authored`, `shared`, `curated` or `team` table is elevated, as are a group change and any pattern change that widens access.
+- **Pattern changes are compared per verb.** For read, create and modify separately, the audiences are ordered `nobody` ⊂ `author` ⊂ `all` and `nobody` ⊂ `group` ⊂ `all`, with `author` and `group` incomparable. A change is a reduction only if no verb gains anyone. So `shared` → `private` applies at once, but `team` → `private` (every signed-in user gains create) waits.
+- **One table is one unit.** If any part of a table's change is elevated, the whole table's change waits, so a baseline option never lands on a state it was not valid for.
+- **Every effective state is validated** before it applies, including after intervening edits.
+- **App creation classifies `db` too.** Elevated tables in a new app stay pending and unusable until approved.
+- The classifier gets its own `db` area, so a `db` delta is never misfiled.
+
+### Decision 5. A revision check instead of a registry read
+
+The edge decides from its projection (ADR-0017). The database knows patterns and groups but not field rules, so every change to the effective declaration bumps the app's db revision. The edge sends the revision it holds, and every transaction's first statement asserts it is current; RLS requires it too. On a mismatch the edge waits up to about 2 seconds for its projection, retries once, then answers 503 `declaration_refreshing`. A stale projection can make a request wait or fail; it can never make it succeed under old rules.
+
+### Decision 6. Reading: a closed query language, includes and signed cursors
+
+`POST /_api/db/:table/query` takes up to 8 filters (`eq`, `neq`, `in`, ranges), one sort, a page of up to 200 rows, and up to 4 includes at depth 2. Includes follow declared references forward and declared relations backward, and apply the target table's pattern before counting, so a hidden row contributes nothing, not even a `truncated` flag. Paging is keyset only, sorted by `id`, `createdAt`, `updatedAt` or a field declared `sortable`. Cursors are HMAC-signed and bound to the app, tier, table, caller, query and table declaration.
+
+### Decision 7. Writing: validation, uniqueness, idempotency and budgets
+
+- Inserts take one row or up to 100 in one transaction. `PATCH` and `DELETE` require `If-Match` on the row version (ADR-0041). Row ids are never reused, so delete-and-recreate cannot restart a version.
+- Every reference must name a live row the caller can read; missing, deleted and unreadable give the same error.
+- Unique values are reserved in `app_row_uniques` in the same transaction. `unique` on a `private` table is unique per author, and is not allowed on `inbox`.
+- Inserts accept an `Idempotency-Key`, scoped to the author.
+- A write of N rows counts as N writes against `data.writesPerDay`, which a `db` capability requires. `rowsMax` (200,000 per app and tier by default) is enforced atomically.
+- Deleting a row makes it a tombstone. References to it then read `null`; there is no cascade, because a cascade would delete rows the caller cannot see.
+
+### Decision 8. Sync: a `changes()` feed ordered by transaction
+
+Each write stamps the transaction id. A feed reads only below the oldest still-running transaction, so a slow commit is delivered late, never skipped. `changes({ since: null })` starts with every live row, so first sync and following changes are one call. Tombstones are purged after 30 days; a cursor that a purge may have overtaken gets 410 `resync_required`, and so does a cursor whose access changed (pattern, group or the caller's membership). The client's rule for 410 is to discard its copy of the table and start again.
+
+### Decision 9. Schema changes are manifest changes, and data blocks rather than breaks
+
+- Adding a table, an optional field or a relation is immediate. A field's type never changes; add a new field instead.
+- Adding a required field needs a default, and is backfilled in three steps so no row ever lacks it.
+- A uniqueness change, or a required reference or unique field, that existing rows violate is **blocked by data**. The old state stays in force, the portal shows the conflicting rows, the app fixes them, and the change applies by itself. The portal offers no way to edit rows.
+- Removing a field hides it; re-adding it with the same type restores the values. Removing a table keeps its rows until the owner deletes them; re-adding the name makes a new, empty table.
+- Schema steps take an exclusive lock on the table and bump the revision, and every runtime write takes the shared lock, so no write built from an old declaration commits after a change.
+
+### Decision 10. The owner side
+
+The portal gets a read-only **Tables** view per app: browse, export, row counts per tier, and each table's pending, backfilling or blocked changes with their conflicts. Owners can delete a removed table's data and delete `inbox` rows they have dealt with. Every bulk read or destructive action is audited, with table names and counts, never row values. Owners cannot edit rows.
+
+### Decision 11. Testing group patterns on the dev tier
+
+On the dev gateway the developer can define **personas**: a name and a set of the manifest's groups. A request with `X-Helix-Dev-Persona` acts as a synthetic identity with those groups. Personas exist only on the dev tier, which sees only dev data.
+
+## Security
+
+| Attacker, shallowest first | What they get | What stops them going further |
+|---|---|---|
+| A hostile frontend calling `/_api/db/*` directly | Exactly what the pattern allows the signed-in user | The pattern, checked by the edge and again by RLS (I3); no app-supplied SQL (I1) |
+| A user probing hidden rows through references, includes, filters or uniqueness | Nothing | Reference resolution on every read (I8); includes filter before counting; `unique` only where every creator can read every row, or per author |
+| A user replaying or forging cursors | Nothing | Signed cursors bound to app, tier, table, caller and query |
+| A user removed from a group | Access until the session's next group re-check | `changes()` returns 410, and the client clears its copy |
+| An agent widening access in a manifest edit | A pending request | Per-verb classification, one table per unit, classification at creation (I4) |
+| An edge with a stale projection | A 503 | The revision check in the database (I5) |
+| One user flooding a `shared` or `inbox` table | The app's whole daily write budget | Nothing per user yet; see the proposals |
+| A compromised edge process | Every app's rows on its tier, as with `app_data` today | Nothing: RLS on session settings does not contain a compromised process (ADR-0002). It still cannot change authors or touch secrets |
+| A dev token holder | Any persona, on dev data only | The dev tier is a separate partition |
+
+Unique values are stored as unsalted hashes that only the portal can read; the portal can read the rows anyway. Error messages from Postgres can contain values, so spans record the SQLSTATE code only.
+
+**Accepted residual risks:** the compromised edge row; access lasting until the next group re-check; one user using up the app's write budget until a per-user limit exists; removed field values staying in the database until erased.
 
 ## Consequences
 
-- Relational apps no longer hand-roll keys, packing, sync or write rules. Data
-  access is enforced by the platform, not by the app.
-- The database does not enforce types or references; the edge does. Range
-  filters and field sorts are not indexed, so tables are bounded by `rowsMax`
-  and the statement timeout. A load test with a stated p95 target is required
-  before building past the first phase.
-- This is the largest addition to the edge since auth. It gets a dedicated
-  security review, and the RLS role tests must cover every pattern.
-- Existing app-data scopes are unchanged and remain the choice for password
-  and public apps.
-- The API never exposes SQL, so moving a large app to real tables later stays
-  possible.
+**Good:**
+- **Relational apps stop hand-rolling** keys, packing, sync, deletes and access rules. ListGen's key builder, packing, repacker and polling go away.
+- **Per-person access becomes a platform guarantee,** not an app convention, for the rules a pattern can express.
+- **No new infrastructure, dependency or ORM.** It extends the role split, RLS and classifier the platform already relies on.
+- **Admins approve sentences,** not code.
+- **Moving to real tables later stays possible,** because the API never exposes SQL.
 
-Not yet decided, with proposals in the concerns document:
+**Bad, and accepted:**
+- **The database does not enforce types or references; the edge does.** RLS enforces only who may touch a row.
+- **Range filters and field sorts are not indexed.** They scan one table's rows, bounded by `rowsMax` and the statement timeout. No load test has been run yet.
+- **Rules beyond the six patterns are still the app's.** In ListGen every prefix's *who* fits a pattern, but rules about *what* may be written stay in the app: only the runner of the active refresh may settle results; only a lease holder may write an investigation. Enforcing those needs server code, which is ADR-0053's territory.
+- **This is the largest addition to the edge since auth,** and gets a dedicated security review.
+- **One long transaction anywhere delays every app's feed,** though it never loses rows. A metric reports the delay.
+- **Two ways to store data.** Docs and the deploy skill must say when to use each: tables for relational data on sign-in apps; key-value for password and public apps and simple settings.
+- **Every request carries a revision check, and every write an advisory lock.** One indexed lookup and one in-memory lock per transaction.
 
-- Importing existing data.
-- Atomic writes across tables.
-- Approval on the dev tier.
-- Upsert, and renaming a field.
-- Erasing data from a removed field, or a departed person's rows.
-- What happens to rows when an app is archived.
+### Confirmation
 
-## Alternatives
+- Role and RLS tests for every pattern and verb, with and without the edge's predicate.
+- Tests for all 30 ordered pattern changes.
+- A two-user test for references, filters and includes before and after the target narrows or is removed.
+- Concurrency tests: two inserts of one unique value; a `changes()` read while an older transaction is still open; a purge between pages.
+- The full list is in [design §6].
 
-- **A Postgres schema per app.** Rejected: DDL on every deploy, dynamic SQL
-  against tables discovered at runtime in the trusted path, and grants and
-  policies for each schema.
-- **Supabase or PostgREST.** Rejected: needs trusted authors for policies and
-  exposes SQL to hostile frontends.
-- **A database per app (SQLite, or a Postgres database).** Rejected: new
-  infrastructure, plus backup and operations for each app, for isolation RLS
-  already gives.
-- **Rules written by agents as RLS expressions.** Rejected: approving
-  arbitrary predicates safely is not realistic.
+## Explicit non-goals
+
+- **Realtime subscriptions.** Apps poll `changes()`.
+- **Aggregates and counts.** A `count()` may follow.
+- **Owner editing of rows in the portal,** including fixing rows that block a change.
+- **In-place type changes, joins beyond declared references, file storage.**
+- **Tables for password and public apps.**
+- **Restoring a removed table.** Its data stays exportable until the owner deletes it.
+- **Changing key-value app data.** ADR-0015, 0041 and 0042 stand.
+
+## Proposals awaiting a decision
+
+None is decided. Each changes what gets built [concerns, open items].
+
+| Proposal | Proposed answer | Why |
+|---|---|---|
+| Bringing existing data in | An owner import in the portal (CSV or JSON into one table), outside the write budget, audited. Rows are authored by `import:<owner>`; a `private` table needs an author column mapped to real users, or the import is refused | Moving ListGen through the API costs a write per row and credits every row to whoever ran it. The biggest adoption risk |
+| Atomic writes across tables | `POST /_api/db/batch`, up to 100 operations across tables, all-or-nothing, each checked as if sent alone. Or defer and document | An app cannot create a route and its stops together |
+| Approval on the dev tier | Approval per tier; dev tables are baseline | An agent cannot test a `shared` table until an admin approves it. Changes "the manifest is app-level" |
+| Upsert | `PUT /_api/db/:table?by=<uniqueField>`, arbitrated by the reservation | Syncing from an outside system by its id |
+| Renaming a field | `renamedFrom: <old>` on the new field, copied by the backfill machinery | Rename is otherwise remove plus add, which hides the values |
+| Erasing removed-field values | An owner "erase values" action, audited | Removing a field hides values but keeps them |
+| Erasing a person's rows | An owner action that erases one author's rows across the app, audited | No per-person erasure exists |
+| Archived apps | Rows kept and unreachable while archived; deleted if the app is purged | Not covered today |
+| Per-user write limit | A rate limit per user on table writes | One user can use up the app's daily budget |
+| Per-app read limit | A rate limit per app on queries | There is no read budget, as for the list verb today |
+| Operator switch | `PORTAL_ALLOW_APP_TABLES`, on by default | Other open surfaces have one |
+
+## Open questions
+
+1. **What admins and agents see.** The approval sentence for a table, and how `helix deploy` and `helix types` report pending, backfilling and blocked tables.
+2. **Custom jobs and tables.** Should ADR-0053's jobs reach tables through `h.db`, and should a table be writable by jobs only, as jobs-only prefixes are? That is how ListGen's "only the active refresh settles results" rule could be enforced.
+3. **Search.** Only equality, `in` and ranges exist; a prefix search works with ranges, but "contains" does not.
+4. **Storage visibility for operators.** Row counts per app exist; bytes per app and an install-wide view do not.
+
+## Evidence before building
+
+1. **A load test** on a 200,000-row table, with a stated p95 target for filtered, sorted and included queries, before building past the first phase.
+2. **ListGen's real data** checked against the limits: row counts per table, row sizes, tables per app.
+3. **A dedicated security review** of the edge routes, the RLS policies and the revision check.
+4. **The six patterns checked against ListGen's write policy,** prefix by prefix (below).
+
+## Worked example: ListGen's shared data
+
+Illustrative. ListGen's 16 shared prefixes and its user scope, mapped to tables:
+
+| ListGen today | Table and pattern | Who-rule enforced by the platform? |
+|---|---|---|
+| `settings`, `aln/`, `alnDetails/`, `upload/` (program team only) | `settings`, `properties`, `propertyDetails`, `uploads`: `curated`, group `program-team` | Yes |
+| `contact/`, `hand/`, `res/hand/`, `ask/` (any signed-in person) | `shared` | Yes |
+| `out/`, `dec/` (any signed-in person, each their own) | `authored` | Yes |
+| `res/` (the upload, verify and check commands, Review, and only the active refresh's runner) | `results`: `shared` | The who, yes. "Only the active refresh" stays in the app |
+| `refresh/`, `case/`, `review/`, `search/`, `askTurn/` (named commands, lease holders, the active refresh) | `shared`; `case/_control` becomes its own `curated` table | The who, yes. The state rules stay in the app |
+| User scope: routes, notes, imports, views, conflicts, prefs | `private` | Yes |
+
+What changes for ListGen:
+- Properties become one row each: no packing, no sidecars, no repacker.
+- Routes and stops become related tables, and a route loads with its stops and their properties in one request.
+- Sync is one `changes()` call per table instead of listing 16 prefixes, so live updates can come back.
+- Obsolete records are deleted.
+- Program-team-only writes become a real boundary. Rules about state, such as which refresh may settle results, stay in the app until custom jobs can own them (open question 2).
