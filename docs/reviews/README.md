@@ -18,6 +18,7 @@ mistake. Where a review's conclusion still stands, it was folded into an
 | [`2026-10-21-background-jobs-acceptance.md`](2026-10-21-background-jobs-acceptance.md) | 2026-10-21 | Release acceptance of the background jobs plane against its 71 criteria: the gate, the real-stack suites, a hand-driven journey, and the residuals left for a live rollout. |
 | [`jobs-runner-poc-2026-10-08.md`](jobs-runner-poc-2026-10-08.md) | 2026-10-08 | Local pg-boss/TaskQ experiments: shared fault matrix, observed execution overlap, integration costs and production gaps. Informs ADR-0045's later runner decision. |
 | [`2026-10-28-app-jobs-engine-spikes.md`](2026-10-28-app-jobs-engine-spikes.md) | 2026-10-28 | Findings of five spikes testing QuickJS-in-Wasm and self-hosted workerd as the engine for app-authored, no-I/O jobs: step and replay cost, limits, escape surface, isolation unit, a Helix-owned QuickJS build. Folded into [ADR-0053](../adr/0053-app-authored-jobs.md). |
+| [`2026-12-10-app-jobs-panel-review.md`](2026-12-10-app-jobs-panel-review.md) | 2026-12-10 | A five-reviewer, two-round model panel on ADR-0053 and the custom-jobs concept, with what was decided about each finding. Folded into the 2026-12-12 revision of [ADR-0053](../adr/0053-app-authored-jobs.md). |
 
 ADRs 0001–0013 were scaffolded from the 2026-06-25 review; `ISSUE-xx` / `DEC-xx` references in
 those ADRs point into it. ADRs 0025–0026 came out of the same pass. The open follow-ups distilled
