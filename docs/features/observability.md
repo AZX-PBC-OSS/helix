@@ -390,6 +390,9 @@ looked up:
 | `helix.providers.reconciles` | counter | `outcome` |
 | `helix.providers.listen_status` | observable gauge | — |
 | `helix.session.gate_denied` | counter | `reason` |
+| `helix.edge.event_loop.delay_max_ms` | observable gauge | — |
+| `helix.edge.heap_used_bytes` | observable gauge | — |
+| `helix.edge.heap_limit_bytes` | observable gauge | — |
 | `helix.edge.trust_proxy.unresolved` | observable gauge | — |
 | `helix.app.visits` | counter | `appId`, `outcome` (`recorded` / `failed` / `dropped` / `deduplicated`; the fire-and-forget `app_visits` write, ADR-0050. Alert on a sustained `failed` or `dropped` rate. The owner's numbers come from the table, never this counter) |
 | `helix.consent.operations` | counter | `operation`, `outcome` (ADR-0031 as amended; the portal's first instrument — see the `helix.outcome` vocabularies in `@azx-pbc/shared/telemetry`) |
@@ -464,6 +467,12 @@ bounded by design. Status/result/cancel requests are not ledger rows.
   (decision 11), and it is a span attribute rather than a metric label, so it
   costs retention rather than time series — but it is the first thing to revisit
   if span volume becomes a cost question.
+- **Edge runtime gauges** run only with telemetry enabled. Compare the maximum
+  event-loop delay per replica with probe failures. The Node monitor samples
+  every 20 ms, so an idle loop normally reads near 20 ms. Each collection
+  resets the maximum. A stall becomes visible only once the loop resumes.
+  Compare V8 heap usage at collection time with its limit on the same replica.
+  Container working set also includes native allocations and other processes.
 - **`helix.edge.trust_proxy.unresolved` is absent below N, by design.** A gauge
   reading `0` on a replica that has seen no proxied traffic would claim
   "verified healthy" about a state nobody has measured — the same

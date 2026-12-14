@@ -14,6 +14,9 @@ import {
 import {
   DURATION_BUCKETS_MS,
   INSTR_APP_VISITS,
+  INSTR_EDGE_LOOP_DELAY_MAX_MS,
+  INSTR_EDGE_HEAP_USED_BYTES,
+  INSTR_EDGE_HEAP_LIMIT_BYTES,
   INSTR_GATEWAY_CALLS,
   INSTR_GATEWAY_DURATION,
   INSTR_JOBS_BURN_SWEEPS,
@@ -48,6 +51,9 @@ export const tracer: Tracer = trace.getTracer(SERVICE_NAME);
 
 /** Every metric the edge writes. One object so a call site can't miss one. */
 export interface EdgeInstruments {
+  loopDelayMax: ObservableGauge;
+  heapUsed: ObservableGauge;
+  heapLimit: ObservableGauge;
   /** `capability`, `outcome`, `appId`. */
   gatewayCalls: Counter;
   /** `capability`, `outcome` — no `appId`, per ADR-0037 decision 8's table. */
@@ -138,6 +144,18 @@ export function instruments(): EdgeInstruments {
   const meter = provider.getMeter(SERVICE_NAME);
   builtAgainst = provider;
   cached = {
+    loopDelayMax: meter.createObservableGauge(INSTR_EDGE_LOOP_DELAY_MAX_MS, {
+      description: "Longest event-loop sample interval since the previous collection.",
+      unit: "ms",
+    }),
+    heapUsed: meter.createObservableGauge(INSTR_EDGE_HEAP_USED_BYTES, {
+      description: "V8 heap used at collection time.",
+      unit: "By",
+    }),
+    heapLimit: meter.createObservableGauge(INSTR_EDGE_HEAP_LIMIT_BYTES, {
+      description: "V8 heap size limit.",
+      unit: "By",
+    }),
     gatewayCalls: meter.createCounter(INSTR_GATEWAY_CALLS, {
       description: "Gateway calls by capability and outcome. Operational only — never billing.",
     }),
