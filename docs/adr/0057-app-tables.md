@@ -3,8 +3,8 @@
 **Status:** Proposed _(2026-12-08, for review by the Helix owners. Nothing built.)_
 
 **Related:**
-- [`docs/superpowers/specs/2026-12-07-app-relational-storage-design.md`](../superpowers/specs/2026-12-07-app-relational-storage-design.md): the design that implements this ADR, cited as `[design §n]`. It has the SQL, the route contracts, the cursor formats and the tests.
-- [`docs/superpowers/specs/2026-12-08-app-tables-concerns.md`](../superpowers/specs/2026-12-08-app-tables-concerns.md): the questions maintainers, security reviewers, admins, app authors and operators are expected to ask, with answers, cited as `[concerns Xn]`.
+- [`docs/design/app-tables.md`](../design/app-tables.md): the design that implements this ADR, cited as `[design §n]`. It has the SQL, the route contracts, the cursor formats and the tests.
+- [`docs/design/app-tables-concerns.md`](../design/app-tables-concerns.md): the questions maintainers, security reviewers, admins, app authors and operators are expected to ask, with answers, cited as `[concerns Xn]`.
 - ADR [0015](0015-app-data-three-scope-model.md), [0041](0041-app-data-write-concurrency.md), [0042](0042-shared-prefix-grants-and-list-verb.md): the key-value app data this sits beside. It changes none of them.
 - ADR [0002](0002-postgres-role-split-rls.md): the role split and RLS that the tables extend.
 - ADR [0016](0016-capability-manifest-approval-classifier.md): the approval classifier, which gains a `db` area.
@@ -12,7 +12,7 @@
 - ADR [0021](0021-metering-ledger.md): table writes count against the existing `data.writesPerDay`.
 - ADR [0048](0048-canonical-principal-oid.md): the author of a row is the session's canonical `oid`.
 - ADR [0007](0007-portal-authz-v0.md): per-app roles (RBAC) are not built yet. Who-rules beyond the six patterns are deferred to that work.
-- Evidence: the field-sales planner (ListGen) data model and its two draft requests to Helix (app-data read scaling, 2026-12-12), and three model reviews of the design (Astra once, Kimi twice), mapped in the design's Appendix A.
+- Evidence: the field-sales planner (ListGen) data model and its two draft requests to Helix (app-data read scaling, 2026-12-12), and three model reviews of the design (Astra once, Kimi twice), mapped in [`docs/reviews/2026-12-08-app-tables-design-reviews.md`](../reviews/2026-12-08-app-tables-design-reviews.md).
 
 ## Summary
 

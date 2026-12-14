@@ -1,7 +1,7 @@
 # App tables: concerns and answers
 
-**Status:** Working document, 2026-12-08. Companion to
-`2026-12-07-app-relational-storage-design.md` (the design). Nothing built.
+**Status:** Working document, 2026-12-08; updated 2026-12-13. Companion to
+the [design](app-tables.md) and [ADR-0057](../adr/0057-app-tables.md). Nothing built.
 
 This lists the questions people will ask before agreeing to build app tables,
 grouped by who is likely to ask. Each has an answer and a verdict:
@@ -69,6 +69,8 @@ The open and weak items are collected at the end.
 | D9 | Can my background jobs or LLM calls read tables? | No. Jobs reach the platform only through fetch. Out of scope. | Answered (non-goal) |
 | D10 | Live updates. | Poll `changes()`. Realtime is a non-goal. | Answered (non-goal) |
 | D11 | Can an owner load reference data (a property list) without writing an app screen for it? | No owner import exists, and the app's import counts against the write budget. | **Open** (overlaps D1) |
+| D13 | Can a table enforce a rule like "only the active refresh may settle results", or "only the lease holder writes an investigation"? | No. Patterns decide who may write; the declaration decides each field's shape. Rules about the state of a write are the app's code to decide (decided 2026-12-13; a non-goal in the design and ADR). Who-rules beyond the patterns wait for per-app roles. | Answered (decision) |
+| D14 | Why not just add bulk reads and changed-since lists to key-value app data, as ListGen asked? | That fixes sync but leaves relations, packing, deletes and per-row access where they are, and the feed would be built twice. Tables cover all of them (ADR-0057, context). | Answered |
 | D12 | Do the limits fit the motivating app? | 64 KiB rows, 32 tables, 200k rows. ListGen's data fits; its packing workarounds go away. Not measured against its real row counts. | Weak: check against ListGen's data |
 
 ## 5. Operators
