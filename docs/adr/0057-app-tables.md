@@ -11,8 +11,7 @@
 - ADR [0017](0017-registry-listen-notify-projection.md) and [0025](0025-registry-projection-hardening.md): the edge decides from its projection. This ADR adds a revision check in the database, not a per-request registry read.
 - ADR [0021](0021-metering-ledger.md): table writes count against the existing `data.writesPerDay`.
 - ADR [0048](0048-canonical-principal-oid.md): the author of a row is the session's canonical `oid`.
-- ADR [0007](0007-portal-authz-v0.md): per-app roles (RBAC) are not built yet. Write rules beyond the six patterns are deferred to that work.
-- ADR [0053](0053-app-authored-jobs.md): custom jobs, one possible way to enforce rules about state later.
+- ADR [0007](0007-portal-authz-v0.md): per-app roles (RBAC) are not built yet. Who-rules beyond the six patterns are deferred to that work.
 - Evidence: the field-sales planner (ListGen) data model and its two draft requests to Helix (app-data read scaling, 2026-12-12), and three model reviews of the design (Astra once, Kimi twice), mapped in the design's Appendix A.
 
 ## Summary
@@ -255,7 +254,7 @@ On the dev gateway the developer can define **personas**: a name and a set of th
 
 Unique values are stored as unsalted hashes that only the portal can read; the portal can read the rows anyway. Error messages from Postgres can contain values, so spans record the SQLSTATE code only.
 
-**Accepted residual risks:** the compromised edge row; access lasting until the next group re-check; one user using up the app's write budget until a per-user limit exists; removed field values staying in the database until erased; rules about the content or state of a write staying in the app (next section).
+**Accepted residual risks:** the compromised edge row; access lasting until the next group re-check; one user using up the app's write budget until a per-user limit exists; removed field values staying in the database until erased; rules about the state of a write staying in the app (a non-goal).
 
 ## Consequences
 
@@ -269,7 +268,7 @@ Unique values are stored as unsalted hashes that only the portal can read; the p
 **Bad, and accepted:**
 - **The database does not enforce types or references; the edge does.** RLS enforces only who may touch a row.
 - **Range filters and field sorts are not indexed.** They scan one table's rows, bounded by `rowsMax` and the statement timeout. No load test has been run yet.
-- **Rules beyond the six patterns stay the app's, for now.** A pattern decides who may write a table, and the declaration decides each field's shape. Nothing decides whether a write is valid given other rows, the row's previous values, or how the value was produced. In ListGen: only the runner of the active refresh may settle results; only a lease holder may write an investigation; a search result should come from a search that ran. Any signed-in person calling the API directly can write a well-formed row that breaks these rules, as they can today. This is accepted for this ADR and taken up with per-app roles (RBAC), together with the server code (ADR-0053) that some of these rules need.
+- **Rules beyond the six patterns stay the app's, for now.** A pattern decides who may write a table, and the declaration decides each field's shape. Nothing decides whether a write is valid given other rows, the row's previous values, or how the value was produced. In ListGen: only the runner of the active refresh may settle results; only a lease holder may write an investigation; a search result should come from a search that ran. Any signed-in person calling the API directly can write a well-formed row that breaks these rules, as they can today. These rules are the app's to enforce, and are out of scope for the platform (see non-goals).
 - **This is the largest addition to the edge since auth,** and gets a dedicated security review.
 - **One long transaction anywhere delays every app's feed,** though it never loses rows. A metric reports the delay.
 - **Two ways to store data.** Docs and the deploy skill must say when to use each: tables for relational data on sign-in apps; key-value for password and public apps and simple settings.
@@ -290,6 +289,7 @@ Unique values are stored as unsalted hashes that only the portal can read; the p
 - **Owner editing of rows in the portal,** including fixing rows that block a change.
 - **In-place type changes, joins beyond declared references, file storage.**
 - **Tables for password and public apps.**
+- **Rules about the state of a write.** Whether a write is valid given other rows, the row's previous values, or how its value was produced (ListGen's "only the active refresh settles results") is the app's code to decide.
 - **Restoring a removed table.** Its data stays exportable until the owner deletes it.
 - **Changing key-value app data.** ADR-0015, 0041 and 0042 stand.
 
@@ -314,7 +314,7 @@ None is decided. Each changes what gets built [concerns, open items].
 ## Open questions
 
 1. **What admins and agents see.** The approval sentence for a table, and how `helix deploy` and `helix types` report pending, backfilling and blocked tables.
-2. **Rules beyond the patterns, with RBAC.** Deferred to the per-app roles work. Candidates to weigh there: roles in place of one group per table; small declarative rules (fields set only on insert, allowed status transitions); and tables writable only by custom jobs (ADR-0053), for rules that depend on other rows or on how a value was produced.
+2. **Who-rules beyond the patterns, with RBAC.** Deferred to the per-app roles work, for example roles in place of one group per table.
 3. **Search.** Only equality, `in` and ranges exist; a prefix search works with ranges, but "contains" does not.
 4. **Storage visibility for operators.** Row counts per app exist; bytes per app and an install-wide view do not.
 
