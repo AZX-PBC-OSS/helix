@@ -1,9 +1,10 @@
 # App tables: relational storage for hosted apps — design
 
-**Status:** Approved for planning, 2026-12-08. Nothing built.
+**Status:** Proposed, with [ADR-0057](../adr/0057-app-tables.md). Revised 2026-12-14 after a panel review. Nothing built.
 **Decision:** [ADR-0057](../adr/0057-app-tables.md).
 **Reviews:** [2026-12-08 design reviews](../reviews/2026-12-08-app-tables-design-reviews.md)
-maps each review finding to the section that answers it.
+and the [2026-12-14 panel review](../reviews/2026-12-14-app-tables-panel-review.md)
+map each review finding to the section that answers it.
 **Concerns:** [app-tables-concerns.md](app-tables-concerns.md).
 **Related:** ADR-0002 (role split + RLS), ADR-0007 (portal authz), ADR-0015
 (three-scope app data), ADR-0016 (approval classifier), ADR-0017/0025 (registry
@@ -53,6 +54,10 @@ app-wide and any signed-in user can call the gateway directly.
   rows that block a change, 5.4), in-place field type conversion, joins beyond
   declared references.
 - Tables for apps with `password` or `public` visibility (5.1).
+- Tables for custom jobs (ADR-0053). Every row needs an author from a
+  signed-in session, and a job has none. How a job reads and writes tables is
+  for ADR-0053 or a later change to decide; until then jobs keep key-value app
+  data.
 - Restoring a removed table (5.4). Its data is kept until the owner deletes it.
 - Rules about the state of a write: whether a write is valid given other rows,
   the row's previous values, or how its value was produced. The app's code
@@ -142,14 +147,22 @@ database trigger. The app can never set or change it.
   creator cannot read rows back; nobody modifies its rows (owners delete them
   from the portal).
 - **Group**: one per table, named in the manifest's `groups` map to an Entra
-  group id, checked against the session's re-checked `groups` snapshot.
+  group id, checked against the session's re-checked `groups` snapshot. A user
+  in more than about 200 groups gets no groups claim from Entra; the edge then
+  reads no groups and denies every group rule, as it does for `group`
+  visibility today (ADR-0040 decision 10, `apps/edge/src/auth/oidc.ts`). The
+  same limitation, logged the same way.
 - **Deferred until an app asks**: a group-scoped `authored` (team reads, each
   member modifies own).
 
 **Who can use tables (v1).** Only apps with sign-in visibility (Entra SSO). The
 manifest validator refuses a `db` capability on an app with `password` or
 `public` visibility, and a visibility change away from SSO is refused while the
-app has a `db` capability. Reason: patterns are built on a stable author
+app has a `db` capability. While an app has tables, a visibility change that
+lets more people sign in (`group` to `internal`, or adding groups to a `group`
+app's list) widens every table readable or writable by "any signed-in user",
+so it is elevated and waits for an admin, like any other widening (5.3).
+Reason for the SSO rule: patterns are built on a stable author
 identity. Password apps mint a fresh pseudonym per login
 (`apps/edge/src/auth/password.ts:58-60`), so a `private` row would be lost at
 the next login; public apps have no identity for anonymous visitors
@@ -169,8 +182,8 @@ untestable. For tables:
 - With no header, the request is the developer as today, plus membership of
   every group the manifest declares.
 - Personas exist only on the dev surface, which runs as `helix_dev` and sees
-  only `env='dev'` rows. They never apply on app hosts. They live in the
-  registry projection with the app's dev settings.
+  only `env='dev'` rows. They never apply on app hosts. They are stored in
+  `app_db_personas` (5.5) and reach the edge in the registry projection.
 
 ### 5.2 Manifest
 
@@ -286,11 +299,12 @@ declaration, never the requested one.
 
 | Change | Classification (proposal; builder sets exact risk) |
 |---|---|
-| Add a `private` or `inbox` table | baseline (like `user` scope and collections) |
+| Add a `private` table, or an `inbox` table whose group is already approved | baseline (like `user` scope and collections) |
 | Add an `authored`, `shared`, `curated` or `team` table | elevated (unbounded creation and/or shared readership, like write prefixes) |
 | Change a table's pattern so that anyone gains read, create or modify (rule below) | elevated |
 | Change a pattern so that nobody gains anything; remove a table, remove a field, drop an option | reduction: applies immediately, no deploy |
-| Add or change a group id behind a name | elevated |
+| Add or change a group id behind a name | elevated, as its own unit (below) |
+| A visibility change that lets more people sign in, while the app has tables | elevated (5.1) |
 | Raise `rowsMax` / `writesPerDay` | as existing budgets |
 | Add a field, relation or option | baseline, if it passes the declaration rules |
 | Change a field's type | refused at validation (add a new field instead) |
@@ -319,8 +333,16 @@ complete declaration. This stops a baseline delta landing on a state it was
 not valid for (for example a `unique` option applied to a table that is still
 `inbox` because the widening that made it legal is pending).
 
-**Every effective state is validated.** Before any group is applied (baseline,
-approval, reduction or rollback), the portal validates the whole resulting
+**Groups are their own units.** A group name's id is approved once, as its own
+unit, however many tables use it. A table unit that uses a group still waiting
+for approval waits with it. So a first `inbox` table with a new group waits
+once, for the group; later `inbox` tables on that group are baseline. A
+pattern change that is a reduction for every verb but names a new group (for
+example `shared` → `inbox` with a group not yet approved) waits for the group
+in the same way.
+
+**Every effective state is validated.** Before any unit is applied (baseline,
+approval or reduction), the portal validates the whole resulting
 effective declaration against 5.2. A group that would leave an invalid
 effective state is held with the reason, not applied. An approval decided
 after intervening edits validates against the effective state at decision
@@ -338,8 +360,10 @@ approval. Other capabilities keep their current birth behaviour.
 
 **Where the effective state lives.** The portal writes the effective
 declaration into `app_db_tables` (pattern, group, state) whenever the
-effective manifest changes (approval, reduction, rollback, an unblocked change,
-a backfill step), not on promotion. Field declarations travel in the effective
+effective manifest changes (approval, reduction, an unblocked change, a
+backfill step), not on promotion or version rollback. Capabilities belong to
+the app, not to a version: rollback moves only the live version pointer
+(`apps/portal/src/deploy/pointer.ts`) and never changes tables. Field declarations travel in the effective
 manifest the registry projection already carries. Every such change also bumps
 the app's **db revision** (`app_db_state.revision`, one counter per app and
 tier), in the same transaction.
@@ -352,10 +376,20 @@ or writing under an old declaration. To close that:
 
 - `withPartition` sets `app.db_revision` to the revision the edge's projection
   holds for the app.
-- Every db transaction's first statement is `SELECT app_db_assert_revision()`,
-  which compares it with `app_db_state.revision` and raises SQLSTATE `HXD01` on
-  a mismatch. RLS also requires the match (5.6), so a statement that skipped
-  the assertion still sees and writes nothing.
+- Every db transaction runs `SELECT app_db_assert_revision(<tier>)`, which compares
+  it with `app_db_state.revision` and raises SQLSTATE `HXD01` on a mismatch.
+  RLS also requires the match (5.6), so a statement that skipped the assertion
+  still sees and writes nothing.
+- **Isolation and order.** Writes run at `READ COMMITTED` (the edge's default:
+  `withPartition` opens with a plain `BEGIN`). A write transaction's first
+  statement takes the table's shared advisory lock (5.4); the assertion comes
+  second. Under `READ COMMITTED` each statement takes a fresh snapshot, so an
+  assertion that ran after waiting on a schema step sees that step's new
+  revision and fails. Reads run at `REPEATABLE READ` (5.7), take no lock, and
+  assert first: a read that overlaps a schema step returns what was valid at
+  its snapshot. Under `READ COMMITTED` the `rowsMax` update (5.7) queues
+  concurrent inserts, and a stale `If-Match` re-checks the version after any
+  wait and gets its 412 rather than a serialization error.
 - On `HXD01` the edge waits briefly for its projection to catch up (LISTEN/NOTIFY
   normally delivers in milliseconds; proposal: up to 2 s), retries once, and
   otherwise answers 503 `declaration_refreshing` with `Retry-After: 1`.
@@ -377,16 +411,19 @@ Every change below applies to both tiers.
 | Add a table, optional field, relation | Immediate; existing rows lack the field. |
 | Add a required field (with a `default`) | **Backfilled** (below). Reads, filters, sorts and cursors only ever see stored values. |
 | Make an existing optional field required | Needs a `default` for rows missing it; backfilled the same way. Not allowed for `ref` or `unique` fields while any row lacks a value: blocked by data. |
+| Tighten a field: lower `maxLength`, remove an `enum` value, add `sortable` (which caps text at 256 bytes) | **Blocked by data** while any live row's value breaks the new rule. |
 | Add `unique`, or change a pattern so a unique field's scope widens (`private` → any table-wide pattern) | Reservations rebuilt; **blocked by data** while duplicates exist (below). |
 | Narrow a unique field's scope (table-wide → `private`) | Reservations rebuilt per author; never conflicts. |
 | Drop `unique` | Reservations deleted. |
-| Remove a field | No longer validated, returned, filterable or sortable. The value stays in `data`; re-adding the field with the same type restores it (and re-runs backfill and uniqueness checks as for an addition). |
+| Remove a field | No longer validated, returned, filterable or sortable. The value stays in `data`; re-adding the field with the same type restores it (and re-runs backfill and uniqueness checks as for an addition). Re-adding the name with a **different** type is refused while any row still holds a value under that name. |
 | Change a field's type | Refused. |
 | Narrow a referenced table, or remove it | Never blocked. Refs to rows the caller cannot read return `null` (5.2). |
 | Remove a table | The table's state becomes `removed`: invisible to the edge, rows kept **until the owner deletes them** in the portal. |
 | Re-add a removed table's name | A **new, empty** table (new table id). Restoring the removed table is deferred; its data stays exportable. |
 
-**Backfill.** When a required field is added, the portal applies it in steps:
+**Backfill.** When a required field is added, the portal first checks that
+the default fits: a live row that the default would push past 64 KiB blocks the
+change (blocked by data, below). Then it applies the field in steps:
 
 1. A new revision records the field as optional **with its default**. From this
    revision on, the edge writes the default into every insert that omits the
@@ -403,9 +440,16 @@ The portal records backfill and blocked-change progress durably, so a restart
 resumes it, and it applies each step to both tiers before moving on. While
 backfill runs, the portal shows the change as applying.
 
-**Blocked by data.** A change that would leave a `unique` field with duplicates
-(or a required `ref`/`unique` field with missing values) is held as **blocked
-by data**:
+A backfill bumps the `version` of every row it fills. That is the cost of
+adding a required field: every edit in flight against those rows gets a 412
+and must re-read, and every syncing client receives the whole table again
+through `changes()`. App docs say so, and suggest adding fields as optional
+when the table is large and busy.
+
+**Blocked by data.** A change that would leave a `unique` field with
+duplicates, a required `ref`/`unique` field with missing values, a value that
+breaks a tightened rule, or a row that a backfill default would push past
+64 KiB is held as **blocked by data**:
 
 - It still goes through approval as normal. Approval and data are independent
   conditions; the change applies when both hold.
@@ -427,7 +471,8 @@ by data**:
 **Applying a schema step atomically.** Every runtime write transaction, on every
 table whatever its declaration, takes `pg_advisory_xact_lock_shared` on the
 table id (hashed to a signed `bigint` key the way `apps/egress/src/renewal.ts:84-100`
-does) before asserting the revision. A uniqueness change or the final backfill
+does) as its first statement, and asserts the revision after it, at
+`READ COMMITTED` (5.3). A uniqueness change or the final backfill
 step takes the exclusive form, checks the data, rebuilds `app_row_uniques` for
 the field (with the scope the new pattern implies) and bumps the revision in one
 transaction. Writes to that table wait for the transaction only. A writer that
@@ -459,8 +504,10 @@ CREATE UNIQUE INDEX app_db_tables_active_name ON app_db_tables (app_id, env, nam
 CREATE TABLE app_db_state (                             -- one row per app and tier
   app_id    uuid NOT NULL REFERENCES apps(id),
   env       text NOT NULL CHECK (env IN ('prod','dev')),
-  revision  bigint NOT NULL,                            -- the app's db revision (5.3)
-  live_rows bigint NOT NULL DEFAULT 0,                  -- for rowsMax (5.7)
+  revision   bigint NOT NULL,                           -- the app's db revision (5.3)
+  live_rows  bigint NOT NULL DEFAULT 0,                 -- live (non-tombstone) rows in active tables (5.7)
+  rows_max   bigint NOT NULL,                           -- the effective rowsMax, written with the revision
+  feed_epoch uuid NOT NULL DEFAULT gen_random_uuid(),   -- changes() cursors carry it; a restore regenerates it (5.9)
   PRIMARY KEY (app_id, env)
 );
 
@@ -547,12 +594,30 @@ re-widen them. `bootstrap-regrant.integration.test.ts` and
 `provisioning-parity.test.ts` gain the new tables.
 
 **Definer functions.** The runtime roles change `app_db_state.live_rows` only
-through `app_db_reserve_rows(n)` (5.7), and replay inbox idempotency keys only
-through `app_db_inbox_replay(table_id, key, hash)` (5.7). Both are `SECURITY
-DEFINER`, act only on the caller's own partition (app, tier and, for replay,
-author from the GUCs), pin `search_path` and have `EXECUTE` revoked from
+through `app_db_reserve_rows(n)` and `app_db_release_rows(n)` (5.7), and replay
+inbox idempotency keys only through `app_db_inbox_replay(table_id, key, hash)`
+(5.7). All three are `SECURITY DEFINER`, take the tier from the calling role
+(never from a GUC), act only on the caller's own app and tier (and, for replay,
+the author from the GUCs), pin `search_path` and have `EXECUTE` revoked from
 `PUBLIC`, following
 `apps/portal/prisma/migrations/20260721035543_rls_sessions_definer_lookup/migration.sql:64-87`.
+
+That migration uses `ENABLE`, not `FORCE`, because a function running as the
+table owner is otherwise denied. `app_rows` uses `FORCE`, so these functions are
+not owned by the migration owner. They are owned by a dedicated `NOLOGIN` role,
+`helix_db_definer`, which has `SELECT` on `app_rows (table_id, app_id, env,
+author_oid, idem_key, idem_hash, deleted_at)`, `UPDATE (live_rows)` on
+`app_db_state`, and one policy on each, `FOR SELECT` / `FOR UPDATE TO
+helix_db_definer USING (true)`. The functions' own `WHERE` clauses are the
+restriction. No login role is a member of `helix_db_definer`. The migration test
+calls each function as `helix_edge` and `helix_dev` under a scratch
+non-superuser owner.
+
+**Metadata is partitioned too.** `app_db_tables`, `app_db_state` and
+`app_db_personas` get RLS for the runtime roles, with the same shape as the
+rows: a runtime role sees only its own tier's literal and the app in
+`app.app_id`. Without this, the edge could list every app's table names, group
+ids and row counts.
 
 `id`, `author_oid`, `table_id`, `app_id`, `env`, `version`, timestamps and
 `txid` cannot appear in a runtime role's `UPDATE` (column grants), and the
@@ -562,8 +627,11 @@ triggers own the platform-controlled values.
 
 `ENABLE` and `FORCE ROW LEVEL SECURITY` on `app_rows` and `app_row_uniques`.
 Policies are per role so each hardcodes its tier, matching the existing
-partition. Shown for `helix_edge` (`'prod'`); `helix_dev` is identical with
-`'dev'`.
+partition. The helper functions take the tier as an argument, and each role's
+policies pass their own literal, so one set of functions serves both tiers.
+Shown for `helix_edge` (`'prod'`); `helix_dev`'s policies are the same with
+`'dev'`, and the dev edge calls `app_db_assert_revision('dev')`. The tier
+argument is never taken from a GUC.
 
 ```sql
 -- Caller identity from GUCs set by withPartition; missing → NULL → deny.
@@ -592,45 +660,45 @@ CREATE FUNCTION app_db_can_modify(p app_db_pattern, g text, author text) RETURNS
     WHEN 'inbox' THEN false
   END $$;
 
--- The caller's revision must be current (5.3).
-CREATE FUNCTION app_db_revision_ok() RETURNS boolean LANGUAGE sql STABLE AS $$
+-- The caller's revision must be current (5.3). `tier` is the calling role's literal.
+CREATE FUNCTION app_db_revision_ok(tier text) RETURNS boolean LANGUAGE sql STABLE AS $$
   SELECT EXISTS (SELECT 1 FROM app_db_state s
-                  WHERE s.app_id = current_setting('app.app_id', true)::uuid AND s.env = 'prod'
+                  WHERE s.app_id = current_setting('app.app_id', true)::uuid AND s.env = tier
                     AND s.revision = nullif(current_setting('app.db_revision', true), '')::bigint) $$;
-CREATE FUNCTION app_db_assert_revision() RETURNS void LANGUAGE plpgsql STABLE AS $$
-  BEGIN IF NOT app_db_revision_ok() THEN RAISE EXCEPTION 'stale db revision' USING ERRCODE = 'HXD01'; END IF; END $$;
+CREATE FUNCTION app_db_assert_revision(tier text) RETURNS void LANGUAGE plpgsql STABLE AS $$
+  BEGIN IF NOT app_db_revision_ok(tier) THEN RAISE EXCEPTION 'stale db revision' USING ERRCODE = 'HXD01'; END IF; END $$;
 
 -- The table must be this app's, this tier's, active, and read at the current
 -- revision. Otherwise there is no row: every can_* returns NULL or false, and
 -- the policy denies. Every CASE above has an explicit branch per pattern, so a
 -- NULL pattern never reaches an allowing branch.
-CREATE FUNCTION app_db_table(tid uuid) RETURNS app_db_tables LANGUAGE sql STABLE AS $$
+CREATE FUNCTION app_db_table(tid uuid, tier text) RETURNS app_db_tables LANGUAGE sql STABLE AS $$
   SELECT t.* FROM app_db_tables t
    WHERE t.id = tid AND t.app_id = current_setting('app.app_id', true)::uuid
-     AND t.env = 'prod' AND t.state = 'active' AND app_db_revision_ok() $$;
+     AND t.env = tier AND t.state = 'active' AND app_db_revision_ok(tier) $$;
 
 CREATE POLICY edge_read ON app_rows FOR SELECT TO helix_edge USING (
   env = 'prod' AND app_id = current_setting('app.app_id', true)::uuid
-  AND app_db_can_read((app_db_table(table_id)).pattern, (app_db_table(table_id)).group_id, author_oid));
+  AND app_db_can_read((app_db_table(table_id, 'prod')).pattern, (app_db_table(table_id, 'prod')).group_id, author_oid));
 
 CREATE POLICY edge_insert ON app_rows FOR INSERT TO helix_edge WITH CHECK (
   env = 'prod' AND app_id = current_setting('app.app_id', true)::uuid
   AND author_oid = app_db_uid()                       -- the trigger set it; this proves it
-  AND app_db_can_create((app_db_table(table_id)).pattern, (app_db_table(table_id)).group_id));
+  AND app_db_can_create((app_db_table(table_id, 'prod')).pattern, (app_db_table(table_id, 'prod')).group_id));
 
 CREATE POLICY edge_update ON app_rows FOR UPDATE TO helix_edge
   USING (env = 'prod' AND app_id = current_setting('app.app_id', true)::uuid
          AND deleted_at IS NULL
-         AND app_db_can_modify((app_db_table(table_id)).pattern, (app_db_table(table_id)).group_id, author_oid))
+         AND app_db_can_modify((app_db_table(table_id, 'prod')).pattern, (app_db_table(table_id, 'prod')).group_id, author_oid))
   WITH CHECK (env = 'prod' AND app_id = current_setting('app.app_id', true)::uuid
-         AND app_db_can_modify((app_db_table(table_id)).pattern, (app_db_table(table_id)).group_id, author_oid));
+         AND app_db_can_modify((app_db_table(table_id, 'prod')).pattern, (app_db_table(table_id, 'prod')).group_id, author_oid));
 
 -- Reservations: visible, insertable and deletable only for a live row the caller
 -- may modify. Every pattern that allows unique fields has creators ⊆ modifiers
 -- for their own new row, so this covers inserts too.
-CREATE FUNCTION app_db_owns_reservation(tid uuid, rid uuid) RETURNS boolean LANGUAGE sql STABLE AS $$
+CREATE FUNCTION app_db_owns_reservation(tid uuid, rid uuid) RETURNS boolean  -- dev: a twin passing 'dev' LANGUAGE sql STABLE AS $$
   SELECT EXISTS (SELECT 1 FROM app_rows r WHERE r.table_id = tid AND r.id = rid AND r.deleted_at IS NULL
-                 AND app_db_can_modify((app_db_table(r.table_id)).pattern, (app_db_table(r.table_id)).group_id, r.author_oid)) $$;
+                 AND app_db_can_modify((app_db_table(r.table_id, 'prod')).pattern, (app_db_table(r.table_id, 'prod')).group_id, r.author_oid)) $$;
 
 CREATE POLICY edge_uniq_sel ON app_row_uniques FOR SELECT TO helix_edge USING (
   env = 'prod' AND app_id = current_setting('app.app_id', true)::uuid AND app_db_owns_reservation(table_id, row_id));
@@ -676,14 +744,16 @@ Notes:
 ### 5.7 Edge request path
 
 Same shared preamble as `/_api/data/*`: resolve the app from the host, run the
-session gate (an SSO session is required; 5.1), enforce same-Origin, resolve
+session gate (on app hosts an SSO session is required, 5.1; on the dev gateway
+the identity is the dev token's developer or a persona), enforce same-Origin, resolve
 `env` from the surface (`prod` on app hosts, `dev` on the dev-gateway, with
 persona resolution there), resolve the table from the **effective**
 declaration in the projection (404 `unknown_table` for missing, removed,
 pending or never-approved). Then, inside `withPartition`, which this design
-extends to also set `app.groups` (5.6) and `app.db_revision` (5.3), the
-transaction takes the table's shared advisory lock for writes and asserts the
-revision (5.3, 5.4).
+extends to also set `app.groups` (5.6) and `app.db_revision` (5.3), a write
+transaction (`READ COMMITTED`) takes the table's shared advisory lock and then
+asserts the revision; a read transaction (`REPEATABLE READ`) asserts the
+revision first and takes no lock (5.3, 5.4).
 
 | Route | Verb |
 |---|---|
@@ -739,7 +809,10 @@ returns 400 `invalid_query` before any SQL runs.
 Compilation (field names are parameters, never SQL text):
 
 - `eq` on a scalar → `data @> $n::jsonb` with `{"field": value}`, so the GIN
-  `jsonb_path_ops` index serves it.
+  `jsonb_path_ops` index serves it. The index spans every app's rows, so a
+  common field and value (`{"status":"open"}`) matches rows in other apps
+  before the table filter removes them. The load test covers this case; a
+  composite or per-table partial index may be needed.
 - `neq`, `in`, range → the field's typed expression:
   `(data ->> $f)` for text, `(data ->> $f)::double precision` for number,
   `(data ->> $f)::boolean`, `(data ->> $f)::timestamptz` for timestamp. The
@@ -763,8 +836,9 @@ Compilation (field names are parameters, never SQL text):
   `truncated: true` when more exist and are readable); at most 1,000 included
   rows per request in total — past that the request fails 400
   `include_budget_exceeded` rather than silently truncating.
-- Consistency: all of one request's queries run in one `REPEATABLE READ`
-  transaction, so a parent and its children describe one snapshot.
+- Consistency: all of a read request's queries run in one `REPEATABLE READ`
+  transaction, so a parent and its children describe one snapshot. Writes run
+  at `READ COMMITTED` (5.3).
 
 #### Writes
 
@@ -813,8 +887,15 @@ Compilation (field names are parameters, never SQL text):
   finish slightly past it.
 - **`rowsMax` is a hard cap.** An insert of N rows calls
   `app_db_reserve_rows(N)`, which runs `UPDATE app_db_state SET live_rows =
-  live_rows + N WHERE <caller's app and tier> AND live_rows + N <= rowsMax`;
-  no row updated means 429 `rows_max_exceeded`. Deletes and purges subtract.
+  live_rows + N WHERE <caller's app and tier> AND live_rows + N <= rows_max`;
+  no row updated means 429 `rows_max_exceeded`. `rows_max` is the effective
+  `rowsMax`, written by the portal with each revision. The counter goes down
+  exactly when a live row stops being live: an edge delete calls
+  `app_db_release_rows(1)` (no cap check, never below zero); an owner `inbox`
+  delete subtracts in the portal; removing a table subtracts its live rows.
+  Purging a tombstone never subtracts, because a tombstone was not counted. A
+  lowered `rowsMax` refuses inserts until enough rows are deleted, and never
+  refuses a delete.
   The row lock serializes one app's inserts on one tier for the rest of their
   transaction, which is acceptable at this scale; the counter can be sharded
   later if an app needs more.
@@ -876,7 +957,10 @@ version }`. It is ordered by commit-safe transaction ids, not timestamps.
 - **First sync**: `changes({ since: null })` is a pass from the beginning that
   returns live rows only (a fresh client has nothing to delete) and ends with a
   normal cursor; there is no separate handoff between "list everything" and
-  "follow changes".
+  "follow changes". The cursor marks the pass as a first sync (`f`), and the
+  purge check below skips it: a first sync delivers no tombstones, so a purge
+  cannot make it miss anything. The cursor that ends the pass takes `g` from
+  the table at that moment.
 - **Tombstone purge**: tombstones older than the retention period (proposal:
   30 days) are deleted by a portal loop. A run that deletes any tombstone of a
   table, in the same transaction, increments the table's `purge_gen` and sets
@@ -889,13 +973,23 @@ version }`. It is ordered by commit-safe transaction ids, not timestamps.
   bumps the generation, a tombstone purged out of txid order (an old
   transaction that committed late) still triggers the resync. A purge entirely
   behind the client's position causes none.
+- **Restores.** Transaction ids go backwards when the database is restored from
+  a backup or moved to a new cluster, so new writes could land below positions
+  clients already hold and never be delivered. Two checks close this. A cursor
+  whose `t` or `hi` is above `pg_current_xact_id()` gets 410. And every cursor
+  carries `e`, the app tier's `feed_epoch`; the restore runbook regenerates
+  every `feed_epoch`, so every cursor gets 410 after a restore, as ADR-0053's
+  runbook bumps its generations.
 - **The cursor is signed and bound** like the query cursor (5.8): `{ t, i, hi,
-  g, ah }` plus a binding to app, tier, table id and caller oid, then an
+  g, e, f, ah }` plus a binding to app, tier, table id and caller oid, then an
   HMAC. `t` and `hi` parse as `xid8`, `i` as a UUID; anything else, a bad
   signature, or a cursor from another table, tier or user is 400
   `cursor_mismatch`.
 - **Access changes**: `ah` is a hash of the table's pattern, its group id and
-  the caller's membership of that group. `changes()` compares it **before**
+  the caller's membership of that group, and the same for every table it
+  references. A narrowing, group change or removal of a referenced table
+  therefore also sends the source table's readers a 410, and the resync
+  resolves their refs again. `changes()` compares it **before**
   applying the pattern's read rule: if it changed, the call
   returns 410 `resync_required`, even when the caller can no longer read the
   table at all. The client's rule for 410 is to discard its local copy of the
@@ -907,7 +1001,11 @@ version }`. It is ordered by commit-safe transaction ids, not timestamps.
   reports the age of `hi` as a metric (5.13) so operators can see it.
 - Tombstones keep `author_oid`, so a `private` tombstone is only delivered to
   its author, through the same pattern predicate and RLS as live rows.
-- Ref fields in changed rows are resolved as in 5.2.
+- Ref fields in changed rows are resolved as in 5.2, at delivery. Deleting a
+  target row does not re-deliver the rows that reference it. A client resolves
+  a ref against its own synced copy of the target table, and treats a ref to a
+  row it does not hold, or holds as a tombstone, as `null`. The client library
+  does this for includes it builds locally.
 
 ### 5.10 Portal (owner side)
 
@@ -917,6 +1015,12 @@ version }`. It is ordered by commit-safe transaction ids, not timestamps.
   memory problem in TODO.md must not be copied), row counts per tier, and the
   table's pending, applying (backfill) or blocked changes with their conflicts
   (5.4).
+- **Owners see every row, including `private` ones.** The Tables view and export
+  show all of an app's rows to its owner, as the owner can already read
+  `inbox` rows the app's users cannot. `private` means private from other
+  users of the app, not from the app's owner. The app-author docs and the
+  approval sentence say so. (Open: whether owners should see only counts for
+  `private` tables; ADR-0057 open question.)
 - **Removed tables**: listed with their row counts and removal date; actions
   **Export** and **Delete data** (typed-name confirmation; `DELETE` as
   `helix_portal`). No restore in v1.
@@ -1017,7 +1121,17 @@ Per AGENTS.md "Telemetry ships with the change":
   a field becoming required attempts the old access; the database raises
   `HXD01`, nothing is read or written, and after the projection catches up the
   retry follows the new rules. A statement that skips the assertion sees no
-  rows.
+  rows. **The waiting writer**: a write that starts while a schema step holds
+  the exclusive lock (first `unique` on a field, required field's last step)
+  wakes after the step commits and gets `HXD01`, never a commit under the old
+  declaration; run at `READ COMMITTED` and, to show why the level matters, at
+  `REPEATABLE READ`, where the same schedule commits a duplicate.
+- **Dev tier**: every pattern-matrix case also runs as `helix_dev` on dev rows
+  through `app_db_assert_revision('dev')`, and a dev revision never satisfies a
+  prod check or the reverse.
+- **Definer functions**: under a scratch non-superuser owner, `inbox` replay
+  finds the caller's own key and no one else's; reserve and release change only
+  the caller's own app and tier; `helix_db_definer` cannot log in.
 - **Oracles**: `invalid_reference` identical for missing/deleted/unreadable;
   no `unique_conflict` reachable on a pattern where a creator cannot read every
   row; `truncated` and counts unaffected by unreadable children; private
@@ -1069,7 +1183,23 @@ Per AGENTS.md "Telemetry ships with the change":
   validation; on the dev tier a persona sees exactly its groups' rows, an
   unknown persona is 400, and the header is ignored on app hosts.
 - **Budgets**: a 100-row batch with 50 writes left is refused whole; two
-  concurrent batches near `rowsMax` cannot together exceed it.
+  concurrent batches near `rowsMax` cannot together exceed it; insert, delete,
+  purge, insert leaves `live_rows` equal to the real live count; a lowered
+  `rowsMax` refuses inserts but not deletes.
+- **Schema data checks**: re-adding a removed field with another type is
+  refused while values remain; a backfill whose default would push a row past
+  64 KiB is blocked and lists the row; lowering `maxLength`, removing an `enum`
+  value or adding `sortable` over violating values is blocked; no emitted
+  cursor exceeds the `after` limit.
+- **Sync edge cases**: a purge during a first sync does not 410 it; narrowing a
+  referenced table sends the source table's readers a 410; a cursor with `t`
+  above the current transaction id, or from an older `feed_epoch`, gets 410.
+- **Approval units**: a first `inbox` table with a new group waits for the
+  group, a second on the same group applies at once; `shared` → `inbox` with a
+  new group waits; a `group` → `internal` visibility change on an app with
+  tables waits.
+- **Metadata**: `helix_edge` cannot read another app's or the dev tier's
+  `app_db_tables`, `app_db_state` or `app_db_personas` rows.
 - `OTEL_SDK_DISABLED=1` still serves every route; a forced unique violation and
   cast failure leave no value in any span attribute or log line.
 

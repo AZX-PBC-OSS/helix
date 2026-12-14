@@ -1,6 +1,6 @@
 # App tables: concerns and answers
 
-**Status:** Working document, 2026-12-08; updated 2026-12-13. Companion to
+**Status:** Working document, 2026-12-08; updated 2026-12-14 after the panel review. Companion to
 the [design](app-tables.md) and [ADR-0057](../adr/0057-app-tables.md). Nothing built.
 
 This lists the questions people will ask before agreeing to build app tables,
@@ -19,7 +19,7 @@ The open and weak items are collected at the end.
 | # | Concern | Answer | Verdict |
 |---|---|---|---|
 | M1 | Why build this instead of exposing Postgres (Supabase/PostgREST) or giving each app its own database? | Exposing SQL needs trusted policy authors; per-app databases add infrastructure RLS already replaces. Design 4.1. | Answered |
-| M2 | JSONB in one shared table won't perform. | Equality filters use the GIN index. Range filters and sorts on fields are not indexed: within one table they scan that table's rows. `rowsMax` (200,000 per app per tier) bounds the scan, and the existing per-query `statement_timeout` (`apps/edge/src/db/pool.ts`) bounds the worst case. There is no measured number yet. | **Weak**: needs a load test with a 200k-row table and a stated p95 target before building past the first phase |
+| M2 | JSONB in one shared table won't perform. | Equality filters use the GIN index, which spans every app's rows, so a common field and value also matches other apps' rows before the table filter. Range filters and sorts on fields are not indexed: within one table they scan that table's rows. `rowsMax` (200,000 per app per tier) bounds the scan, and the existing per-query `statement_timeout` (`apps/edge/src/db/pool.ts`) bounds the worst case. There is no measured number yet. | **Weak**: needs a load test with a 200k-row table, a common field and value shared with other apps, and a stated p95 target, in phase 2 before sync is built |
 | M3 | One heavy app slows every other app (noisy neighbour). | Same pool, same table. Bounds: page size, include budget, statement timeout, `rowsMax`. There is **no read budget** (also true of the list verb today, TODO.md). | **Weak**: a per-app read rate limit is the obvious addition |
 | M4 | A lot of new code in the edge, the trusted path. | No new dependency, no ORM, fixed SQL with parameters only (design 5.7). Still the largest addition to the edge since auth. | **Weak**: commit to a dedicated security review pass, as the auth handoff got |
 | M5 | Every request now does a revision check, and every write an advisory lock. | One indexed lookup and one in-memory lock per transaction. The lock only waits during a schema step on that table. | Answered |
@@ -37,13 +37,16 @@ The open and weak items are collected at the end.
 | S2 | An edge compromise reads every app's rows. | Yes, as with `app_data` today: GUC-based RLS is not containment of a compromised process (ADR-0002). Grants are: the edge cannot delete rows, change authors or touch secrets. | Answered (stated honestly) |
 | S3 | Someone removed from a group keeps access. | Until the session's next group re-check, the same cadence as app visibility. `changes()` then answers 410 and the client clears its copy (design 5.9). | Answered |
 | S4 | `authorId` exposes a stable directory id. | The same value `/_api/me` already returns, and only on patterns where readers see other people's rows. | Answered |
-| S5 | Unique values are stored as unsalted hashes; emails are guessable. | Only the portal can read reservations, and it can read the rows anyway. | Answered |
+| S5 | Unique values are stored as unsalted hashes; emails are guessable. | The portal reads them all; the edge reads only reservations of rows the caller may modify, under RLS. A compromised edge can read them all, and the rows anyway. | Answered |
 | S6 | One user floods an `inbox` or `shared` table and uses up the app's daily write budget for everyone. | `writesPerDay` is per app, not per user, as for `app_data` today. | **Weak**: a per-user write rate limit would fix it; not designed |
 | S7 | Rotating the edge auth secret breaks cursors. | They fail as `cursor_mismatch` and clients restart the listing or resync. Document it. | Answered |
 | S8 | Anyone with a dev token can act as any persona. | Only on the dev tier, which holds only dev data (design 5.1). | Answered |
 | S9 | Expensive queries (100-value `in` × 8 filters) as a denial of service. | Bounded by the query schema, include budget and statement timeout; see M3. | Weak (same as M3) |
 | S10 | Deleting a field leaves its values in the database. | Yes: removed fields are hidden, not erased, so re-adding restores them (design 5.4). An owner who removes a field to get rid of data hasn't. | **Open** |
 | S11 | A person leaves the organisation; their private rows remain. | No per-person erasure exists. Tombstones also keep `author_oid` for the retention period. | **Open** |
+| S12 | Can the app's owner read my `private` rows? | Yes, in the portal's Tables view and export, audited (design 5.10). `private` means private from other users. | **Open**: whether owners should see counts only (ADR-0057 open question 5) |
+| S13 | A user in more than about 200 groups. | Entra drops the groups claim; every group rule denies them, logged, as for `group` visibility today (ADR-0040). | Answered (inherited limitation) |
+| S14 | Can the edge read other apps' table names, group ids or row counts? | No: the metadata tables are partitioned by app and tier like the rows (design 5.5). | Answered |
 
 ## 3. Admins who approve changes
 
@@ -53,6 +56,7 @@ The open and weak items are collected at the end.
 | A2 | Approval friction: an agent iterating on the dev tier waits for an admin before it can even test a `shared` table. | The manifest is app-level, so approval gates both tiers. | **Open** |
 | A3 | Can an approved table later widen without me? | No. Any change that gives anyone new read, create or modify is elevated (design 5.3). | Answered |
 | A4 | A change I approved hasn't taken effect. | It may be blocked by data or still backfilling; the portal shows why (design 5.4). | Answered |
+| A5 | Can the owner widen who reaches a table by changing the app's visibility (`group` to `internal`)? | Not without approval: while an app has tables, a sign-in widening is elevated (design 5.1, 5.3). | Answered |
 
 ## 4. App authors and agents
 
@@ -66,12 +70,13 @@ The open and weak items are collected at the end.
 | D6 | I renamed a field and lost my data. | Rename means remove plus add; the old values stay under the old name, hidden. | **Open** |
 | D7 | How does the agent or CLI learn that a table is pending, blocked or backfilling? | Not designed. `helix deploy` must print each table's state, and `helix types` must mark tables not yet effective. | **Open** (CLI design) |
 | D8 | Generated types match my manifest, but the server is still on the old one. | Types come from the effective manifest (design 5.11), so code written against a pending table fails to compile until approval. That is correct but surprising. | Weak (document it, see D7) |
-| D9 | Can my background jobs or LLM calls read tables? | No. Jobs reach the platform only through fetch. Out of scope. | Answered (non-goal) |
+| D9 | Can my background jobs read or write tables? | Not in this version. Custom jobs (ADR-0053) reach key-value app data through the edge, but every table row needs an author from a signed-in session, and a job has none. | **Open** (ADR-0057 open question 6) |
 | D10 | Live updates. | Poll `changes()`. Realtime is a non-goal. | Answered (non-goal) |
 | D11 | Can an owner load reference data (a property list) without writing an app screen for it? | No owner import exists, and the app's import counts against the write budget. | **Open** (overlaps D1) |
+| D12 | Do the limits fit the motivating app? | 64 KiB rows, 32 tables, 200k rows. ListGen's data fits; its packing workarounds go away. Not measured against its real row counts. | Weak: check against ListGen's data |
 | D13 | Can a table enforce a rule like "only the active refresh may settle results", or "only the lease holder writes an investigation"? | No. Patterns decide who may write; the declaration decides each field's shape. Rules about the state of a write are the app's code to decide (decided 2026-12-13; a non-goal in the design and ADR). Who-rules beyond the patterns wait for per-app roles. | Answered (decision) |
 | D14 | Why not just add bulk reads and changed-since lists to key-value app data, as ListGen asked? | That fixes sync but leaves relations, packing, deletes and per-row access where they are, and the feed would be built twice. Tables cover all of them (ADR-0057, context). | Answered |
-| D12 | Do the limits fit the motivating app? | 64 KiB rows, 32 tables, 200k rows. ListGen's data fits; its packing workarounds go away. Not measured against its real row counts. | Weak: check against ListGen's data |
+| D15 | I added a required field and every client re-synced the whole table. | A backfill bumps every filled row's version, so edits in flight get a 412 and syncing clients receive the table again (design 5.4). Add fields as optional on large, busy tables. | Answered (documented cost) |
 
 ## 5. Operators
 
@@ -81,6 +86,7 @@ The open and weak items are collected at the end.
 | O2 | Can I turn the feature off for my install? | Not designed. Other open surfaces have operator switches (`PORTAL_ALLOW_*_APPS`). | **Open** (small) |
 | O3 | An owner deleted a removed table's data by mistake. | Typed-name confirmation and audit; no undo. Restoring one app from a database backup restores every app. | Weak (accepted) |
 | O4 | Removed tables kept forever grow storage. | Kept until the owner deletes them, by decision. O1's visibility helps. | Answered (decision) |
+| O6 | We restored the database from a backup. Do clients miss changes? | No: transaction ids go backwards after a restore, so cursors ahead of the current id get 410, and the restore runbook regenerates every feed epoch so all cursors resync (design 5.9). | Answered (runbook step) |
 | O5 | What do I alert on? | Spans and metrics in design 5.13: denials, stale-revision refusals, feed lag, purge and backfill loops. | Answered |
 
 ---
@@ -139,7 +145,7 @@ Each phase ships something usable and is reviewed before the next.
    the portal Tables view, conflict display, export, removed tables, audit.
    Plus whichever open items above are accepted (import, erase, rename).
 5. **Dev personas and polish.** Personas, CLI status output, approval copy,
-   docs and the ADR.
+   docs.
 
 The first phase can start before every open item is decided; items 1, 2, 3 and
 7 change phases 2 and 4, and item 3 changes phase 1's approval work.

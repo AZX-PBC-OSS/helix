@@ -1,18 +1,20 @@
 # 0057. App tables: relational storage for hosted apps, with fixed access patterns
 
-**Status:** Proposed _(2026-12-08, for review by the Helix owners. Nothing built.)_
+**Status:** Proposed _(2026-12-08, for review by the Helix owners. Revised 2026-12-14 after a panel review: [review](../reviews/2026-12-14-app-tables-panel-review.md). Nothing built.)_
 
 **Related:**
 - [`docs/design/app-tables.md`](../design/app-tables.md): the design that implements this ADR, cited as `[design §n]`. It has the SQL, the route contracts, the cursor formats and the tests.
 - [`docs/design/app-tables-concerns.md`](../design/app-tables-concerns.md): the questions maintainers, security reviewers, admins, app authors and operators are expected to ask, with answers, cited as `[concerns Xn]`.
-- ADR [0015](0015-app-data-three-scope-model.md), [0041](0041-app-data-write-concurrency.md), [0042](0042-shared-prefix-grants-and-list-verb.md): the key-value app data this sits beside. It changes none of them.
+- ADR [0015](0015-app-data-three-scope-model.md), [0041](0041-app-data-write-concurrency.md), [0042](0042-shared-prefix-grants-and-list-verb.md): the key-value app data this sits beside. It changes none of their decisions; ADR-0015 gains a pointer to this one.
 - ADR [0002](0002-postgres-role-split-rls.md): the role split and RLS that the tables extend.
 - ADR [0016](0016-capability-manifest-approval-classifier.md): the approval classifier, which gains a `db` area.
 - ADR [0017](0017-registry-listen-notify-projection.md) and [0025](0025-registry-projection-hardening.md): the edge decides from its projection. This ADR adds a revision check in the database, not a per-request registry read.
 - ADR [0021](0021-metering-ledger.md): table writes count against the existing `data.writesPerDay`.
 - ADR [0048](0048-canonical-principal-oid.md): the author of a row is the session's canonical `oid`.
 - ADR [0007](0007-portal-authz-v0.md): per-app roles (RBAC) are not built yet. Who-rules beyond the six patterns are deferred to that work.
-- Evidence: the field-sales planner (ListGen) data model and its two draft requests to Helix (app-data read scaling, 2026-12-12), and three model reviews of the design (Astra once, Kimi twice), mapped in [`docs/reviews/2026-12-08-app-tables-design-reviews.md`](../reviews/2026-12-08-app-tables-design-reviews.md).
+- ADR [0040](0040-entra-group-visibility-directory-seam.md): group membership comes from the session's groups claim, with its overage limit.
+- ADR [0053](0053-app-authored-jobs.md): custom jobs. They cannot use tables in this version (non-goals).
+- Evidence: the field-sales planner (ListGen) data model and its two draft requests to Helix (app-data read scaling, 2026-12-12), and three model reviews of the design (Astra once, Kimi twice), mapped in [`docs/reviews/2026-12-08-app-tables-design-reviews.md`](../reviews/2026-12-08-app-tables-design-reviews.md), and a panel review (Opus, Kimi, Fable) in [`docs/reviews/2026-12-14-app-tables-panel-review.md`](../reviews/2026-12-14-app-tables-panel-review.md).
 
 ## Summary
 
@@ -21,7 +23,7 @@ An app may declare **tables** in its manifest: typed fields, references between 
 - **Storage:** rows are JSONB documents in shared platform tables, partitioned by app and env tier. No per-app DDL; a schema change is a manifest change.
 - **Access:** each table picks `private`, `authored`, `shared`, `curated`, `team` or `inbox`. The edge enforces the pattern, and Postgres RLS enforces it again.
 - **Who:** only apps with sign-in visibility (internal or group), because every pattern rests on a stable author identity.
-- **Approval:** `private` and `inbox` tables are baseline; the other four are elevated and go through the existing classifier, one table at a time, including at app creation.
+- **Approval:** `private` tables, and `inbox` tables on an approved group, are baseline; the other four are elevated and go through the existing classifier, one table at a time, including at app creation.
 - **Sync:** a `changes()` feed that cannot skip a slow commit, with tombstones for deletes.
 
 Values still to be set are in [Proposals awaiting a decision](#proposals-awaiting-a-decision). The build waits on [Evidence before building](#evidence-before-building).
@@ -98,11 +100,11 @@ const { rows, next } = await db.from("properties").changes({ since: cursor });
 
 Almost every app Helix hosts has relational data. The app-data gateway stores key-addressed JSON values of at most 64 KiB in three scopes (ADR-0015), with write prefixes and a list verb (ADR-0042). ListGen, the motivating app, shows the cost of building relational data on that:
 
-- **Relations are encoded in keys.** About 20 key prefixes and a 314-line key builder.
+- **Relations are encoded in keys.** About 20 key prefixes (16 shared, the rest per user) and a 314-line key builder.
 - **Records are packed.** 50 properties per value to stay under 64 KiB, with sidecars, continuation parts and a repacker. At 10,000 properties a first load is about 414 GETs and 7 MB.
 - **No delete on shared data.** Obsolete records are overwritten with empty ones or left in place.
 - **No sync.** With no changed-since list or bulk read, listing every prefix cost 12–20 requests every 10 seconds per open tab. On 2026-12-10 ListGen gave up live updates: people now see each other's changes on reload.
-- **No per-person rules.** Grants are app-wide, so ListGen keeps its own write policy for 14 shared prefixes, which its documentation says is not a security boundary: anyone signed in can call the gateway directly.
+- **No per-person rules.** Grants are app-wide, so ListGen keeps its own write policy for its 16 shared prefixes, which its documentation says is not a security boundary: anyone signed in can call the gateway directly.
 - **Every key layout change waits for an admin.** ListGen moved to bare-name prefix grants so that future layouts need no new approval.
 
 ListGen's request to Helix asks for bulk reads, then changed-since lists, then larger values. Adding those to key-value storage fixes sync but leaves relations, deletes and per-person rules where they are.
@@ -162,8 +164,8 @@ Cite as "0057 I3".
 - **I1. No app-supplied policy, predicate or SQL reaches the database.** The edge compiles a closed query language to parameterised SQL. Field names are parameters, never SQL text.
 - **I2. Every rule is decided from the verified session and the effective declaration.** The author comes from a trigger, not the request.
 - **I3. Every pattern is enforced twice.** By the edge's own SQL, and by RLS under `helix_edge` and `helix_dev`. Tests run every case with the edge's predicate removed, to prove RLS alone denies.
-- **I4. Access never widens before approval,** including at app creation, and including through a pattern change that widens one verb while narrowing another.
-- **I5. A stale edge cannot act on a superseded declaration.** The database refuses any statement whose revision is not current.
+- **I4. Access never widens before approval,** including at app creation, through a pattern change that widens one verb while narrowing another, and through a visibility change that lets more people sign in.
+- **I5. A stale edge cannot act on a superseded declaration.** The database refuses any statement whose revision is not current, including a write that waited while the declaration changed.
 - **I6. In every pattern, whoever may modify a row may read it.** Patterns that break this either cannot work under RLS or leak through uniqueness.
 - **I7. A field declared `unique` never holds duplicate values,** under concurrency and across schema changes.
 - **I8. A reference never reveals a row the caller cannot read.** Reference values are resolved on every read, filter and include.
@@ -171,7 +173,7 @@ Cite as "0057 I3".
 
 ### Decision 1. Storage: JSONB rows in platform tables
 
-`app_rows` holds every row of every app: app, tier, table id, id, author, version, `data`, timestamps, a transaction id and a tombstone mark. `app_row_uniques` holds reservations. `app_db_tables` and `app_db_state` hold each table's effective pattern and group, and each app's revision and live row count. The portal owns the migration; the edge uses hand-written SQL [design §5.5].
+`app_rows` holds every row of every app: app, tier, table id, id, author, version, `data`, timestamps, a transaction id and a tombstone mark. `app_row_uniques` holds reservations. `app_db_tables` and `app_db_state` hold each table's effective pattern and group, and each app's revision and live row count. Those metadata tables are partitioned by app and tier for the runtime roles, like the rows. The portal owns the migration; the edge uses hand-written SQL [design §5.5].
 
 The edge validates field types, required fields, enums and lengths against the effective declaration. Types are `text`, `number`, `boolean`, `timestamp`, `json` and `ref`. A row's `data` is at most 64 KiB, as in `app_data`.
 
@@ -186,24 +188,25 @@ The edge validates field types, required fields, enums and lengths against the e
 | `team` | group | group | group |
 | `inbox` | group | any signed-in user | nobody (owners delete in the portal) |
 
-Groups are checked against the session's re-checked group snapshot. New patterns are added only when an app needs one, each through review; the first candidate is a group-scoped `authored`.
+Groups are checked against the session's re-checked group snapshot. A user in more than about 200 groups gets no groups claim from Entra, so every group rule denies them, as `group` visibility already does (ADR-0040). New patterns are added only when an app needs one, each through review; the first candidate is a group-scoped `authored`.
 
 ### Decision 3. Only apps with sign-in visibility
 
-The manifest validator refuses a `db` capability on an app with `password` or `public` visibility, and the portal refuses a visibility change away from sign-in while the app has one. Password apps mint a new pseudonym per login, so a `private` row would be lost at the next login; public apps have no identity for anonymous visitors. Those apps keep key-value app data, and anonymous submissions keep using write-only collections.
+The manifest validator refuses a `db` capability on an app with `password` or `public` visibility, and the portal refuses a visibility change away from sign-in while the app has one. While an app has tables, a visibility change that lets more people sign in (`group` to `internal`, or more groups) widens every table open to "any signed-in user", so it is elevated and waits for an admin. Password apps mint a new pseudonym per login, so a `private` row would be lost at the next login; public apps have no identity for anonymous visitors. Those apps keep key-value app data, and anonymous submissions keep using write-only collections.
 
 ### Decision 4. Approval through the classifier, one table per unit
 
-- Adding a `private` or `inbox` table is baseline. Adding an `authored`, `shared`, `curated` or `team` table is elevated, as are a group change and any pattern change that widens access.
+- Adding a `private` table is baseline, and so is an `inbox` table whose group is already approved. Adding an `authored`, `shared`, `curated` or `team` table is elevated, as are a new or changed group and any pattern change that widens access.
+- **A group is its own unit,** approved once however many tables use it. A table that uses a group still waiting for approval waits with it, so a first `inbox` table with a new group waits once.
 - **Pattern changes are compared per verb.** For read, create and modify separately, the audiences are ordered `nobody` ⊂ `author` ⊂ `all` and `nobody` ⊂ `group` ⊂ `all`, with `author` and `group` incomparable. A change is a reduction only if no verb gains anyone. So `shared` → `private` applies at once, but `team` → `private` (every signed-in user gains create) waits.
 - **One table is one unit.** If any part of a table's change is elevated, the whole table's change waits, so a baseline option never lands on a state it was not valid for.
-- **Every effective state is validated** before it applies, including after intervening edits.
+- **Every effective state is validated** before it applies, including after intervening edits. Version rollback never changes tables: capabilities belong to the app, not to a version.
 - **App creation classifies `db` too.** Elevated tables in a new app stay pending and unusable until approved.
 - The classifier gets its own `db` area, so a `db` delta is never misfiled.
 
 ### Decision 5. A revision check instead of a registry read
 
-The edge decides from its projection (ADR-0017). The database knows patterns and groups but not field rules, so every change to the effective declaration bumps the app's db revision. The edge sends the revision it holds, and every transaction's first statement asserts it is current; RLS requires it too. On a mismatch the edge waits up to about 2 seconds for its projection, retries once, then answers 503 `declaration_refreshing`. A stale projection can make a request wait or fail; it can never make it succeed under old rules.
+The edge decides from its projection (ADR-0017). The database knows patterns and groups but not field rules, so every change to the effective declaration bumps the app's db revision. The edge sends the revision it holds, and every transaction asserts it is current; RLS requires it too. **Writes run at `READ COMMITTED`, take the table's shared lock first and assert the revision after it,** so a write that waited on a schema step sees the new revision and is refused. Reads run at `REPEATABLE READ`, take no lock and assert first; a read that overlaps a schema step returns what was valid at its snapshot. On a mismatch the edge waits up to about 2 seconds for its projection, retries once, then answers 503 `declaration_refreshing`. A stale projection can make a request wait or fail; it can never make it succeed under old rules.
 
 ### Decision 6. Reading: a closed query language, includes and signed cursors
 
@@ -215,24 +218,25 @@ The edge decides from its projection (ADR-0017). The database knows patterns and
 - Every reference must name a live row the caller can read; missing, deleted and unreadable give the same error.
 - Unique values are reserved in `app_row_uniques` in the same transaction. `unique` on a `private` table is unique per author, and is not allowed on `inbox`.
 - Inserts accept an `Idempotency-Key`, scoped to the author.
-- A write of N rows counts as N writes against `data.writesPerDay`, which a `db` capability requires. `rowsMax` (200,000 per app and tier by default) is enforced atomically.
+- A write of N rows counts as N writes against `data.writesPerDay`, which a `db` capability requires. `rowsMax` (200,000 per app and tier by default) is enforced atomically against a live-row count that goes down only when a live row stops being live, never when a tombstone is purged.
 - Deleting a row makes it a tombstone. References to it then read `null`; there is no cascade, because a cascade would delete rows the caller cannot see.
 
 ### Decision 8. Sync: a `changes()` feed ordered by transaction
 
-Each write stamps the transaction id. A feed reads only below the oldest still-running transaction, so a slow commit is delivered late, never skipped. `changes({ since: null })` starts with every live row, so first sync and following changes are one call. Tombstones are purged after 30 days; a cursor that a purge may have overtaken gets 410 `resync_required`, and so does a cursor whose access changed (pattern, group or the caller's membership). The client's rule for 410 is to discard its copy of the table and start again.
+Each write stamps the transaction id. A feed reads only below the oldest still-running transaction, so a slow commit is delivered late, never skipped. `changes({ since: null })` starts with every live row, so first sync and following changes are one call. Tombstones are purged after 30 days; a cursor that a purge may have overtaken gets 410 `resync_required`, and so does a cursor whose access changed (pattern, group or the caller's membership, for the table or any table it references). A first sync is exempt from the purge check, since it delivers no tombstones. Transaction ids go backwards after a database restore, so a cursor ahead of the current transaction id, or from before a restore (each tier carries a feed epoch the restore runbook regenerates), gets 410 too. The client's rule for 410 is to discard its copy of the table and start again. References in synced rows are resolved at delivery; a client resolves them against its own copy of the target table.
 
 ### Decision 9. Schema changes are manifest changes, and data blocks rather than breaks
 
 - Adding a table, an optional field or a relation is immediate. A field's type never changes; add a new field instead.
 - Adding a required field needs a default, and is backfilled in three steps so no row ever lacks it.
-- A uniqueness change, or a required reference or unique field, that existing rows violate is **blocked by data**. The old state stays in force, the portal shows the conflicting rows, the app fixes them, and the change applies by itself. The portal offers no way to edit rows.
-- Removing a field hides it; re-adding it with the same type restores the values. Removing a table keeps its rows until the owner deletes them; re-adding the name makes a new, empty table.
-- Schema steps take an exclusive lock on the table and bump the revision, and every runtime write takes the shared lock, so no write built from an old declaration commits after a change.
+- A uniqueness change, a required reference or unique field, a tightened rule (`maxLength`, `enum`, `sortable`), or a default that would push a row past 64 KiB, that existing rows violate is **blocked by data**. The old state stays in force, the portal shows the conflicting rows, the app fixes them, and the change applies by itself. The portal offers no way to edit rows.
+- Removing a field hides it; re-adding it with the same type restores the values. Re-adding the name with another type is refused while values remain.
+- A backfill bumps every filled row's version: in-flight edits get a 412, and syncing clients receive the table again. Removing a table keeps its rows until the owner deletes them; re-adding the name makes a new, empty table.
+- Schema steps take an exclusive lock on the table and bump the revision, and every runtime write takes the shared lock before its revision check (Decision 5), so no write built from an old declaration commits after a change.
 
 ### Decision 10. The owner side
 
-The portal gets a read-only **Tables** view per app: browse, export, row counts per tier, and each table's pending, backfilling or blocked changes with their conflicts. Owners can delete a removed table's data and delete `inbox` rows they have dealt with. Every bulk read or destructive action is audited, with table names and counts, never row values. Owners cannot edit rows.
+The portal gets a read-only **Tables** view per app: browse, export, row counts per tier, and each table's pending, backfilling or blocked changes with their conflicts. Owners can delete a removed table's data and delete `inbox` rows they have dealt with. Every bulk read or destructive action is audited, with table names and counts, never row values. Owners cannot edit rows. **Owners see every row, including `private` ones:** `private` means private from the app's other users, not from its owner, and the docs and approval sentence say so (open question 5).
 
 ### Decision 11. Testing group patterns on the dev tier
 
@@ -249,12 +253,15 @@ On the dev gateway the developer can define **personas**: a name and a set of th
 | An agent widening access in a manifest edit | A pending request | Per-verb classification, one table per unit, classification at creation (I4) |
 | An edge with a stale projection | A 503 | The revision check in the database (I5) |
 | One user flooding a `shared` or `inbox` table | The app's whole daily write budget | Nothing per user yet; see the proposals |
-| A compromised edge process | Every app's rows on its tier, as with `app_data` today | Nothing: RLS on session settings does not contain a compromised process (ADR-0002). It still cannot change authors or touch secrets |
+| A compromised edge process | Every app's rows on its tier, as with `app_data` today | Nothing: RLS on session settings does not contain a compromised process (ADR-0002). It cannot change an existing row's author or touch secrets, but it can create rows as anyone |
 | A dev token holder | Any persona, on dev data only | The dev tier is a separate partition |
+| The app's owner, or a platform admin | Every row, including `private` ones, in the portal's Tables view and export | Audit of every bulk read; `ownsApp` on every owner route (ADR-0007). See open question 5 |
+| An owner widening the app's visibility | A pending request | A sign-in widening is elevated while the app has tables (I4) |
+| A user in more than about 200 groups | Nothing: every group rule denies them | Fails closed and is logged, as for `group` visibility (ADR-0040) |
 
-Unique values are stored as unsalted hashes that only the portal can read; the portal can read the rows anyway. Error messages from Postgres can contain values, so spans record the SQLSTATE code only.
+Unique values are stored as unsalted hashes. The portal can read them all; the edge can read only reservations of rows the caller may modify, under RLS, so a compromised edge can read them all and guess common values. It can read the rows anyway. Error messages from Postgres can contain values, so spans record the SQLSTATE code only.
 
-**Accepted residual risks:** the compromised edge row; access lasting until the next group re-check; one user using up the app's write budget until a per-user limit exists; removed field values staying in the database until erased; rules about the state of a write staying in the app (a non-goal).
+**Accepted residual risks:** the compromised edge row; owners seeing `private` rows, pending open question 5; users over the group-claim limit; access lasting until the next group re-check; one user using up the app's write budget until a per-user limit exists; removed field values staying in the database until erased; rules about the state of a write staying in the app (a non-goal).
 
 ## Consequences
 
@@ -273,13 +280,16 @@ Unique values are stored as unsalted hashes that only the portal can read; the p
 - **One long transaction anywhere delays every app's feed,** though it never loses rows. A metric reports the delay.
 - **Two ways to store data.** Docs and the deploy skill must say when to use each: tables for relational data on sign-in apps; key-value for password and public apps and simple settings.
 - **Every request carries a revision check, and every write an advisory lock.** One indexed lookup and one in-memory lock per transaction.
+- **Adding a required field to a large, busy table is expensive.** The backfill bumps every row's version, so edits in flight fail and syncing clients receive the whole table again.
+- **The equality index spans every app's rows,** so a common field and value matches other apps' rows before the table filter. The load test covers it.
 
 ### Confirmation
 
 - Role and RLS tests for every pattern and verb, with and without the edge's predicate.
 - Tests for all 30 ordered pattern changes.
 - A two-user test for references, filters and includes before and after the target narrows or is removed.
-- Concurrency tests: two inserts of one unique value; a `changes()` read while an older transaction is still open; a purge between pages.
+- Concurrency tests: two inserts of one unique value; a write that waits on a schema step and is then refused; a `changes()` read while an older transaction is still open; a purge between pages.
+- The pattern matrix on the dev tier as well as prod.
 - The full list is in [design §6].
 
 ## Explicit non-goals
@@ -289,6 +299,7 @@ Unique values are stored as unsalted hashes that only the portal can read; the p
 - **Owner editing of rows in the portal,** including fixing rows that block a change.
 - **In-place type changes, joins beyond declared references, file storage.**
 - **Tables for password and public apps.**
+- **Tables for custom jobs (ADR-0053).** Every row needs an author from a signed-in session, and a job has none. Jobs keep key-value app data until a later decision says how a job reads and writes tables (open question 6).
 - **Rules about the state of a write.** Whether a write is valid given other rows, the row's previous values, or how its value was produced (ListGen's "only the active refresh settles results") is the app's code to decide.
 - **Restoring a removed table.** Its data stays exportable until the owner deletes it.
 - **Changing key-value app data.** ADR-0015, 0041 and 0042 stand.
@@ -317,10 +328,12 @@ None is decided. Each changes what gets built [concerns, open items].
 2. **Who-rules beyond the patterns, with RBAC.** Deferred to the per-app roles work, for example roles in place of one group per table.
 3. **Search.** Only equality, `in` and ranges exist; a prefix search works with ranges, but "contains" does not.
 4. **Storage visibility for operators.** Row counts per app exist; bytes per app and an install-wide view do not.
+5. **Should owners see `private` rows?** Today's design shows them in the Tables view and export, disclosed. The alternative is counts and blocked-change conflicts only, at the cost of owners being unable to inspect or export their users' private data.
+6. **Jobs and tables.** Whether custom jobs reach tables, as whom (the run's owner, or a job identity), and whether some tables are writable by jobs only.
 
 ## Evidence before building
 
-1. **A load test** on a 200,000-row table, with a stated p95 target for filtered, sorted and included queries, before building past the first phase.
+1. **A load test** on a 200,000-row table, with a stated p95 target for filtered, sorted and included queries, including a common field and value shared with other apps' rows. It runs in phase 2, once the query routes exist, and before sync is built.
 2. **ListGen's real data** checked against the limits: row counts per table, row sizes, tables per app.
 3. **A dedicated security review** of the edge routes, the RLS policies and the revision check.
 4. **The six patterns checked against ListGen's write policy,** prefix by prefix (below).
@@ -343,4 +356,5 @@ What changes for ListGen:
 - Routes and stops become related tables, and a route loads with its stops and their properties in one request.
 - Sync is one `changes()` call per table instead of listing 16 prefixes, so live updates can come back.
 - Obsolete records are deleted.
-- Program-team-only writes become a real boundary. Rules about state, such as which refresh may settle results, stay in the app, as today (open question 2).
+- The refresh runs in people's browser tabs today, so it can write tables. If it moves to custom jobs, its writes wait on open question 6.
+- Program-team-only writes become a real boundary. Rules about state, such as which refresh may settle results, stay in the app, as today (a non-goal).

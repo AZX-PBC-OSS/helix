@@ -75,7 +75,7 @@ Section numbers refer to the design as of this date.
 | W | DB exceptions in telemetry | 5.13 SQLSTATE only |
 | O | No audit for owner actions | 5.10 audit |
 | O | Test gaps | 6, expanded per finding |
-| O | Appendix A overstated | This appendix, revised |
+| O | Appendix A overstated | The appendix (now this record), revised |
 | O | Author-only questions | Answered: creation (5.3), transitions (5.4), identity (5.1), ADR-0017 (5.3), restore (5.4), batch metering (5.7) |
 
 ### Kimi, on the second revision (run `d2f5d045`)
