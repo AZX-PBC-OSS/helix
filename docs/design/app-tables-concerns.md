@@ -44,7 +44,7 @@ The open and weak items are collected at the end.
 | S9 | Expensive queries (100-value `in` × 8 filters) as a denial of service. | Bounded by the query schema, include budget and statement timeout; see M3. | Weak (same as M3) |
 | S10 | Deleting a field leaves its values in the database. | Yes: removed fields are hidden, not erased, so re-adding restores them (design 5.4). An owner who removes a field to get rid of data hasn't. | **Open** |
 | S11 | A person leaves the organisation; their private rows remain. | No per-person erasure exists. Tombstones also keep `author_oid` for the retention period. | **Open** |
-| S12 | Can the app's owner read my `private` rows? | Yes, in the portal's Tables view and export, audited (design 5.10). `private` means private from other users. | **Open**: whether owners should see counts only (ADR-0057 open question 5) |
+| S12 | Can the app's owner read my `private` rows? | Yes, in the portal's Tables view and export, audited (design 5.10). `private` means private from other users, not from the owner; the docs say so. | Answered (decided 2026-12-14) |
 | S13 | A user in more than about 200 groups. | Entra drops the groups claim; every group rule denies them, logged, as for `group` visibility today (ADR-0040). | Answered (inherited limitation) |
 | S14 | Can the edge read other apps' table names, group ids or row counts? | No: the metadata tables are partitioned by app and tier like the rows (design 5.5). | Answered |
 
@@ -70,7 +70,7 @@ The open and weak items are collected at the end.
 | D6 | I renamed a field and lost my data. | Rename means remove plus add; the old values stay under the old name, hidden. | **Open** |
 | D7 | How does the agent or CLI learn that a table is pending, blocked or backfilling? | Not designed. `helix deploy` must print each table's state, and `helix types` must mark tables not yet effective. | **Open** (CLI design) |
 | D8 | Generated types match my manifest, but the server is still on the old one. | Types come from the effective manifest (design 5.11), so code written against a pending table fails to compile until approval. That is correct but surprising. | Weak (document it, see D7) |
-| D9 | Can my background jobs read or write tables? | Not in this version. Custom jobs (ADR-0053) reach key-value app data through the edge, but every table row needs an author from a signed-in session, and a job has none. | **Open** (ADR-0057 open question 6) |
+| D9 | Can my background jobs read or write tables? | Not in this version. Custom jobs (ADR-0053) reach key-value app data through the edge, but every table row needs an author from a signed-in session, and a job has none. Decided with custom jobs (ADR-0053 or a follow-up), not here. | Answered (non-goal, decided 2026-12-14) |
 | D10 | Live updates. | Poll `changes()`. Realtime is a non-goal. | Answered (non-goal) |
 | D11 | Can an owner load reference data (a property list) without writing an app screen for it? | No owner import exists, and the app's import counts against the write budget. | **Open** (overlaps D1) |
 | D12 | Do the limits fit the motivating app? | 64 KiB rows, 32 tables, 200k rows. ListGen's data fits; its packing workarounds go away. Not measured against its real row counts. | Weak: check against ListGen's data |

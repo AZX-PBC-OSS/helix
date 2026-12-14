@@ -236,7 +236,7 @@ Each write stamps the transaction id. A feed reads only below the oldest still-r
 
 ### Decision 10. The owner side
 
-The portal gets a read-only **Tables** view per app: browse, export, row counts per tier, and each table's pending, backfilling or blocked changes with their conflicts. Owners can delete a removed table's data and delete `inbox` rows they have dealt with. Every bulk read or destructive action is audited, with table names and counts, never row values. Owners cannot edit rows. **Owners see every row, including `private` ones:** `private` means private from the app's other users, not from its owner, and the docs and approval sentence say so (open question 5).
+The portal gets a read-only **Tables** view per app: browse, export, row counts per tier, and each table's pending, backfilling or blocked changes with their conflicts. Owners can delete a removed table's data and delete `inbox` rows they have dealt with. Every bulk read or destructive action is audited, with table names and counts, never row values. Owners cannot edit rows. **Owners see every row, including `private` ones:** `private` means private from the app's other users, not from its owner, and the docs and approval sentence say so. Owners need this to debug, export and resolve blocked changes, as with other platforms' project owners; restricting it to counts would leave them unable to inspect or move their own app's data (decided 2026-12-14).
 
 ### Decision 11. Testing group patterns on the dev tier
 
@@ -255,13 +255,13 @@ On the dev gateway the developer can define **personas**: a name and a set of th
 | One user flooding a `shared` or `inbox` table | The app's whole daily write budget | Nothing per user yet; see the proposals |
 | A compromised edge process | Every app's rows on its tier, as with `app_data` today | Nothing: RLS on session settings does not contain a compromised process (ADR-0002). It cannot change an existing row's author or touch secrets, but it can create rows as anyone |
 | A dev token holder | Any persona, on dev data only | The dev tier is a separate partition |
-| The app's owner, or a platform admin | Every row, including `private` ones, in the portal's Tables view and export | Audit of every bulk read; `ownsApp` on every owner route (ADR-0007). See open question 5 |
+| The app's owner, or a platform admin | Every row, including `private` ones, in the portal's Tables view and export | Audit of every bulk read; `ownsApp` on every owner route (ADR-0007). Disclosed to users through the app-author docs |
 | An owner widening the app's visibility | A pending request | A sign-in widening is elevated while the app has tables (I4) |
 | A user in more than about 200 groups | Nothing: every group rule denies them | Fails closed and is logged, as for `group` visibility (ADR-0040) |
 
 Unique values are stored as unsalted hashes. The portal can read them all; the edge can read only reservations of rows the caller may modify, under RLS, so a compromised edge can read them all and guess common values. It can read the rows anyway. Error messages from Postgres can contain values, so spans record the SQLSTATE code only.
 
-**Accepted residual risks:** the compromised edge row; owners seeing `private` rows, pending open question 5; users over the group-claim limit; access lasting until the next group re-check; one user using up the app's write budget until a per-user limit exists; removed field values staying in the database until erased; rules about the state of a write staying in the app (a non-goal).
+**Accepted residual risks:** the compromised edge row; owners seeing `private` rows; users over the group-claim limit; access lasting until the next group re-check; one user using up the app's write budget until a per-user limit exists; removed field values staying in the database until erased; rules about the state of a write staying in the app (a non-goal).
 
 ## Consequences
 
@@ -299,7 +299,7 @@ Unique values are stored as unsalted hashes. The portal can read them all; the e
 - **Owner editing of rows in the portal,** including fixing rows that block a change.
 - **In-place type changes, joins beyond declared references, file storage.**
 - **Tables for password and public apps.**
-- **Tables for custom jobs (ADR-0053).** Every row needs an author from a signed-in session, and a job has none. Jobs keep key-value app data until a later decision says how a job reads and writes tables (open question 6).
+- **Tables for custom jobs (ADR-0053).** Every row needs an author from a signed-in session, and a job has none. Jobs keep key-value app data. How a job reads and writes tables (as the run's owner, under a job identity, or into jobs-only tables) is decided with custom jobs, in ADR-0053 or a follow-up, not here (decided 2026-12-14).
 - **Rules about the state of a write.** Whether a write is valid given other rows, the row's previous values, or how its value was produced (ListGen's "only the active refresh settles results") is the app's code to decide.
 - **Restoring a removed table.** Its data stays exportable until the owner deletes it.
 - **Changing key-value app data.** ADR-0015, 0041 and 0042 stand.
@@ -328,8 +328,6 @@ None is decided. Each changes what gets built [concerns, open items].
 2. **Who-rules beyond the patterns, with RBAC.** Deferred to the per-app roles work, for example roles in place of one group per table.
 3. **Search.** Only equality, `in` and ranges exist; a prefix search works with ranges, but "contains" does not.
 4. **Storage visibility for operators.** Row counts per app exist; bytes per app and an install-wide view do not.
-5. **Should owners see `private` rows?** Today's design shows them in the Tables view and export, disclosed. The alternative is counts and blocked-change conflicts only, at the cost of owners being unable to inspect or export their users' private data.
-6. **Jobs and tables.** Whether custom jobs reach tables, as whom (the run's owner, or a job identity), and whether some tables are writable by jobs only.
 
 ## Evidence before building
 
@@ -356,5 +354,5 @@ What changes for ListGen:
 - Routes and stops become related tables, and a route loads with its stops and their properties in one request.
 - Sync is one `changes()` call per table instead of listing 16 prefixes, so live updates can come back.
 - Obsolete records are deleted.
-- The refresh runs in people's browser tabs today, so it can write tables. If it moves to custom jobs, its writes wait on open question 6.
+- The refresh runs in people's browser tabs today, so it can write tables. If it moves to custom jobs, its table writes wait for that decision (non-goals).
 - Program-team-only writes become a real boundary. Rules about state, such as which refresh may settle results, stay in the app, as today (a non-goal).

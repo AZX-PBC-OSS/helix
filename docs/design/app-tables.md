@@ -1019,8 +1019,7 @@ version }`. It is ordered by commit-safe transaction ids, not timestamps.
   show all of an app's rows to its owner, as the owner can already read
   `inbox` rows the app's users cannot. `private` means private from other
   users of the app, not from the app's owner. The app-author docs and the
-  approval sentence say so. (Open: whether owners should see only counts for
-  `private` tables; ADR-0057 open question.)
+  approval sentence say so. Decided 2026-12-14 (ADR-0057 Decision 10).
 - **Removed tables**: listed with their row counts and removal date; actions
   **Export** and **Delete data** (typed-name confirmation; `DELETE` as
   `helix_portal`). No restore in v1.
