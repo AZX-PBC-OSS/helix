@@ -1,3 +1,4 @@
+import { SHARED_QUERY_BODY_LIMIT } from "@azx-pbc/shared";
 import Fastify, { type FastifyInstance } from "fastify";
 import { HealthStatusSchema, worstHealthState } from "@azx-pbc/shared";
 import { traceContextMixin } from "@azx-pbc/telemetry/correlation";
@@ -140,6 +141,7 @@ const DATA_ROUTES = [
   ["DELETE", "/_api/data/user/:key", "deleteUser"],
   ["GET", "/_api/data/user", "listUser"],
   ["POST", "/_api/data/collections/:name", "postCollection"],
+  ["POST", "/_api/data/shared/query", "queryShared"],
   ["GET", "/_api/data/shared", "listShared"],
   ["GET", "/_api/data/shared/:key", "getShared"],
   ["PUT", "/_api/data/shared/:key", "putShared"],
@@ -435,6 +437,7 @@ export function buildDevGateway(deps: DevGatewayDeps): FastifyInstance {
   for (const [method, url, name] of DATA_ROUTES) {
     app.route({
       method,
+      ...(name === "queryShared" ? { bodyLimit: SHARED_QUERY_BODY_LIMIT } : {}),
       url: `/:slug${url}`,
       handler: (req, reply) => dataHandlers[name](req, reply, slugOf(req)),
     });

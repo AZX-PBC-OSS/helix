@@ -84,6 +84,7 @@ terminates untrusted traffic (decision 4).
 Per-span attributes beyond the semconv keys, so a new one has one place to be
 looked up:
 
+- Shared queries on `helix.gateway.data` report `helix.data.query_mode` (keys or prefix), `helix.data.match_count` (0–100) and `helix.data.response_bytes` (UTF-8 JSON bytes). Grant denials set `helix.reason` to `key_not_granted` or `prefix_not_granted`.
 - `helix.gateway.data` spans carry `helix.data.verb` (the handler name, bounded
   by the handler set), `helix.data.match_count` on the list verb (bounded by its
   200-key page cap), and `helix.reason` = `prefix_not_granted` on a list deny —

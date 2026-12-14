@@ -3,6 +3,8 @@ import { startRecordingTelemetry, type RecordingTelemetry } from "@azx-pbc/telem
 import { DataCapabilitySchema } from "@azx-pbc/shared";
 import {
   ATTR_DATA_MATCH_COUNT,
+  ATTR_DATA_QUERY_MODE,
+  ATTR_DATA_RESPONSE_BYTES,
   ATTR_DATA_VERB,
   ATTR_REASON,
   FORBIDDEN_URL_ATTRS,
@@ -181,4 +183,24 @@ describe("the shared list verb's span (ADR-0042 decision 7)", () => {
       expect(point.attributes["helix.app_id"]).toBe(APP_ID);
     }
   });
+});
+
+it("records shared query size and mode without document contents", async () => {
+  const { app, store } = buildListEdge(["record:"]);
+  await store.putShared(APP_ID, "record:PLANTED", { secret: "PLANTED" }, "prod", {
+    kind: "ifNoneMatch",
+  });
+  const res = await app.inject({
+    method: "POST",
+    url: "/_api/data/shared/query",
+    headers: { host: HOST, "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors" },
+    payload: { keys: ["record:PLANTED"] },
+  });
+  await app.close();
+  expect(res.statusCode).toBe(200);
+  const attrs = dataSpans()[0]!.attributes;
+  expect(attrs[ATTR_DATA_QUERY_MODE]).toBe("keys");
+  expect(attrs[ATTR_DATA_MATCH_COUNT]).toBe(1);
+  expect(attrs[ATTR_DATA_RESPONSE_BYTES]).toBe(Buffer.byteLength(res.body));
+  expect(JSON.stringify(attrs)).not.toContain("PLANTED");
 });

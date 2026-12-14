@@ -6,6 +6,8 @@ import {
   DataKeyListSchema,
   DataPutResponseSchema,
   SharedKeyPageSchema,
+  SharedQuerySchema,
+  SharedQueryPageSchema,
 } from "../../appDataApi.js";
 import { emptyResponse, jsonResponse, media, type BodySpec, type ResponseSpec } from "../define.js";
 import { appApiError, appRoute, jsonBodyRefusals } from "./common.js";
@@ -222,6 +224,26 @@ export const appendCollectionItem = appRoute({
   },
 });
 
+export const querySharedData = appRoute({
+  id: "querySharedData",
+  method: "POST",
+  path: "/_api/data/shared/query",
+  tags,
+  summary: "Read shared documents by keys or prefix",
+  description:
+    "Supply 1–100 distinct readable keys in request order (missing keys omitted), or a granted prefix with optional cursor and limit (default 100). Requires same origin. Returns versions for conditional writes.",
+  body: { required: true, content: media("application/json", undefined, SharedQuerySchema) },
+  responses: {
+    200: jsonResponse(SharedQueryPageSchema, "Shared documents in request or key order."),
+    400: appApiError("Invalid query or cursor."),
+    403: forbidden(", unauthorized origin, key or prefix"),
+    429: readThrottle,
+    502: storeFailed,
+    503: unconfigured,
+    ...jsonBodyRefusals,
+  },
+});
+
 export const listSharedData = appRoute({
   id: "listSharedData",
   method: "GET",
@@ -314,6 +336,7 @@ export const dataContracts = [
   deleteUserData,
   listUserData,
   appendCollectionItem,
+  querySharedData,
   listSharedData,
   getSharedData,
   putSharedData,

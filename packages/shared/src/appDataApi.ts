@@ -1,3 +1,4 @@
+import { isValidDataKey } from "./manifest.js";
 import { z } from "zod";
 
 /**
@@ -89,3 +90,26 @@ export const DataConflictErrorSchema = z
     description: "A stated write precondition did not hold. Re-read and retry.",
   });
 export type DataConflictError = z.infer<typeof DataConflictErrorSchema>;
+
+export const SHARED_QUERY_LIMIT = 100;
+export const SHARED_QUERY_BODY_LIMIT = 64 * 1024;
+const queryKey = z.string().min(1).max(256).refine(isValidDataKey);
+export const SharedQuerySchema = z.union([
+  z.strictObject({
+    keys: z
+      .array(queryKey)
+      .min(1)
+      .max(SHARED_QUERY_LIMIT)
+      .refine((keys) => new Set(keys).size === keys.length),
+  }),
+  z.strictObject({
+    prefix: queryKey,
+    limit: z.int().min(1).max(SHARED_QUERY_LIMIT).optional(),
+    cursor: z.string().min(1).max(342).optional(),
+  }),
+]);
+export const SharedQueryPageSchema = z.object({
+  rows: z.array(SharedKeyMetaSchema.extend({ value: z.unknown() })).max(SHARED_QUERY_LIMIT),
+  nextCursor: z.string().optional(),
+});
+export type SharedQueryPage = z.infer<typeof SharedQueryPageSchema>;

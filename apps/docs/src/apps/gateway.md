@@ -244,6 +244,7 @@ GET    /_api/data/user               list this user's keys
 POST   /_api/data/collections/:name  append one item  → 201, empty body
 GET    /_api/data/shared/:key        app-wide, readable by every user
 PUT    /_api/data/shared/:key        compare-and-swap — see below
+POST   /_api/data/shared/query       read up to 100 shared documents
 GET    /_api/data/shared?prefix=p    list keys under a granted prefix
 ```
 
@@ -456,3 +457,19 @@ Permission denials and ambiguous network failures do not trigger automatic retri
 Temporary authentication failures return 503; an owner can inspect the connection
 status and rotate rejected credentials in the portal. Replacing configuration
 requires a new approval even when the secret name stays the same.
+
+## Read shared documents in batches
+
+Send JSON to `POST /_api/data/shared/query` from your app origin. For a cold
+load, start with `{"prefix":"record:"}`. Pass the returned `nextCursor` as
+`cursor` with the same prefix until it is absent. Each page reads the current
+data in key order. Set `limit` to request fewer than the default 100 rows.
+The prefix must fall under a granted shared read prefix.
+
+For cached data, list key metadata first and request only changed keys in
+groups of up to 100 distinct keys, for example
+`{"keys":["record:2","record:5"]}`. One unauthorized key rejects the entire
+batch with 403. Missing keys are omitted. Found keys retain request order.
+
+Both forms return `rows` containing `key`, `value`, `updatedAt` and `version`.
+A stored null still has a row. Quote the version when sending `If-Match`.

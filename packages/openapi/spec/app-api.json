@@ -1990,6 +1990,261 @@
         }
       }
     },
+    "/_api/data/shared/query": {
+      "post": {
+        "operationId": "querySharedData",
+        "tags": [
+          "App data"
+        ],
+        "summary": "Read shared documents by keys or prefix",
+        "description": "Supply 1–100 distinct readable keys in request order (missing keys omitted), or a granted prefix with optional cursor and limit (default 100). Requires same origin. Returns versions for conditional writes.\n\nPublic apps accept anonymous callers; every other visibility mode requires the app's session.",
+        "security": [
+          {
+            "session": []
+          },
+          {}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "keys": {
+                        "minItems": 1,
+                        "maxItems": 100,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 256
+                        }
+                      }
+                    },
+                    "required": [
+                      "keys"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "prefix": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      },
+                      "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100
+                      },
+                      "cursor": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 342
+                      }
+                    },
+                    "required": [
+                      "prefix"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Shared documents in request or key order.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rows": {
+                      "maxItems": 100,
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "key": {
+                            "type": "string"
+                          },
+                          "version": {
+                            "type": "string",
+                            "description": "The value's opaque version. Send it back as `If-Match: \"<version>\"`."
+                          },
+                          "updatedAt": {
+                            "type": "string",
+                            "format": "date-time",
+                            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+                          },
+                          "value": {}
+                        },
+                        "required": [
+                          "key",
+                          "version",
+                          "updatedAt",
+                          "value"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "nextCursor": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "rows"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "302": {
+            "description": "A top-level navigation (`Sec-Fetch-Mode: navigate`, or an `Accept` that includes `text/html`) without a usable session is redirected into sign-in instead of receiving the 401.",
+            "headers": {
+              "location": {
+                "required": true,
+                "description": "Where the browser is sent.",
+                "schema": {
+                  "type": "string",
+                  "description": "Where the browser is sent."
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query or cursor.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No session, or the session no longer grants access to this app (`unauthorized`), or the session is due for a refresh (`refresh_required`). Reload the page so the browser navigates through sign-in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The app has no data capability (`forbidden`), unauthorized origin, key or prefix.\n\nThe deployment's operator policy does not allow apps with this app's visibility mode.\n\n- `text/plain`: `Forbidden`",
+            "content": {
+              "text/plain": {
+                "schema": {}
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found. The request was not made on an app host, the app does not exist or has no live version, or this capability is not configured on this deployment. The reasons are deliberately indistinguishable.\n\n- `text/plain`: `Not found`",
+            "content": {
+              "text/plain": {
+                "schema": {}
+              }
+            }
+          },
+          "410": {
+            "description": "The app is archived. The response carries `Clear-Site-Data` so the browser drops the app's cached UI and storage.",
+            "content": {
+              "text/html": {
+                "schema": {}
+              }
+            }
+          },
+          "413": {
+            "description": "The body exceeds the edge's request size limit (code `internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The body is not `application/json` (code `internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The anonymous per-IP budget is exhausted on a public app (`rate_limited`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An unhandled failure (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The data store failed (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The data capability is not configured on this deployment (`capability_unavailable`).\n\nThe edge has not loaded the app registry yet. Retry shortly.",
+            "headers": {
+              "retry-after": {
+                "required": true,
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string",
+                  "description": "Seconds to wait before retrying."
+                }
+              }
+            },
+            "content": {
+              "text/plain": {
+                "schema": {}
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/_api/data/shared": {
       "get": {
         "operationId": "listSharedData",

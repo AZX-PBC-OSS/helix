@@ -370,3 +370,12 @@ it via the portal export API. See [examples.md](./examples.md).
   column set is derived from the rows loaded, so incremental paging shifts columns underfoot.
 - **"Clear dev data"** (dev-mode design §7.3) is still unbuilt, and now visible: the drain shows
   dev-tier rows, so bulk-clearing them is the obvious next affordance.
+
+## Shared document queries (ADR-0058)
+
+`POST /_api/data/shared/query` reads up to 100 documents in one partitioned
+SELECT. A batch needs GET permission for every key before lookup. A prefix
+page needs list permission and uses the existing exclusive key cursor.
+The POST origin guard applies. Each call consumes one request against the
+anonymous limiter and meters as `shared.query`, including grant refusals.
+It consumes no write budget. The JSON request limit is 64 KiB.

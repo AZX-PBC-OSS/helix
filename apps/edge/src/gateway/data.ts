@@ -2,6 +2,7 @@ import { type Pool } from "pg";
 
 import {
   type Env,
+  type SharedQueryPage,
   type SharedKeyMeta,
   type SharedKeyPage,
   type UserKeyMeta,
@@ -121,6 +122,9 @@ export interface CollectionMeta {
   ua?: string;
 }
 
+export type SharedSelection =
+  | { keys: string[] }
+  | { prefix: string; after: string | null; limit: number };
 export interface AppDataStore {
   /** Read one of the caller's own user-scoped keys (value + version); null if absent. */
   getUserKey(appId: string, userOid: string, key: string, env: Env): Promise<StoredValue | null>;
@@ -172,6 +176,7 @@ export interface AppDataStore {
     afterKey: string | null,
     env: Env,
   ): Promise<SharedKeyPage>;
+  queryShared(appId: string, q: SharedSelection, env: Env): Promise<SharedQueryPage>;
   /**
    * Write an app-shared key (§3.3) under a MANDATORY precondition (ADR-0041
    * decision 4): the handler refuses precondition-less shared writes with 428,
@@ -331,6 +336,31 @@ export class PgAppDataStore implements AppDataStore {
       );
       const row = r.rows[0] as { value: unknown; version: string } | undefined;
       return row ? { value: row.value, version: row.version } : null;
+    });
+  }
+
+  async queryShared(appId: string, q: SharedSelection, env: Env): Promise<SharedQueryPage> {
+    return withPartition(this.#pool, appId, "", env, async (client) => {
+      const base =
+        'SELECT key,value,version,"updatedAt" FROM app_data WHERE "appId"=$1 AND env=$2 AND "userOid" IS NULL AND ';
+      const result =
+        "keys" in q
+          ? await client.query(base + "key = ANY($3::text[])", [appId, env, q.keys])
+          : await client.query(
+              base +
+                'starts_with(key,$3) AND ($4::text IS NULL OR key COLLATE "C" > $4) ORDER BY key COLLATE "C" LIMIT $5',
+              [appId, env, q.prefix, q.after, q.limit + 1],
+            );
+      const rows = (
+        result.rows as { key: string; value: unknown; version: string; updatedAt: Date }[]
+      ).map((row) => ({ ...row, updatedAt: row.updatedAt.toISOString() }));
+      if ("keys" in q) {
+        const byKey = new Map(rows.map((row) => [row.key, row]));
+        return { rows: q.keys.flatMap((key) => byKey.get(key) ?? []) };
+      }
+      if (rows.length <= q.limit) return { rows };
+      rows.pop();
+      return { rows, nextCursor: encodeListCursor(rows.at(-1)!.key) };
     });
   }
 

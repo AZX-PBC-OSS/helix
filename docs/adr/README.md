@@ -74,4 +74,4 @@ This directory records the significant architecture decisions for Helix (the AZX
 
 - [0056 — Published app contracts](0056-published-app-contracts.md) (Accepted)
 
-- [0058 — Fetch shared documents in bounded batches](0058-bounded-shared-queries.md) (Proposed)
+- [0058 — Fetch shared documents in bounded batches](0058-bounded-shared-queries.md) (Accepted)

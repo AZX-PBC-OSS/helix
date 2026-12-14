@@ -342,6 +342,25 @@ describe("PgAppDataStore as helix_edge (RLS-backed)", () => {
         version: "1",
       });
 
+      const batch = await s.queryShared(
+        LIST_APP,
+        { keys: ["record:b", "record:theirs", "record:a", "record:mine"] },
+        "prod",
+      );
+      expect(batch.rows).toMatchObject([
+        { key: "record:b", value: { v: 2 } },
+        { key: "record:a", value: { v: 1.1 }, version: "2" },
+      ]);
+      const query = await s.queryShared(
+        LIST_APP,
+        { prefix: "record:", after: null, limit: 1 },
+        "prod",
+      );
+      expect(query.rows).toEqual([batch.rows[1]]);
+      expect(query.nextCursor).toBeDefined();
+      expect(
+        await s.queryShared(LIST_APP, { prefix: "record:", after: "record:a", limit: 1 }, "prod"),
+      ).toEqual({ rows: [batch.rows[0]] });
       const page = await s.listShared(LIST_APP, "record:", null, "prod");
       expect(page.nextCursor).toBeUndefined();
       expect(page.keys).toHaveLength(2);

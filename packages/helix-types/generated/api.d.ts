@@ -175,6 +175,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/_api/data/shared/query": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Read shared documents by keys or prefix
+     * @description Supply 1–100 distinct readable keys in request order (missing keys omitted), or a granted prefix with optional cursor and limit (default 100). Requires same origin. Returns versions for conditional writes.
+     *
+     *     Public apps accept anonymous callers; every other visibility mode requires the app's session.
+     */
+    post: operations["querySharedData"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/_api/data/shared": {
     parameters: {
       query?: never;
@@ -1976,6 +1998,174 @@ export interface operations {
         };
       };
       /** @description The anonymous per-IP budget is exhausted on a public app (`rate_limited`), or the app's daily write budget is exhausted (`quota_exceeded`). */
+      429: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description An unhandled failure (`internal`). */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description The data store failed (`internal`). */
+      502: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /**
+       * @description The data capability is not configured on this deployment (`capability_unavailable`).
+       *
+       *     The edge has not loaded the app registry yet. Retry shortly.
+       */
+      503: {
+        headers: {
+          /** @description Seconds to wait before retrying. */
+          "retry-after": string;
+          [name: string]: unknown;
+        };
+        content: {
+          "text/plain": unknown;
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+    };
+  };
+  querySharedData: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json":
+          | {
+              keys: string[];
+            }
+          | {
+              prefix: string;
+              limit?: number;
+              cursor?: string;
+            };
+      };
+    };
+    responses: {
+      /** @description Shared documents in request or key order. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            rows: {
+              key: string;
+              /** @description The value's opaque version. Send it back as `If-Match: "<version>"`. */
+              version: string;
+              /** Format: date-time */
+              updatedAt: string;
+              value: unknown;
+            }[];
+            nextCursor?: string;
+          };
+        };
+      };
+      /** @description A top-level navigation (`Sec-Fetch-Mode: navigate`, or an `Accept` that includes `text/html`) without a usable session is redirected into sign-in instead of receiving the 401. */
+      302: {
+        headers: {
+          /** @description Where the browser is sent. */
+          location: string;
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Invalid query or cursor. */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description No session, or the session no longer grants access to this app (`unauthorized`), or the session is due for a refresh (`refresh_required`). Reload the page so the browser navigates through sign-in. */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /**
+       * @description The app has no data capability (`forbidden`), unauthorized origin, key or prefix.
+       *
+       *     The deployment's operator policy does not allow apps with this app's visibility mode.
+       *
+       *     - `text/plain`: `Forbidden`
+       */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/plain": unknown;
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /**
+       * @description Not found. The request was not made on an app host, the app does not exist or has no live version, or this capability is not configured on this deployment. The reasons are deliberately indistinguishable.
+       *
+       *     - `text/plain`: `Not found`
+       */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/plain": unknown;
+        };
+      };
+      /** @description The app is archived. The response carries `Clear-Site-Data` so the browser drops the app's cached UI and storage. */
+      410: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/html": unknown;
+        };
+      };
+      /** @description The body exceeds the edge's request size limit (code `internal`). */
+      413: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description The body is not `application/json` (code `internal`). */
+      415: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description The anonymous per-IP budget is exhausted on a public app (`rate_limited`). */
       429: {
         headers: {
           [name: string]: unknown;

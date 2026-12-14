@@ -1455,3 +1455,6 @@ export const SERVICE_OAUTH_OUTCOMES = [
   "retired",
 ] as const;
 export type ServiceOAuthOutcome = (typeof SERVICE_OAUTH_OUTCOMES)[number];
+
+export const ATTR_DATA_QUERY_MODE = "helix.data.query_mode";
+export const ATTR_DATA_RESPONSE_BYTES = "helix.data.response_bytes";

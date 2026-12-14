@@ -1,3 +1,4 @@
+import { SHARED_QUERY_BODY_LIMIT } from "@azx-pbc/shared";
 import Fastify, { type FastifyInstance, type RouteOptions } from "fastify";
 import { HealthStatusSchema, isValidServiceWorkerScope, worstHealthState } from "@azx-pbc/shared";
 import { traceContextMixin } from "@azx-pbc/telemetry/correlation";
@@ -840,12 +841,14 @@ export function buildApp(deps: EdgeDeps): FastifyInstance {
     [appApi.deleteUserData, "deleteUser"],
     [appApi.listUserData, "listUser"],
     [appApi.appendCollectionItem, "postCollection"],
+    [appApi.querySharedData, "queryShared"],
     [appApi.listSharedData, "listShared"],
     [appApi.getSharedData, "getShared"],
     [appApi.putSharedData, "putShared"],
   ] as const) {
     app.route({
       method: contract.method,
+      ...(name === "queryShared" ? { bodyLimit: SHARED_QUERY_BODY_LIMIT } : {}),
       url: contract.path,
       handler: async (req, reply) => {
         if (req.hostClass.kind === "app" && dataHandlers) {
