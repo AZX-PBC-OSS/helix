@@ -29,8 +29,8 @@ The motivating evidence is a deployed field-sales planner built on `shared` +
 key builder (relations are ids inside key strings); packed 50 records per value
 to stay under the 64 KiB cap, with sidecar records, numbered continuation parts,
 a deterministic repacker and a per-upload write budget; overwrote obsolete
-records with empty ones because `shared` has no delete; synced by listing nine
-prefixes to the end and diffing versions; and kept its own write-policy table
+records with empty ones because `shared` has no delete; synced by listing its
+shared prefixes to the end and diffing versions; and kept its own write-policy table
 that it documents as **not** a security boundary, because Helix grants are
 app-wide and any signed-in user can call the gateway directly.
 
