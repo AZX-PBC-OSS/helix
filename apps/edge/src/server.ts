@@ -6,6 +6,7 @@ import {
   resolveServicePort,
 } from "@azx-pbc/shared/lifecycle";
 import { startTelemetry } from "@azx-pbc/telemetry";
+import { startRuntimeMetrics } from "./runtimeMetrics.js";
 import { buildApp, SERVICE_NAME } from "./app.js";
 import { loadConfig, publicOrigin } from "./config.js";
 import { createBlobReader } from "./blob/client.js";
@@ -352,6 +353,7 @@ const counterSweep = setInterval(() => {
     .catch((err: unknown) => app.log.warn({ err }, "rate_counters sweep failed"));
 }, counterSweepMs);
 counterSweep.unref();
+const stopRuntimeMetrics = telemetry.enabled ? startRuntimeMetrics() : undefined;
 app.addHook("onClose", async () => {
   sweeper?.stop();
   clearInterval(counterSweep);
@@ -370,6 +372,7 @@ app.addHook("onClose", async () => {
   await llmProvider?.close();
   await counterStore.close();
   await blob.close();
+  stopRuntimeMetrics?.();
   // Last: flush the final batch after everything that could still record.
   await telemetry.shutdown();
 });

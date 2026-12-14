@@ -30,6 +30,9 @@ export const INSTR_GATEWAY_CALLS = "helix.gateway.calls";
 export const INSTR_GATEWAY_DURATION = "helix.gateway.duration";
 export const INSTR_EGRESS_PROXY_DURATION = "helix.egress.proxy.duration";
 export const INSTR_SESSION_GATE_DENIED = "helix.session.gate_denied";
+export const INSTR_EDGE_LOOP_DELAY_MAX_MS = "helix.edge.event_loop.delay_max_ms";
+export const INSTR_EDGE_HEAP_USED_BYTES = "helix.edge.heap_used_bytes";
+export const INSTR_EDGE_HEAP_LIMIT_BYTES = "helix.edge.heap_limit_bytes";
 export const INSTR_TRUST_PROXY_UNRESOLVED = "helix.edge.trust_proxy.unresolved";
 export const INSTR_PROVIDERS_RECONCILES = "helix.providers.reconciles";
 export const INSTR_PROVIDERS_LISTEN_STATUS = "helix.providers.listen_status";
@@ -1455,3 +1458,6 @@ export const SERVICE_OAUTH_OUTCOMES = [
   "retired",
 ] as const;
 export type ServiceOAuthOutcome = (typeof SERVICE_OAUTH_OUTCOMES)[number];
+
+export const ATTR_DATA_QUERY_MODE = "helix.data.query_mode";
+export const ATTR_DATA_RESPONSE_BYTES = "helix.data.response_bytes";

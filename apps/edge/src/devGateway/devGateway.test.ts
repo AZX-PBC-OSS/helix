@@ -74,6 +74,10 @@ class EnvRecordingStore implements AppDataStore {
   async getShared(): Promise<StoredValue | null> {
     return null;
   }
+  async queryShared(_app: string, _q: unknown, env: Env) {
+    this.lastEnv = env;
+    return { rows: [] };
+  }
   async listShared(): Promise<SharedKeyPage> {
     return { keys: [] };
   }
@@ -98,7 +102,7 @@ function build(devTokens: FakeDevTokenStore, store: AppDataStore = new FakeAppDa
       data: {
         user: true,
         collections: [],
-        sharedRead: [],
+        sharedRead: ["item"],
         sharedWrite: [],
         sharedReadPrefixes: [],
         sharedWritePrefixes: [],
@@ -284,6 +288,15 @@ describe("dev-gateway DevTokenResolver", () => {
     // CORS reflected on the response…
     expect(res.headers["access-control-allow-origin"]).toBe(GOOD_ORIGIN);
     // …and the write landed in env=dev (the resolver's env threaded to the store).
+    expect(store.lastEnv).toBe("dev");
+    store.lastEnv = null;
+    const query = await app.inject({
+      method: "POST",
+      url: "/myapp/_api/data/shared/query",
+      headers: { authorization: "Bearer " + token, origin: GOOD_ORIGIN },
+      payload: { keys: ["item"] },
+    });
+    expect(query.statusCode).toBe(200);
     expect(store.lastEnv).toBe("dev");
     await app.close();
   });

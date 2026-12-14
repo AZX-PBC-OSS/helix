@@ -73,3 +73,5 @@ This directory records the significant architecture decisions for Helix (the AZX
 - [0055 — Production transport protection](0055-production-transport.md)
 
 - [0056 — Published app contracts](0056-published-app-contracts.md) (Accepted)
+
+- [0058 — Fetch shared documents in bounded batches](0058-bounded-shared-queries.md) (Accepted)

@@ -3,6 +3,8 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 import type { Span } from "@opentelemetry/api";
 import {
   isValidDataKey,
+  SharedQuerySchema,
+  SHARED_QUERY_LIMIT,
   type ApiErrorCode,
   type DataConflictDetails,
   type DataGetResponse,
@@ -30,6 +32,8 @@ import {
   ATTR_DATA_MATCH_COUNT,
   ATTR_DATA_VERB,
   ATTR_REASON,
+  ATTR_DATA_QUERY_MODE,
+  ATTR_DATA_RESPONSE_BYTES,
   ROUTE_DATA,
   SPAN_DATA,
   type DataListDenialReason,
@@ -216,8 +220,8 @@ type DispatchedDataVerb = (req: FastifyRequest, reply: FastifyReply, slug: strin
  * collection export, which is documented as materialising the whole CSV
  * (`TODO.md`) — it is still in-handler, so it is still measured correctly.
  *
- * **No `url.path` here, deliberately** (ADR-0042 review finding 1): five of the
- * eight data routes carry an app-chosen KEY as the path's last segment, and
+ * **No `url.path` here, deliberately** (ADR-0042 review finding 1): several
+ * data routes carry an app-chosen KEY as the path's last segment, and
  * prefix grants exist precisely so those keys are invented at runtime — an
  * unbounded, attacker-choosable attribute value on a span is app data in a
  * retained backend. `http.route` (`/_api/data/*`) plus `helix.data.verb`
@@ -250,15 +254,15 @@ function withDataSpans<T extends Record<string, DataVerbHandler>>(
 export function makeDataHandlers(rt: DataGatewayRuntime) {
   /**
    * Shared preamble for every data verb. Returns the resolved entry + caller, or
-   * null after having already responded. `mutation` adds the Origin/CSRF check
-   * (state-changing requests only — same-origin GETs may legitimately omit
+   * null after having already responded. `requireOrigin` adds the Origin/CSRF check
+   * (writes and JSON query POSTs — same-origin GETs may legitimately omit
    * Origin, and a cross-origin read can't be read back without CORS anyway).
    */
   async function preamble(
     req: FastifyRequest,
     reply: FastifyReply,
     slug: string,
-    opts: { mutation: boolean },
+    opts: { requireOrigin: boolean },
   ): Promise<{ entry: RegistryEntry; caller: Caller } | null> {
     const entry = resolveServingEntry(rt.registry, slug, reply);
     if (!entry) return null;
@@ -275,7 +279,7 @@ export function makeDataHandlers(rt: DataGatewayRuntime) {
       return null;
     }
 
-    if (opts.mutation && !rt.checkOrigin(req, entry)) {
+    if (opts.requireOrigin && !rt.checkOrigin(req, entry)) {
       sendApiError(reply, 403, "forbidden", "Origin not allowed");
       return null;
     }
@@ -377,7 +381,7 @@ export function makeDataHandlers(rt: DataGatewayRuntime) {
 
   return withDataSpans({
     async putUser(req: FastifyRequest, reply: FastifyReply, slug: string): Promise<void> {
-      const ctx = await preamble(req, reply, slug, { mutation: true });
+      const ctx = await preamble(req, reply, slug, { requireOrigin: true });
       if (!ctx) return;
       const identity = requireUser(reply, ctx.entry, ctx.caller);
       if (identity === null) return;
@@ -447,7 +451,7 @@ export function makeDataHandlers(rt: DataGatewayRuntime) {
     },
 
     async getUser(req: FastifyRequest, reply: FastifyReply, slug: string): Promise<void> {
-      const ctx = await preamble(req, reply, slug, { mutation: false });
+      const ctx = await preamble(req, reply, slug, { requireOrigin: false });
       if (!ctx) return;
       const identity = requireUser(reply, ctx.entry, ctx.caller);
       if (identity === null) return;
@@ -480,7 +484,7 @@ export function makeDataHandlers(rt: DataGatewayRuntime) {
     },
 
     async deleteUser(req: FastifyRequest, reply: FastifyReply, slug: string): Promise<void> {
-      const ctx = await preamble(req, reply, slug, { mutation: true });
+      const ctx = await preamble(req, reply, slug, { requireOrigin: true });
       if (!ctx) return;
       const identity = requireUser(reply, ctx.entry, ctx.caller);
       if (identity === null) return;
@@ -510,7 +514,7 @@ export function makeDataHandlers(rt: DataGatewayRuntime) {
     },
 
     async listUser(req: FastifyRequest, reply: FastifyReply, slug: string): Promise<void> {
-      const ctx = await preamble(req, reply, slug, { mutation: false });
+      const ctx = await preamble(req, reply, slug, { requireOrigin: false });
       if (!ctx) return;
       const identity = requireUser(reply, ctx.entry, ctx.caller);
       if (identity === null) return;
@@ -536,7 +540,7 @@ export function makeDataHandlers(rt: DataGatewayRuntime) {
      * read counterpart — that absence is the security property.
      */
     async postCollection(req: FastifyRequest, reply: FastifyReply, slug: string): Promise<void> {
-      const ctx = await preamble(req, reply, slug, { mutation: true });
+      const ctx = await preamble(req, reply, slug, { requireOrigin: true });
       if (!ctx) return;
       const name = nameParam(req);
       if (!name) {
@@ -591,7 +595,7 @@ export function makeDataHandlers(rt: DataGatewayRuntime) {
      * `sharedReadPrefixes` prefix.
      */
     async getShared(req: FastifyRequest, reply: FastifyReply, slug: string): Promise<void> {
-      const ctx = await preamble(req, reply, slug, { mutation: false });
+      const ctx = await preamble(req, reply, slug, { requireOrigin: false });
       if (!ctx) return;
       const identity = meterIdentity(ctx.caller);
       const key = keyParam(req);
@@ -635,7 +639,7 @@ export function makeDataHandlers(rt: DataGatewayRuntime) {
      * or charged (decision 7).
      */
     async putShared(req: FastifyRequest, reply: FastifyReply, slug: string): Promise<void> {
-      const ctx = await preamble(req, reply, slug, { mutation: true });
+      const ctx = await preamble(req, reply, slug, { requireOrigin: true });
       if (!ctx) return;
       const identity = meterIdentity(ctx.caller);
       const key = keyParam(req);
@@ -711,6 +715,51 @@ export function makeDataHandlers(rt: DataGatewayRuntime) {
       }
     },
 
+    async queryShared(req: FastifyRequest, reply: FastifyReply, slug: string, span: Span) {
+      const ctx = await preamble(req, reply, slug, { requireOrigin: true });
+      if (!ctx) return;
+      const parsed = SharedQuerySchema.safeParse(req.body);
+      if (!parsed.success)
+        return sendApiError(reply, 400, "validation_failed", "Invalid shared query");
+      const q = parsed.data;
+      const { entry, caller } = ctx;
+      const identity = meterIdentity(caller);
+      const grants = entry.data!;
+      span.setAttribute(ATTR_DATA_QUERY_MODE, "keys" in q ? "keys" : "prefix");
+      const allowed =
+        "keys" in q
+          ? q.keys.every((key) =>
+              sharedKeyAllowed(grants.sharedRead, grants.sharedReadPrefixes, key),
+            )
+          : grants.sharedReadPrefixes.some((p) => q.prefix.startsWith(p));
+      if (!allowed) {
+        span.setAttribute(
+          ATTR_REASON,
+          "keys" in q ? "key_not_granted" : LIST_DENY_PREFIX_NOT_GRANTED,
+        );
+        meter(entry.appId, identity, "shared.query", "forbidden", caller.env);
+        return sendApiError(reply, 403, "forbidden", "Shared read not granted");
+      }
+      const after = "cursor" in q && q.cursor ? decodeListCursor(q.cursor) : null;
+      if ("cursor" in q && !validKey(after))
+        return sendApiError(reply, 400, "validation_failed", "Invalid cursor");
+      try {
+        const page = await rt.store!.queryShared(
+          entry.appId,
+          "keys" in q ? q : { prefix: q.prefix, after, limit: q.limit ?? SHARED_QUERY_LIMIT },
+          caller.env,
+        );
+        const payload = JSON.stringify(page);
+        span.setAttribute(ATTR_DATA_MATCH_COUNT, page.rows.length);
+        span.setAttribute(ATTR_DATA_RESPONSE_BYTES, Buffer.byteLength(payload));
+        meter(entry.appId, identity, "shared.query", "ok", caller.env);
+        await reply.header("cache-control", "no-store").type("application/json").send(payload);
+      } catch {
+        meter(entry.appId, identity, "shared.query", "error", caller.env);
+        req.log.warn("app-data shared query failed");
+        sendApiError(reply, 502, "internal", "Shared query failed");
+      }
+    },
     /**
      * `GET /_api/data/shared?prefix=<p>` (ADR-0042 decision 3) — list the
      * shared keys under a prefix, with versions, never values.
@@ -736,7 +785,7 @@ export function makeDataHandlers(rt: DataGatewayRuntime) {
       slug: string,
       span: Span,
     ): Promise<void> {
-      const ctx = await preamble(req, reply, slug, { mutation: false });
+      const ctx = await preamble(req, reply, slug, { requireOrigin: false });
       if (!ctx) return;
       const identity = meterIdentity(ctx.caller);
       const query = req.query as { prefix?: unknown; cursor?: unknown };

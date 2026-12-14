@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { vi, afterEach, describe, expect, it } from "vitest";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import { buildApp } from "../app.js";
 import { encodeListCursor } from "./data.js";
@@ -967,4 +967,79 @@ describe("adversarial: no collection read verb exists on the edge", () => {
       expect([404, 405]).toContain(res.statusCode);
     }
   });
+});
+
+it("queries shared values by grant, preserving order, versions and nulls", async () => {
+  const edge = buildDataEdge({
+    visibilityMode: "public",
+    data: { sharedReadPrefixes: ["item:"], sharedRead: ["query"] },
+  });
+  const lookup = vi.spyOn(edge.store, "queryShared");
+  const post = (payload: unknown, origin: string | null = ORIGIN) =>
+    req(edge, "POST", "/_api/data/shared/query", { payload, origin });
+  try {
+    for (const [key, value] of [
+      ["item:b", null],
+      ["item:a", false],
+      ["query", 1],
+    ] as const) {
+      await edge.store.putShared(APP_ID, key, value, "prod", { kind: "ifNoneMatch" });
+    }
+    for (const body of [
+      {},
+      { keys: [] },
+      { keys: ["a", "a"] },
+      { keys: ["item:a"], prefix: "item:" },
+      { prefix: "item:", limit: 101 },
+      { prefix: "item:", cursor: "!" },
+      { keys: Array.from({ length: 101 }, (_, i) => "item:" + i) },
+    ])
+      expect((await post(body)).statusCode).toBe(400);
+    expect((await post({ prefix: "query" })).statusCode).toBe(403);
+    expect((await post({ prefix: "item:" }, null)).statusCode).toBe(403);
+    expect((await post({ keys: ["item:a", "secret"] })).statusCode).toBe(403);
+    expect(lookup).not.toHaveBeenCalled();
+    const batch = await post({ keys: ["query", "item:missing", "item:b", "item:a"] });
+    expect(batch.headers["cache-control"]).toBe("no-store");
+    expect(batch.json()).toMatchObject({
+      rows: [
+        { key: "query", value: 1 },
+        { key: "item:b", value: null },
+        { key: "item:a", value: false, version: "1" },
+      ],
+    });
+    const first = (await post({ prefix: "item:", limit: 1 })).json();
+    expect(first.rows).toMatchObject([{ key: "item:a" }]);
+    expect(first.nextCursor).toBe(encodeListCursor("item:a"));
+    const last = (await post({ prefix: "item:", limit: 1, cursor: first.nextCursor })).json();
+    expect(last.rows).toMatchObject([{ key: "item:b" }]);
+    expect(last.nextCursor).toBeUndefined();
+    expect((await req(edge, "GET", "/_api/data/shared/query")).json()).toEqual({
+      key: "query",
+      value: 1,
+    });
+  } finally {
+    await edge.app.close();
+  }
+});
+
+it("accepts 100 keys and defaults to 100 rows per prefix page", async () => {
+  const edge = buildDataEdge({ visibilityMode: "public", data: { sharedReadPrefixes: ["item:"] } });
+  try {
+    const keys = Array.from({ length: 101 }, (_, i) => "item:" + String(i).padStart(3, "0"));
+    for (const key of keys)
+      await edge.store.putShared(APP_ID, key, key, "prod", { kind: "ifNoneMatch" });
+    const query = async (payload: unknown) =>
+      (await req(edge, "POST", "/_api/data/shared/query", { payload })).json();
+    const batch = await query({ keys: keys.slice(0, 100) });
+    expect(batch.rows).toHaveLength(100);
+    const page = await query({ prefix: "item:" });
+    expect(page.rows).toEqual(batch.rows);
+    expect(page.nextCursor).toBe(encodeListCursor(keys[99]!));
+    expect((await query({ prefix: "item:", cursor: page.nextCursor })).rows).toMatchObject([
+      { key: keys[100] },
+    ]);
+  } finally {
+    await edge.app.close();
+  }
 });

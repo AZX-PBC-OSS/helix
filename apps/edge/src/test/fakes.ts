@@ -390,6 +390,21 @@ export class FakeAppDataStore implements AppDataStore {
     return row ? { value: row.value, version: String(row.version) } : null;
   }
 
+  async queryShared(appId: string, q: import("../gateway/data.js").SharedSelection) {
+    const keys =
+      "keys" in q
+        ? q.keys
+        : (await this.listShared(appId, q.prefix, q.after)).keys.map((row) => row.key);
+    const page = "keys" in q ? keys : keys.slice(0, q.limit);
+    const rows = page.flatMap((key) => {
+      const row = this.rows.get(this.#sharedKey(appId, key));
+      return row ? [{ ...row, key, version: String(row.version) }] : [];
+    });
+    return keys.length > page.length
+      ? { rows, nextCursor: encodeListCursor(page.at(-1)!) }
+      : { rows };
+  }
+
   /**
    * Mirrors `PgAppDataStore.listShared` (ADR-0042): prefix filter, keyset
    * cursor, cap+1 lookahead. Sort and cursor predicate both compare the UTF-8
