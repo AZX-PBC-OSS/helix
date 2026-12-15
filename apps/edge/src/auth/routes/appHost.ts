@@ -1,3 +1,4 @@
+import type { makeAssetLookup } from "../assetSessions.js";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { MeResponseSchema } from "@azx-pbc/shared";
 import type { AuthConfig, EdgeConfig } from "../../config.js";
@@ -120,6 +121,7 @@ export function resolveServingEntry(
 }
 
 export interface AppApiRuntime {
+  assetSessions: ReturnType<typeof makeAssetLookup>;
   config: EdgeConfig;
   registry: RegistryReader;
   sessions: SessionStore;
@@ -156,8 +158,8 @@ export function makeMeHandler(rt: AppApiRuntime) {
 
 /**
  * `POST /_auth/logout`: Origin-checked (belt — SameSite=Lax already blocks
- * cross-site POST cookies — and braces), deletes the server-side row so
- * revocation is immediate, clears the cookie.
+ * cross-site POST cookies — and braces), deletes the server-side row and the local
+ * asset cache entry, then clears the cookie.
  */
 export function makeLogoutHandler(rt: AppApiRuntime) {
   return async function handleLogout(
@@ -175,7 +177,9 @@ export function makeLogoutHandler(rt: AppApiRuntime) {
 
     const token = parseCookieHeader(req.headers.cookie).get(SESSION_COOKIE);
     if (token) {
-      await rt.sessions.delete(hashSessionToken(token), entry.appId);
+      const hash = hashSessionToken(token);
+      await rt.sessions.delete(hash, entry.appId);
+      rt.assetSessions.invalidate(hash, entry.appId);
     }
     await reply
       .header("set-cookie", clearSessionCookie())

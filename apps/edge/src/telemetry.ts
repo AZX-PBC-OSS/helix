@@ -25,6 +25,7 @@ import {
   INSTR_JOBS_SUBMISSIONS,
   INSTR_REGISTRY_LOAD_FAILURES,
   INSTR_REGISTRY_STALE_FOR_MS,
+  INSTR_ASSET_SESSIONS,
   INSTR_SESSION_GATE_DENIED,
   INSTR_TRUST_PROXY_UNRESOLVED,
 } from "@azx-pbc/shared/telemetry";
@@ -67,6 +68,8 @@ export interface EdgeInstruments {
    * attached by whoever holds the freshness reader.
    */
   registryStaleForMs: ObservableGauge;
+  /** `outcome` ∈ document | miss | joined | hit. */
+  assetSessions: Counter;
   /** `reason` ∈ `SESSION_DENIAL_REASONS`. */
   sessionGateDenied: Counter;
   /**
@@ -171,6 +174,9 @@ export function instruments(): EdgeInstruments {
     registryStaleForMs: meter.createObservableGauge(INSTR_REGISTRY_STALE_FOR_MS, {
       description: "Age of the served registry projection. Absent until the first load succeeds.",
       unit: "ms",
+    }),
+    assetSessions: meter.createCounter(INSTR_ASSET_SESSIONS, {
+      description: "Session lookups for app documents and static assets by cache outcome.",
     }),
     sessionGateDenied: meter.createCounter(INSTR_SESSION_GATE_DENIED, {
       description: "App-host session-gate denials by reason.",

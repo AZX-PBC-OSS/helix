@@ -21,7 +21,7 @@ The gate follows architecture §4.2 and Appendix A:
    gateway fetches receive `401 refresh_required`. Passive assets can still load
    until hard expiry. Refresh captures current group membership.
 5. Origin-checked `POST /_auth/logout` deletes the session. Admin revocation
-   deletes all sessions for a user and takes effect on the next lookup.
+   deletes all sessions for a user and takes effect on the next lookup. Passive assets can reuse a lookup for up to five seconds.
 
 `GET /_api/me` returns `{user: {id, displayName, email}}`. The id is the canonical
 principal claim (Entra oid by default, ADR-0048); email is nullable. Group

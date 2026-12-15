@@ -4,7 +4,7 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 import { publicOrigin, type EdgeConfig } from "../config.js";
 import type { BlobGetOptions, BlobReader, BlobGetResult } from "../blob/client.js";
 import type { RegistryEntry, RegistryReader } from "../registry/projection.js";
-import type { SessionGate } from "../auth/gate.js";
+import { isNavigation, type SessionGate } from "../auth/gate.js";
 import { visibilityModeAllowed } from "../auth/validate.js";
 import { sendForbidden, sendGone, sendNotFound, sendUnavailable } from "../errors.js";
 import { normalizeRequestPath } from "./paths.js";
@@ -85,6 +85,16 @@ export function makeAssetHandler(deps: AssetHandlerDeps) {
       return;
     }
 
+    const path = normalizeRequestPath(req.raw.url ?? "/");
+    const passive =
+      !isNavigation(req) &&
+      !/text\/html/i.test(req.headers.accept ?? "") &&
+      !/^(document|frame|iframe|object|embed|fencedframe)$/.test(
+        firstHeader(req.headers["sec-fetch-dest"]) ?? "",
+      ) &&
+      /\.(?:m?js|css|map|wasm|png|jpe?g|gif|ico|webp|avif|woff2?|ttf|otf|mp[34]|webm|wav|ogg)$/i.test(
+        path ?? "",
+      );
     // The session gate (architecture §4.2). The dev bypass narrows its M2
     // meaning to "skip the gate" — serving still requires the registry entry
     // above, and loadConfig refuses the flag in production. `public` apps
@@ -98,11 +108,10 @@ export function makeAssetHandler(deps: AssetHandlerDeps) {
         );
         return;
       }
-      const session = await gate(req, reply, entry);
+      const session = await gate(req, reply, entry, passive ? "asset" : "document");
       if (!session) return; // the gate already responded (302/401)
     }
 
-    const path = normalizeRequestPath(req.raw.url ?? "/");
     if (path === null) {
       sendNotFound(reply);
       return;
@@ -197,6 +206,24 @@ export function makeAssetHandler(deps: AssetHandlerDeps) {
     const hasBody = result.kind === "found" || result.kind === "partial";
     const contentType = result.kind === "not-modified" ? undefined : result.contentType;
     const isHtml = (contentType ?? "").startsWith("text/html");
+    // A misleading filename must never authorize a document body from cache.
+    if (
+      passive &&
+      /^(?:text\/(?:html|xml)|application\/(?:xhtml\+xml|xml)|image\/svg\+xml)\s*(?:;|$)/i.test(
+        contentType ?? "",
+      ) &&
+      gate &&
+      !config.allowUnauthenticated &&
+      entry.visibilityMode !== "public"
+    ) {
+      let authorized = false;
+      try {
+        authorized = !!(await gate(req, reply, entry, "document"));
+        if (!authorized) return;
+      } finally {
+        if (!authorized && "body" in result) result.body.destroy();
+      }
+    }
     // HTML revalidates every time so pointer flips are immediately visible;
     // other assets may be 5 minutes stale (`private`: app content becomes
     // authenticated in M3 and must never land in shared caches).

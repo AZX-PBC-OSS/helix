@@ -389,6 +389,7 @@ looked up:
 | `helix.egress.retirements` | counter | `outcome`, `env` (the retirement ledger's consumption: `retired` / `failed` / `claimed_lost`. `failed` is the alertable word — it also fires the fixed `egress.connection_retire_failed` warn event, and the entry is restored and retried on a later pass within the 15-minute recovery bound. `claimed_lost` is the sweep losing a claim race to a writer (a reconnect's swap, a newer mark) — the conditional re-check working, never a fault; see ADR-0031 amendment item 12 for why the claim must be CAS) |
 | `helix.providers.reconciles` | counter | `outcome` |
 | `helix.providers.listen_status` | observable gauge | — |
+| `helix.session.asset_lookup` | counter | `outcome` (document and miss query Postgres, joined shares a pending query, hit reuses a result) |
 | `helix.session.gate_denied` | counter | `reason` |
 | `helix.edge.event_loop.delay_max_ms` | observable gauge | — |
 | `helix.edge.heap_used_bytes` | observable gauge | — |

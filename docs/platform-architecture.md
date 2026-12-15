@@ -172,7 +172,7 @@ so additional controls are required:
 
 Silent OIDC refresh checks current group membership and account status. Removal
 therefore takes effect within the session lifetime. Admin session revocation
-deletes a user's sessions and takes effect on the next request. Password forms
+deletes a user's sessions and takes effect on the next navigation or API request. Passive assets may reuse a session lookup for up to five seconds. Password forms
 are platform-rendered and visually distinct from Entra sign-in.
 
 Apps can call `/_api/me` for the current user's display information. The gateway
@@ -449,7 +449,7 @@ This is the most security-sensitive code path in the platform: every guarantee d
 
 ### A.4 The session
 
-After redemption, the proxy holds a server-side session record (user object ID, display name, group snapshot, app ID, expiry) keyed by an opaque ID in the `__Host-session` cookie. Server-side rather than a self-contained JWT so that revocation is real — killing a session or disabling an app takes effect on the next request, with no signed blob remaining valid until expiry. The cookie is `HttpOnly` (app JS can never read it), `Secure`, and `SameSite=Lax`.
+After redemption, the proxy holds a server-side session record (user object ID, display name, group snapshot, app ID, expiry) keyed by an opaque ID in the `__Host-session` cookie. Navigations and API calls check the server-side session on every request. Passive assets may reuse a lookup for up to five seconds, bounded by session expiry. App status is checked on every request. The cookie is `HttpOnly` (app JS can never read it), `Secure`, and `SameSite=Lax`.
 
 ### A.5 Authorization and refresh
 
