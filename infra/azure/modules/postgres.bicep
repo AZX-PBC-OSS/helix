@@ -50,6 +50,10 @@ param postgresVersion string = '18'
 @description('Storage size in GB.')
 param storageSizeGB int = 32
 
+@description('max_connections. 0 = leave it unmanaged (the server keeps whatever value it has). Set it explicitly when the SKU changes: Azure derives the default from memory at creation (B1ms 50, B2s 429, D2ds_v5 859), but a later SKU change updates only defaultValue, not the live value, so a scaled-up server keeps its old limit (measured 2026-12-15, B1ms -> B2s stayed at 50). Static: takes effect at the next server restart.')
+@minValue(0)
+param maxConnections int = 0
+
 resource server 'Microsoft.DBforPostgreSQL/flexibleServers@2025-08-01' = {
   name: serverName
   location: location
@@ -131,4 +135,15 @@ resource minimumTls 'Microsoft.DBforPostgreSQL/flexibleServers/configurations@20
     source: 'user-override'
   }
   dependsOn: [secureTransport]
+}
+// Last in the chain: configuration writes race the server PUT and each other
+// (ServerIsBusy) unless serialized.
+resource maxConnectionsConfig 'Microsoft.DBforPostgreSQL/flexibleServers/configurations@2025-08-01' = if (maxConnections > 0) {
+  parent: server
+  name: 'max_connections'
+  properties: {
+    value: string(maxConnections)
+    source: 'user-override'
+  }
+  dependsOn: [minimumTls]
 }

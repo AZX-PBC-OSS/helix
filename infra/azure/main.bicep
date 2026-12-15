@@ -54,6 +54,10 @@ param postgresSkuTier string = 'GeneralPurpose'
 @description('Postgres storage size in GB.')
 param postgresStorageSizeGB int = 32
 
+@description('Postgres max_connections. 0 (default) = leave unmanaged. Set it whenever postgresSkuName changes on an existing server: a scale-up does not raise the live value, only its default (see modules/postgres.bicep). Requires a server restart to take effect.')
+@minValue(0)
+param postgresMaxConnections int = 0
+
 @description('Public apps domain, e.g. azx.helix.azxlabs.io.')
 param appsDomain string = 'azx.helix.azxlabs.io'
 
@@ -649,6 +653,7 @@ module postgres 'modules/postgres.bicep' = {
 }
 
 // ---------------------------------------------------------------------------
+    maxConnections: postgresMaxConnections
 // Identities + RBAC
 // ---------------------------------------------------------------------------
 
