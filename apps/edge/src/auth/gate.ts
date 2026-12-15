@@ -6,14 +6,14 @@ import type { RegistryEntry } from "../registry/projection.js";
 import { ATTR_REASON, type SessionDenialReason } from "@azx-pbc/shared/telemetry";
 import { sendForbidden } from "../errors.js";
 import { instruments } from "../telemetry.js";
+import { makeAssetLookup } from "./assetSessions.js";
 import { SESSION_COOKIE, parseCookieHeader } from "./cookies.js";
 import { hashSessionToken, type Session, type SessionStore } from "./sessions.js";
 import { validateReturnPath, visibilityAllows, visibilityModeAllowed } from "./validate.js";
 
 /**
  * The per-request session gate on app hosts (architecture §4.2): every asset
- * and `/_api/*` call happens behind it. One indexed SELECT per request — no
- * cache, so revocation is real (Appendix A.4).
+ * and `/_api/*` call happens behind it. Only passive assets may reuse a lookup.
  */
 
 export interface SessionGateDeps {
@@ -27,6 +27,7 @@ export type SessionGate = (
   req: FastifyRequest,
   reply: FastifyReply,
   entry: RegistryEntry,
+  serving?: "document" | "asset",
 ) => Promise<Session | null>;
 
 /**
@@ -269,9 +270,15 @@ function countDenial(reason: SessionDenialReason): void {
 }
 
 export function makeSessionGate(deps: SessionGateDeps): SessionGate {
-  return async function requireSession(req, reply, entry): Promise<Session | null> {
+  const lookup = makeAssetLookup(deps.sessions);
+  return async function requireSession(req, reply, entry, serving): Promise<Session | null> {
     const token = parseCookieHeader(req.headers.cookie).get(SESSION_COOKIE);
-    const session = token ? await deps.sessions.lookup(hashSessionToken(token), entry.appId) : null;
+    const hash = token && hashSessionToken(token);
+    const session = !hash
+      ? null
+      : serving
+        ? await lookup(hash, entry.appId, serving)
+        : await deps.sessions.lookup(hash, entry.appId);
 
     if (!session) {
       countDenial("no_session");

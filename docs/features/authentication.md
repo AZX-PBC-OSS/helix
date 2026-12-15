@@ -50,8 +50,12 @@ confusion.
 
 ### The session gate (`apps/edge/src/auth/gate.ts`)
 
-One indexed `SELECT` per request — no cache, so revocation is immediate (Appendix A.4). Key
-behaviors:
+Navigations and APIs always read Postgres. A document lookup warms a per-replica
+cache keyed by app ID and session token hash. Passive scripts, styles, source maps,
+fonts and media can share a pending lookup or reuse a successful result for five
+seconds from lookup start, capped at session expiry. Hits never extend the window.
+The cache holds at most 4,096 entries, including pending reads. Errors and misses
+are discarded. Each request still checks current app visibility.
 
 - **Navigation vs. fetch.** `Sec-Fetch-Mode` is authoritative (Accept sniff as fallback). No
   session → a navigation **302s** to `/start`; a fetch gets **401** `{code: "unauthorized"}`.
@@ -82,8 +86,8 @@ behaviors:
   optional** — the key is always present, and it is `null` for shared-password `Guest` sessions
   and for issuers that send no addressable claim. Still no `groups`: an app that could read the
   group snapshot could reimplement the visibility check the edge already made for it.
-- **`POST /_auth/logout`** — Origin-checked, deletes the session row (immediate revocation,
-  no async GC), clears the cookie.
+- **`POST /_auth/logout`** — Origin-checked, deletes the session row and clears the cookie.
+  Passive assets can reuse a prior lookup for up to five seconds.
 
 ### Shared-password visibility (`password`)
 
@@ -230,12 +234,9 @@ The admin **Sessions** screen (`/admin/sessions` in the portal SPA; `apps/portal
 on the API side) lists every live app-user session and revokes them, **per user, across every app**
 — the v1 control-plane feature architecture §4.2 promised, closing ADR-0004's ISSUE-11 window.
 
-**The mechanism is the one the design already had.** Sessions are server-side precisely so
-revocation is real: the edge's gate consults `session_lookup` on every request with no cache
-(`gate.ts`), so `POST /api/v1/sessions/revoke` — one `DELETE FROM sessions WHERE "userOid" = …`
-— kills the session for the *next* request. Navigations 302 to sign-in, `/_api/*` fetches get
-401, and the browser's still-present cookie becomes a key to nothing. No edge change, no cookie
-blocklist, no "revoked" flag to project. The delete also takes the user's never-redeemed pending
+`POST /api/v1/sessions/revoke` deletes the user's session rows. The next navigation
+redirects to sign-in and the next API request receives 401. Passive assets can
+continue for up to five seconds after revocation. The delete also takes the user's never-redeemed pending
 row (a login in flight) as collateral of the same kill.
 
 What it closes, and what it doesn't:

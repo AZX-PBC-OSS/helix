@@ -29,6 +29,7 @@ export const INSTR_REGISTRY_LOAD_FAILURES = "helix.registry.load_failures";
 export const INSTR_GATEWAY_CALLS = "helix.gateway.calls";
 export const INSTR_GATEWAY_DURATION = "helix.gateway.duration";
 export const INSTR_EGRESS_PROXY_DURATION = "helix.egress.proxy.duration";
+export const INSTR_ASSET_SESSIONS = "helix.session.asset_lookup";
 export const INSTR_SESSION_GATE_DENIED = "helix.session.gate_denied";
 export const INSTR_EDGE_LOOP_DELAY_MAX_MS = "helix.edge.event_loop.delay_max_ms";
 export const INSTR_EDGE_HEAP_USED_BYTES = "helix.edge.heap_used_bytes";

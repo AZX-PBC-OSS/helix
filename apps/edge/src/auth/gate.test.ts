@@ -1,5 +1,8 @@
+import { startRecordingTelemetry } from "@azx-pbc/telemetry/testing";
+import { ATTR_OUTCOME, INSTR_ASSET_SESSIONS } from "@azx-pbc/shared/telemetry";
+import { makeAssetLookup } from "./assetSessions.js";
 import { randomUUID } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import { buildApp } from "../app.js";
 import { SESSION_COOKIE } from "./cookies.js";
@@ -474,5 +477,79 @@ describe("the dev bypass and the unconfigured edge", () => {
     const res = await app.inject({ url: "/", headers: HOST });
     expect(res.statusCode).toBe(503);
     await app.close();
+  });
+});
+
+describe("passive asset sessions", () => {
+  it("shares one cold lookup across 50 requests, isolates apps and retries errors and misses", async () => {
+    const sessions = new FakeSessionStore();
+    const hash = hashSessionToken(await seedSession(sessions));
+    const read = vi.spyOn(sessions, "lookup");
+    const lookup = makeAssetLookup(sessions);
+    const recording = startRecordingTelemetry();
+    try {
+      const burst = await Promise.all(
+        Array.from({ length: 50 }, () => lookup(hash, APP_ID, "asset")),
+      );
+      expect(burst.every(Boolean)).toBe(true);
+      expect(await lookup(hash, APP_ID, "asset")).toBeTruthy();
+      expect(read).toHaveBeenCalledTimes(1);
+      const points = (await recording.metrics()).filter((p) => p.name === INSTR_ASSET_SESSIONS);
+      expect(Object.fromEntries(points.map((p) => [p.attributes[ATTR_OUTCOME], p.value]))).toEqual({
+        miss: 1,
+        joined: 49,
+        hit: 1,
+      });
+      expect(await lookup(hash, "other", "asset")).toBeNull();
+      expect(await lookup(hash, "other", "asset")).toBeNull();
+      read.mockRejectedValueOnce(new Error("unavailable"));
+      await expect(lookup("other", APP_ID, "asset")).rejects.toThrow("unavailable");
+      expect(await lookup("other", APP_ID, "asset")).toBeNull();
+      expect(read).toHaveBeenCalledTimes(5);
+    } finally {
+      await recording.restore();
+    }
+  });
+
+  it.each([5000, 1000])("bounds reuse by TTL and hard expiry (%i ms)", async (limit) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { app, sessions } = buildGatedEdge();
+      const token = await seedSession(sessions, { expiresInMs: limit === 5000 ? 60000 : limit });
+      const headers = { ...HOST, ...sessionHeader(token) };
+      const read = vi.spyOn(sessions, "lookup");
+      expect((await app.inject({ url: "/", headers })).statusCode).toBe(200);
+      await sessions.delete(hashSessionToken(token), APP_ID);
+      vi.advanceTimersByTime(limit - 1);
+      expect((await app.inject({ url: "/app.js", headers })).statusCode).toBe(200);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect((await app.inject({ url: "/_api/me", headers })).statusCode).toBe(401);
+      vi.advanceTimersByTime(1);
+      expect((await app.inject({ url: "/app.js", headers })).statusCode).toBe(401);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["navigation", "fallback", "disguised HTML"])("checks revocation on %s", async (kind) => {
+    const { app, sessions, blob } = buildGatedEdge();
+    const token = await seedSession(sessions);
+    const headers = { ...HOST, ...sessionHeader(token) };
+    await app.inject({ url: "/", headers });
+    await sessions.delete(hashSessionToken(token), APP_ID);
+    if (kind === "disguised HTML")
+      blob.set(PREFIX + "fake.js", { body: "secret", contentType: "text/html" });
+    const res = await app.inject({
+      url: kind === "navigation" ? "/app.js" : "/fake.js",
+      headers: {
+        ...headers,
+        ...(kind === "navigation"
+          ? NAVIGATE
+          : kind === "fallback"
+            ? { ...FETCH, accept: "text/html" }
+            : FETCH),
+      },
+    });
+    expect(res.statusCode).toBe(kind === "navigation" ? 302 : 401);
   });
 });
