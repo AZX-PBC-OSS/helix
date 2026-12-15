@@ -424,8 +424,11 @@ describe("POST /_auth/logout", () => {
   it("deletes the session and clears the cookie for a same-origin POST", async () => {
     const edge = buildGatedEdge();
     const token = await seedSession(edge.sessions);
+    const request = { url: "/app.js", headers: { ...HOST, ...sessionHeader(token) } };
+    expect((await edge.app.inject(request)).statusCode).toBe(200);
     const res = await logoutInject(edge, token, "https://demo.local.helix.azxlabs.io:8080");
     expect(res.statusCode).toBe(204);
+    expect((await edge.app.inject(request)).statusCode).toBe(401);
     expect(String(res.headers["set-cookie"])).toContain(`${SESSION_COOKIE}=;`);
     expect(await edge.sessions.lookup(hashSessionToken(token), APP_ID)).toBeNull();
   });
@@ -485,7 +488,7 @@ describe("passive asset sessions", () => {
     const sessions = new FakeSessionStore();
     const hash = hashSessionToken(await seedSession(sessions));
     const read = vi.spyOn(sessions, "lookup");
-    const lookup = makeAssetLookup(sessions);
+    const { lookup } = makeAssetLookup(sessions);
     const recording = startRecordingTelemetry();
     try {
       const burst = await Promise.all(
@@ -530,6 +533,34 @@ describe("passive asset sessions", () => {
       vi.useRealTimers();
     }
   });
+
+  it.each(["object", "embed", "fencedframe"])(
+    "checks revocation for %s destinations",
+    async (dest) => {
+      const { app, sessions } = buildGatedEdge();
+      const token = await seedSession(sessions);
+      const headers = { ...HOST, ...sessionHeader(token) };
+      await app.inject({ url: "/", headers });
+      await sessions.delete(hashSessionToken(token), APP_ID);
+      expect(
+        (await app.inject({ url: "/app.js", headers: { ...headers, "sec-fetch-dest": dest } }))
+          .statusCode,
+      ).toBe(401);
+    },
+  );
+
+  it.each(["application/xhtml+xml", "image/svg+xml", "application/xml", "text/xml; charset=UTF-8"])(
+    "rechecks disguised %s documents",
+    async (contentType) => {
+      const { app, sessions, blob } = buildGatedEdge();
+      const token = await seedSession(sessions);
+      const headers = { ...HOST, ...sessionHeader(token) };
+      await app.inject({ url: "/", headers });
+      await sessions.delete(hashSessionToken(token), APP_ID);
+      blob.set(PREFIX + "fake.js", { body: "secret", contentType });
+      expect((await app.inject({ url: "/fake.js", headers })).statusCode).toBe(401);
+    },
+  );
 
   it.each(["navigation", "fallback", "disguised HTML"])("checks revocation on %s", async (kind) => {
     const { app, sessions, blob } = buildGatedEdge();

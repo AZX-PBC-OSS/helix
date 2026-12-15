@@ -68,8 +68,9 @@ export interface EdgeInstruments {
    * attached by whoever holds the freshness reader.
    */
   registryStaleForMs: ObservableGauge;
-  /** `reason` ∈ `SESSION_DENIAL_REASONS`. */
+  /** `outcome` ∈ document | miss | joined | hit. */
   assetSessions: Counter;
+  /** `reason` ∈ `SESSION_DENIAL_REASONS`. */
   sessionGateDenied: Counter;
   /**
    * Observable, like {@link registryStaleForMs}: 1 while the trust-proxy
@@ -174,7 +175,9 @@ export function instruments(): EdgeInstruments {
       description: "Age of the served registry projection. Absent until the first load succeeds.",
       unit: "ms",
     }),
-    assetSessions: meter.createCounter(INSTR_ASSET_SESSIONS),
+    assetSessions: meter.createCounter(INSTR_ASSET_SESSIONS, {
+      description: "Session lookups for app documents and static assets by cache outcome.",
+    }),
     sessionGateDenied: meter.createCounter(INSTR_SESSION_GATE_DENIED, {
       description: "App-host session-gate denials by reason.",
     }),

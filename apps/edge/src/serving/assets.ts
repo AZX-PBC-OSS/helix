@@ -89,8 +89,10 @@ export function makeAssetHandler(deps: AssetHandlerDeps) {
     const passive =
       !isNavigation(req) &&
       !/text\/html/i.test(req.headers.accept ?? "") &&
-      !/^(document|frame|iframe)$/.test(firstHeader(req.headers["sec-fetch-dest"]) ?? "") &&
-      /\.(?:m?js|css|map|wasm|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|otf|mp[34]|webm|wav|ogg)$/i.test(
+      !/^(document|frame|iframe|object|embed|fencedframe)$/.test(
+        firstHeader(req.headers["sec-fetch-dest"]) ?? "",
+      ) &&
+      /\.(?:m?js|css|map|wasm|png|jpe?g|gif|ico|webp|avif|woff2?|ttf|otf|mp[34]|webm|wav|ogg)$/i.test(
         path ?? "",
       );
     // The session gate (architecture §4.2). The dev bypass narrows its M2
@@ -204,10 +206,12 @@ export function makeAssetHandler(deps: AssetHandlerDeps) {
     const hasBody = result.kind === "found" || result.kind === "partial";
     const contentType = result.kind === "not-modified" ? undefined : result.contentType;
     const isHtml = (contentType ?? "").startsWith("text/html");
-    // A misleading filename must never authorize an HTML body from cache.
+    // A misleading filename must never authorize a document body from cache.
     if (
       passive &&
-      /^text\/html/i.test(contentType ?? "") &&
+      /^(?:text\/(?:html|xml)|application\/(?:xhtml\+xml|xml)|image\/svg\+xml)\s*(?:;|$)/i.test(
+        contentType ?? "",
+      ) &&
       gate &&
       !config.allowUnauthenticated &&
       entry.visibilityMode !== "public"

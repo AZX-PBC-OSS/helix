@@ -21,6 +21,7 @@ import { sendAboutPage } from "./serving/aboutPage.js";
 import { normalizeRequestPath } from "./serving/paths.js";
 import { deriveAuthKeys, deriveVisitorKey } from "./auth/secrets.js";
 import type { OidcClient } from "./auth/oidc.js";
+import { makeAssetLookup } from "./auth/assetSessions.js";
 import type { SessionStore } from "./auth/sessions.js";
 import { makeCallbackHandler, makeStartHandler } from "./auth/routes/authHost.js";
 import {
@@ -266,12 +267,11 @@ export function buildApp(deps: EdgeDeps): FastifyInstance {
           keys: deriveAuthKeys(config.auth.secret),
           registry: deps.registry,
           sessions: deps.sessions,
+          assetSessions: makeAssetLookup(deps.sessions),
           oidc: deps.oidc,
         }
       : null;
-  const gate = authRuntime
-    ? makeSessionGate({ config, auth: authRuntime.auth, sessions: authRuntime.sessions })
-    : null;
+  const gate = authRuntime ? makeSessionGate(authRuntime) : null;
   // The gateway keys identity off a Caller (authenticated session, or anon for
   // `public` apps — app-data design §6). The resolver wraps the gate with the
   // public-app short-circuit; asset serving keeps its own public bypass.
@@ -326,7 +326,13 @@ export function buildApp(deps: EdgeDeps): FastifyInstance {
   const handleAuthComplete = authRuntime ? makeAuthCompleteHandler(authRuntime) : null;
   const appApiRuntime =
     authRuntime && gate
-      ? { config, registry: deps.registry, sessions: authRuntime.sessions, gate }
+      ? {
+          config,
+          registry: deps.registry,
+          sessions: authRuntime.sessions,
+          assetSessions: authRuntime.assetSessions,
+          gate,
+        }
       : null;
   const handleMe = appApiRuntime ? makeMeHandler(appApiRuntime) : null;
   const handleLogout = appApiRuntime ? makeLogoutHandler(appApiRuntime) : null;

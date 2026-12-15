@@ -13,9 +13,10 @@ interface Entry {
 const MAX_ENTRIES = 4096;
 
 export function makeAssetLookup(store: SessionStore) {
+  const cacheKey = (hash: string, appId: string) => appId + ":" + hash;
   const entries = new Map<string, Entry>();
-  return async (hash: string, appId: string, mode: "document" | "asset") => {
-    const key = appId + ":" + hash;
+  const lookup = async (hash: string, appId: string, mode: "document" | "asset") => {
+    const key = cacheKey(hash, appId);
     const now = Date.now();
     const existing = entries.get(key);
     if (mode === "asset" && existing && existing.until > now) {
@@ -42,5 +43,11 @@ export function makeAssetLookup(store: SessionStore) {
       // A newer navigation may already have replaced this promise.
       if (entry.pending && entries.get(key) === entry) entries.delete(key);
     }
+  };
+  return {
+    lookup,
+    invalidate(hash: string, appId: string) {
+      entries.delete(cacheKey(hash, appId));
+    },
   };
 }

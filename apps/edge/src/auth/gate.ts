@@ -6,7 +6,7 @@ import type { RegistryEntry } from "../registry/projection.js";
 import { ATTR_REASON, type SessionDenialReason } from "@azx-pbc/shared/telemetry";
 import { sendForbidden } from "../errors.js";
 import { instruments } from "../telemetry.js";
-import { makeAssetLookup } from "./assetSessions.js";
+import type { makeAssetLookup } from "./assetSessions.js";
 import { SESSION_COOKIE, parseCookieHeader } from "./cookies.js";
 import { hashSessionToken, type Session, type SessionStore } from "./sessions.js";
 import { validateReturnPath, visibilityAllows, visibilityModeAllowed } from "./validate.js";
@@ -20,6 +20,7 @@ export interface SessionGateDeps {
   config: EdgeConfig;
   auth: AuthConfig;
   sessions: SessionStore;
+  assetSessions: ReturnType<typeof makeAssetLookup>;
 }
 
 /** Returns the session, or null after having already sent 302/401/403. */
@@ -270,14 +271,13 @@ function countDenial(reason: SessionDenialReason): void {
 }
 
 export function makeSessionGate(deps: SessionGateDeps): SessionGate {
-  const lookup = makeAssetLookup(deps.sessions);
   return async function requireSession(req, reply, entry, serving): Promise<Session | null> {
     const token = parseCookieHeader(req.headers.cookie).get(SESSION_COOKIE);
     const hash = token && hashSessionToken(token);
     const session = !hash
       ? null
       : serving
-        ? await lookup(hash, entry.appId, serving)
+        ? await deps.assetSessions.lookup(hash, entry.appId, serving)
         : await deps.sessions.lookup(hash, entry.appId);
 
     if (!session) {

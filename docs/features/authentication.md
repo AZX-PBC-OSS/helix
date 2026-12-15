@@ -52,7 +52,7 @@ confusion.
 
 Navigations and APIs always read Postgres. A document lookup warms a per-replica
 cache keyed by app ID and session token hash. Passive scripts, styles, source maps,
-fonts and media can share a pending lookup or reuse a successful result for five
+fonts and media (excluding SVG) can share a pending lookup or reuse a successful result for five
 seconds from lookup start, capped at session expiry. Hits never extend the window.
 The cache holds at most 4,096 entries, including pending reads. Errors and misses
 are discarded. Each request still checks current app visibility.
@@ -87,7 +87,8 @@ are discarded. Each request still checks current app visibility.
   and for issuers that send no addressable claim. Still no `groups`: an app that could read the
   group snapshot could reimplement the visibility check the edge already made for it.
 - **`POST /_auth/logout`** — Origin-checked, deletes the session row and clears the cookie.
-  Passive assets can reuse a prior lookup for up to five seconds.
+  The handling replica evicts its cached session immediately. Other replicas may
+  reuse a prior lookup for passive assets for up to five seconds.
 
 ### Shared-password visibility (`password`)
 
