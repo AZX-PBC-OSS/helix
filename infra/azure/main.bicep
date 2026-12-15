@@ -454,6 +454,10 @@ param allowPasswordApps bool = false
 @description('Fastify trustProxy for the edge (EDGE_TRUST_PROXY) — the ADDRESS of the trusted ingress, as a CIDR/IP list or a proxy-addr preset ("uniquelocal"). Behind ACA Envoy ingress req.ip is the ingress hop unless this names it, collapsing per-IP rate limits + the login throttle into one bucket (issue #13). "auto" (the default) resolves to "100.64.0.0/10,loopback": the RFC 6598 shared address space ACA draws its ingress pod addresses from on a workload-profile environment (100.100.0.0/17 + the three /19s), measured against a live deployment 2026-09-03, plus loopback, because with peer traffic encryption on (ADR-0055, enabled by this template) an in-pod proxy terminates the encrypted hop and the socket peer the app sees becomes 127.0.0.1, measured 2026-11-24, where the RFC 6598 block alone resolved no forwarded request. It is NOT the apps subnet: that is where the containers get their addresses, not the ingress that connects to them, and trusting it trusted nothing; EMPTY, "false" or a stale "0" trusts nothing (the socket peer is the client), matching the code default; anything else passes to the edge validator, which additionally refuses a /0 range ("0.0.0.0/0" trusts every peer — the GHSA-3m5p-2c4r-xxw2 shape) and the dotted-netmask form ("10.0.2.0/255.255.254.0" — spell the prefix length, "10.0.2.0/23"). A hop COUNT is refused at deploy: fastify 5.12.1 removed the form (GHSA-3m5p-2c4r-xxw2), the edge refuses to boot on one, and this template rejects it before it deploys. "true" is refused with it — it trusts every peer, so anyone reaching the edge directly sets its own req.ip. Re-verify if anything else fronts the edge (CDN, WAF, second proxy): too narrow collapses every client into one bucket, too broad makes X-Forwarded-For spoofable.')
 param edgeTrustProxy string = 'auto'
 
+@description('Concurrent HTTP requests per replica before ACA scales a container app out, applied to every app this template deploys. ACA\'s implicit default is 10, which one browser page load crosses on its own: these services mostly wait on I/O (Postgres, blob, upstream fetches, streamed LLM responses), and a single edge replica held 30-60 concurrent requests at under 15% CPU when that default scaled it out. Each new replica also opens its own Postgres pools and loads state at boot, so a needless scale-out spends database connections rather than adding capacity. Scale-out takes 30 s+ to react, so it is not burst protection; bound per-replica work in the app for that. 0 = declare no rule (platform default 10).')
+@minValue(0)
+param httpConcurrentRequests int = 50
+
 @description('ACA custom-domain verification id (asuid TXT). Empty = skip.')
 param domainVerificationId string = ''
 
@@ -649,11 +653,11 @@ module postgres 'modules/postgres.bicep' = {
     skuName: postgresSkuName
     skuTier: postgresSkuTier
     storageSizeGB: postgresStorageSizeGB
+    maxConnections: postgresMaxConnections
   }
 }
 
 // ---------------------------------------------------------------------------
-    maxConnections: postgresMaxConnections
 // Identities + RBAC
 // ---------------------------------------------------------------------------
 
@@ -1238,6 +1242,7 @@ module egressApp 'modules/containerapp.bicep' = if (deployApps) {
     userAssignedIdentityId: identity.outputs.egressIdentityId
     image: '${imageRegistry}/helix-egress:${imageTag}'
     targetPort: 8081
+    httpConcurrentRequests: httpConcurrentRequests
     // VNet-scope, NOT internet-scope. `external` is relative to the environment:
     // in an `internal: true` environment (which this is) it means "published on
     // the environment's internal load balancer, reachable from the VNet". The
@@ -1332,6 +1337,7 @@ module edgeApp 'modules/containerapp.bicep' = if (deployApps) {
     userAssignedIdentityId: identity.outputs.edgeIdentityId
     image: '${imageRegistry}/helix-edge:${imageTag}'
     targetPort: 8080
+    httpConcurrentRequests: httpConcurrentRequests
     external: true
     // The wildcard custom domain (ADR-0044). Declared once the install's
     // bootstrap has run; until then the job's runtime bind is the mechanism
@@ -1473,6 +1479,7 @@ module portalApp 'modules/containerapp.bicep' = if (deployApps) {
     userAssignedIdentityId: identity.outputs.portalIdentityId
     image: '${imageRegistry}/helix-portal:${imageTag}'
     targetPort: 3001
+    httpConcurrentRequests: httpConcurrentRequests
     external: portalExternal // public LB by default (Entra-gated, ADR-0051); false keeps it internal
     // portal.<appsDomain> rides the wildcard cert but needs its own binding
     // (a custom-domain binding is per container app). Declared, not
@@ -1617,6 +1624,7 @@ module devGatewayApp 'modules/containerapp.bicep' = if (deployApps && deployDevG
     userAssignedIdentityId: identity.outputs.devIdentityId
     image: '${imageRegistry}/helix-edge:${imageTag}'
     targetPort: 8082
+    httpConcurrentRequests: httpConcurrentRequests
     external: true
     command: ['pnpm', '--filter', '@azx-pbc/edge', 'start:devgw']
     // dev-api.<appsDomain>: same wildcard cert, own binding (ADR-0044). The
@@ -1778,6 +1786,7 @@ module jobsApp 'modules/containerapp.bicep' = if (deployApps && deployJobs) {
     // public GHCR; every secret below is an inline value.
     image: '${imageRegistry}/helix-jobs:${imageTag}'
     targetPort: 3003
+    httpConcurrentRequests: httpConcurrentRequests
     // Environment-scoped internal ingress: reachable from the edge, the
     // dev-gateway and the portal in this environment, never from the public LB.
     // This is the apps environment's network posture, not a jobs-only sandbox:

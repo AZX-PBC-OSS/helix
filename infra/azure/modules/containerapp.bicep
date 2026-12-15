@@ -56,6 +56,10 @@ param minReplicas int = 1
 @description('Maximum replicas.')
 param maxReplicas int = 3
 
+@description('Concurrent HTTP requests per replica before ACA adds a replica. Declared on every app by default because ACA\'s implicit http-scaler (10) is too low for these Node services, which mostly wait on I/O; see main.bicep httpConcurrentRequests. 0 = declare no rule and fall back to the platform default of 10.')
+@minValue(0)
+param httpConcurrentRequests int = 50
+
 @description('Plain + secretRef environment entries for the container.')
 param envVars array = []
 
@@ -152,10 +156,29 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
           empty(probes) ? {} : { probes: probes }
         )
       ]
-      scale: {
-        minReplicas: minReplicas
-        maxReplicas: maxReplicas
-      }
+      // Declaring any rule replaces ACA's implicit http-scaler, so a declared
+      // rule must itself be the http rule. Omitted entirely at 0 (union idiom,
+      // as for probes), which restores the platform default.
+      scale: union(
+        {
+          minReplicas: minReplicas
+          maxReplicas: maxReplicas
+        },
+        httpConcurrentRequests > 0
+          ? {
+              rules: [
+                {
+                  name: 'http-concurrency'
+                  http: {
+                    metadata: {
+                      concurrentRequests: string(httpConcurrentRequests)
+                    }
+                  }
+                }
+              ]
+            }
+          : {}
+      )
     }
   }
 }
