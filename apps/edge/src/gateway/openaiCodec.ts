@@ -19,13 +19,12 @@ import {
   type LlmWireCodec,
   type LlmWireContext,
 } from "./llmCodec.js";
+import { openAiCall } from "./toolCalls.js";
 
 /**
  * The OpenAI **chat/completions** wire codec for `/_api/openai/v1/*`. It only
  * translates the envelope — every policy/metering step runs in `llm.ts` exactly
- * as for the native codec. Scope is text chat (see `packages/shared/src/
- * llmOpenai.ts`): tool calls and multimodal content are rejected with a clear
- * 400 rather than silently dropped.
+ * as for the native codec.
  */
 
 /** OpenAI error `type`/`code` for each platform ApiErrorCode. */
@@ -56,6 +55,8 @@ function openAiErrorMeta(code: ApiErrorCode): { type: string; code: string | nul
  * interface unchanged: policy stays in the handler, wire vocabulary in the codec.
  */
 const NEUTRAL_TO_OPENAI_PARAM: Record<string, string> = {
+  toolChoice: "tool_choice",
+  parallelToolCalls: "parallel_tool_calls",
   responseFormat: "response_format",
   "responseFormat.type": "response_format.type",
   "responseFormat.name": "response_format.json_schema.name",
@@ -71,6 +72,8 @@ function openAiError(code: ApiErrorCode, message: string, param?: string): OpenA
 /** Neutral stop reason → OpenAI `finish_reason`. */
 function finishReason(stopReason: string): OpenAiFinishReason {
   switch (stopReason) {
+    case "tool_use":
+      return "tool_calls";
     case "max_tokens":
       return "length";
     case "refusal":
@@ -102,12 +105,6 @@ function baseChunk(ctx: LlmWireContext): Omit<OpenAiChatCompletionChunk, "choice
   };
 }
 
-/**
- * Parse an OpenAI request into the neutral shape. `system`/`developer` messages
- * are hoisted into the neutral top-level `system`; `user`/`assistant` become
- * neutral turns. Anything the platform doesn't support in v1 — tools, tool_choice,
- * `role:"tool"`, or non-string (multimodal) content — is a 400, never a silent drop.
- */
 /** A 400 that names the offending field (OpenAI surfaces `param` to the developer). */
 function badRequest(message: string, param?: string): LlmParseResult {
   return { ok: false, status: 400, code: "validation_failed", message, param };
@@ -121,15 +118,6 @@ function parseOpenAi(body: unknown): LlmParseResult {
     return badRequest(issue?.message ?? "invalid request", issue?.path.join(".") || undefined);
   }
   const req = parsed.data;
-
-  // Reject affirmative tool use, but allow opting *out* (`tool_choice:"none"`,
-  // empty `tools:[]`) — those are requests this surface can serve exactly.
-  if (
-    (req.tools && req.tools.length > 0) ||
-    (req.tool_choice !== undefined && req.tool_choice !== "none")
-  ) {
-    return badRequest("tool use is not supported", "tools");
-  }
 
   // Behaviour-changing params are rejected loudly, never silently dropped. `n:1`
   // is exempt: it's the no-op default many wrappers (LangChain, LiteLLM) always
@@ -177,8 +165,23 @@ function parseOpenAi(body: unknown): LlmParseResult {
   const systemParts: string[] = [];
   const messages: LlmMessage[] = [];
   for (const m of req.messages) {
-    if (m.role === "tool" || m.tool_calls) {
-      return badRequest("tool messages are not supported", "messages");
+    if (m.tool_call_id !== undefined && m.role !== "tool")
+      return badRequest("unexpected tool_call_id", "messages");
+    if (m.tool_calls?.length) {
+      if (m.role !== "assistant" || Array.isArray(m.content))
+        return badRequest("invalid tool call message", "messages");
+      messages.push({
+        role: "assistant",
+        content: m.content,
+        toolCalls: m.tool_calls.map((c) => ({ id: c.id, ...c.function })),
+      });
+      continue;
+    }
+    if (m.role === "tool") {
+      if (!m.tool_call_id || typeof m.content !== "string")
+        return badRequest("tool result needs tool_call_id and text", "messages");
+      messages.push({ role: "tool", content: m.content, toolCallId: m.tool_call_id });
+      continue;
     }
     if (typeof m.content !== "string") {
       return badRequest("only string message content is supported", "messages");
@@ -195,6 +198,9 @@ function parseOpenAi(body: unknown): LlmParseResult {
   // OpenAI body builder omits the upstream cap when it's unset (model max).
   const chat = LlmChatRequestSchema.safeParse({
     model: req.model,
+    tools: req.tools?.map((t) => t.function),
+    toolChoice: typeof req.tool_choice === "object" ? req.tool_choice.function : req.tool_choice,
+    parallelToolCalls: req.parallel_tool_calls,
     messages,
     system: systemParts.length > 0 ? systemParts.join("\n\n") : undefined,
     maxTokens: req.max_completion_tokens ?? req.max_tokens,
@@ -249,6 +255,27 @@ export const openAiCodec: LlmWireCodec = {
     });
   },
 
+  writeToolDelta(reply, ctx, d) {
+    writeChunk(reply, {
+      ...baseChunk(ctx),
+      choices: [
+        {
+          index: 0,
+          finish_reason: null,
+          delta: {
+            tool_calls: [
+              {
+                index: d.index,
+                id: d.id,
+                type: d.id ? "function" : undefined,
+                function: { name: d.name, arguments: d.arguments },
+              },
+            ],
+          },
+        },
+      ],
+    });
+  },
   writeDone(reply, ctx, done) {
     writeChunk(reply, {
       ...baseChunk(ctx),
@@ -281,7 +308,11 @@ export const openAiCodec: LlmWireCodec = {
         choices: [
           {
             index: 0,
-            message: { role: "assistant", content: res.content },
+            message: {
+              role: "assistant",
+              content: res.toolCalls && !res.content ? null : res.content,
+              tool_calls: res.toolCalls?.map(openAiCall),
+            },
             finish_reason: finishReason(res.stopReason),
           },
         ],

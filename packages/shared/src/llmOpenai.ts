@@ -1,4 +1,17 @@
 import { z } from "zod";
+import { FunctionToolSchema, ToolIdSchema, ToolNameSchema } from "./llm.js";
+const functionType = z.literal("function");
+export const OpenAiCallSchema = z.object({
+  type: functionType,
+  id: ToolIdSchema,
+  function: z.object({ name: ToolNameSchema, arguments: z.string() }),
+});
+export const OpenAiCallDeltaSchema = z.object({
+  index: z.int().min(0).max(127),
+  type: functionType.optional(),
+  id: ToolIdSchema.optional(),
+  function: OpenAiCallSchema.shape.function.partial().optional(),
+});
 
 /**
  * OpenAI **chat/completions** wire contract for the `/_api/openai/v1/*` gateway
@@ -7,16 +20,11 @@ import { z } from "zod";
  * `LlmStreamEvent` shape (`./llm.js`) and runs the exact same authz/budget/
  * metering spine as the native `/_api/llm/chat` endpoint. Nothing here binds a
  * vendor — a `claude-*` model and a `gpt-*` model both ride this surface.
- *
- * Pure zod so the browser SPA can import it. Scope is **text chat only**: tool
- * calls and multimodal content parts are represented so the codec can reject
- * them with a clear 400, not so they are supported.
  */
 
 /**
  * OpenAI message roles. `developer` is OpenAI's newer alias for `system`; both
- * are hoisted into the neutral top-level `system` channel. `tool` is parsed only
- * so the codec can reject it (no tool-calling in v1).
+ * are hoisted into the neutral top-level `system` channel.
  */
 export const OpenAiRoleSchema = z.enum(["system", "developer", "user", "assistant", "tool"]);
 export type OpenAiRole = z.infer<typeof OpenAiRoleSchema>;
@@ -29,8 +37,8 @@ export type OpenAiRole = z.infer<typeof OpenAiRoleSchema>;
 export const OpenAiMessageSchema = z.object({
   role: OpenAiRoleSchema,
   content: z.union([z.string(), z.array(z.unknown())]).nullish(),
-  /** Present only on assistant tool-call turns — parsed to reject, never honored. */
-  tool_calls: z.array(z.unknown()).optional(),
+  /** Present only on assistant tool-call turns. */
+  tool_calls: z.array(OpenAiCallSchema).max(128).nullish(),
   tool_call_id: z.string().optional(),
   name: z.string().optional(),
 });
@@ -77,8 +85,7 @@ export type OpenAiResponseFormat = z.infer<typeof OpenAiResponseFormatSchema>;
 
 /**
  * `POST /_api/openai/v1/chat/completions` request. Unknown fields are stripped
- * by zod (OpenAI clients send many we ignore); `tools`/`tool_choice` are declared
- * so the codec can 400 on them. Either `max_tokens` or `max_completion_tokens`
+ * by zod (OpenAI clients send many we ignore). Either `max_tokens` or `max_completion_tokens`
  * (o-series) maps to the neutral `maxTokens`.
  */
 export const OpenAiChatCompletionRequestSchema = z.object({
@@ -91,9 +98,17 @@ export const OpenAiChatCompletionRequestSchema = z.object({
   stop: z.union([z.string(), z.array(z.string())]).optional(),
   stream: z.boolean().optional(),
   stream_options: OpenAiStreamOptionsSchema.optional(),
-  /** Declared so the codec can reject tool use in v1 (not supported). */
-  tools: z.array(z.unknown()).optional(),
-  tool_choice: z.unknown().optional(),
+  tools: z
+    .array(z.object({ type: functionType, function: FunctionToolSchema }))
+    .max(128)
+    .optional(),
+  tool_choice: z
+    .union([
+      z.enum(["auto", "none", "required"]),
+      z.object({ type: functionType, function: z.object({ name: ToolNameSchema }) }),
+    ])
+    .optional(),
+  parallel_tool_calls: z.boolean().optional(),
   /**
    * Structured output (ADR-0034). Parsed, not rejected — see the union above.
    * `.nullish()` because clients and proxies that serialize every field send
@@ -103,7 +118,7 @@ export const OpenAiChatCompletionRequestSchema = z.object({
   response_format: OpenAiResponseFormatSchema.nullish(),
   // Behaviour-changing params the platform does not honor in v1. Declared (not
   // stripped) so the codec can reject them with a 400 rather than silently drop
-  // them — the same "reject, never silently drop" contract as `tools`.
+  // them.
   n: z.unknown().optional(),
   seed: z.unknown().optional(),
   logit_bias: z.unknown().optional(),
@@ -134,7 +149,7 @@ export const OpenAiUsageSchema = z.object({
 export type OpenAiUsage = z.infer<typeof OpenAiUsageSchema>;
 
 /** OpenAI `finish_reason` values we emit (mapped from the neutral stop reason). */
-export type OpenAiFinishReason = "stop" | "length" | "content_filter";
+export type OpenAiFinishReason = "stop" | "tool_calls" | "length" | "content_filter";
 
 /** Non-streaming `chat.completion` response body. Built + validated like the native path. */
 export const OpenAiChatCompletionResponseSchema = z.object({
@@ -147,7 +162,8 @@ export const OpenAiChatCompletionResponseSchema = z.object({
       index: z.int(),
       message: z.object({
         role: z.literal("assistant"),
-        content: z.string(),
+        content: z.string().nullable(),
+        tool_calls: z.array(OpenAiCallSchema).optional(),
       }),
       finish_reason: z.string(),
     }),
@@ -172,6 +188,7 @@ export const OpenAiChatCompletionChunkSchema = z.object({
       delta: z.object({
         role: z.literal("assistant").optional(),
         content: z.string().optional(),
+        tool_calls: z.array(OpenAiCallDeltaSchema).optional(),
       }),
       finish_reason: z.string().nullable(),
     }),

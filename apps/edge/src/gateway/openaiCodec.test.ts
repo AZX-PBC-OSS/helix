@@ -1,9 +1,11 @@
+import { readFileSync } from "node:fs";
+import { Readable } from "node:stream";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import type { OpenAiChatCompletionChunk } from "@azx-pbc/shared";
 import { startRecordingTelemetry, type RecordingTelemetry } from "@azx-pbc/telemetry/testing";
-import { ROUTE_OPENAI, SPAN_LLM } from "@azx-pbc/shared/telemetry";
+import { ATTR_LLM_TOOLS, ROUTE_OPENAI, SPAN_LLM } from "@azx-pbc/shared/telemetry";
 import { buildApp } from "../app.js";
 import { SESSION_COOKIE } from "../auth/cookies.js";
 import { hashSessionToken, newSessionToken } from "../auth/sessions.js";
@@ -18,7 +20,12 @@ import {
   registryEntry,
 } from "../test/fakes.js";
 import { RoutingLlmProvider } from "./routingLlmProvider.js";
-import { LlmProviderError, type LlmProvider } from "./provider.js";
+import {
+  mapAnthropicStream,
+  mapOpenAiStream,
+  LlmProviderError,
+  type LlmProvider,
+} from "./provider.js";
 import { assertConformance, recordConformance } from "../test/conformance.js";
 
 afterEach(assertConformance);
@@ -107,12 +114,12 @@ function completions(
   edge: Edge,
   token: string | null,
   body: unknown,
-  opts: { origin?: string | null } = {},
+  opts: { origin?: string | null; native?: boolean } = {},
 ): Promise<LightMyRequestResponse> {
   const origin = opts.origin === undefined ? ORIGIN : opts.origin;
   return edge.app.inject({
     method: "POST",
-    url: "/_api/openai/v1/chat/completions",
+    url: opts.native ? "/_api/llm/chat" : "/_api/openai/v1/chat/completions",
     headers: {
       host: HOST,
       "sec-fetch-mode": "cors",
@@ -277,7 +284,7 @@ describe("non-streaming", () => {
 });
 
 describe("rejects unsupported features with an OpenAI error", () => {
-  it("400s on tools", async () => {
+  it("400s on incomplete tool definitions", async () => {
     const edge = buildEdge();
     const token = await seedSession(edge.sessions);
     const res = await completions(edge, token, { ...ASK, tools: [{ type: "function" }] });
@@ -297,7 +304,7 @@ describe("rejects unsupported features with an OpenAI error", () => {
     expect(res.json().error.type).toBe("invalid_request_error");
   });
 
-  it("400s on a tool-role message", async () => {
+  it("400s on an orphan tool result", async () => {
     const edge = buildEdge();
     const token = await seedSession(edge.sessions);
     const res = await completions(edge, token, {
@@ -640,5 +647,176 @@ describe("the OpenAI surface's span", () => {
     const span = recording.spans().find((s) => s.name === SPAN_LLM);
     expect(span).toBeDefined();
     expect(span?.attributes["http.route"]).toBe(ROUTE_OPENAI);
+  });
+});
+
+// Captured 2026-12-16 via local signed egress with a required weather(city)
+// function and "Call weather for Paris." Keep the vendor fragment boundaries,
+// replace call IDs and omit completion metadata. Only local files are replayed.
+describe.each(["gpt-5.6-luna", "gpt-5.6-terra", "claude-sonnet-5"])(
+  "function replay %s",
+  (model) => {
+    const anthropic = model.startsWith("claude");
+    const frames = JSON.parse(
+      readFileSync(new URL(`./fixtures/${model}.json`, import.meta.url), "utf8"),
+    ) as unknown[];
+    const wire = frames
+      .map((f) => "data: " + (typeof f === "string" ? f : JSON.stringify(f)) + "\n\n")
+      .join("");
+    const id = anthropic ? "toolu_sample" : "call_sample";
+    const args = anthropic ? '{"city": "Paris"}' : '{"city":"Paris"}';
+    const fn = {
+      name: "weather",
+      parameters: { type: "object", properties: { city: { type: "string" } } },
+    };
+    const usage = anthropic
+      ? { inputTokens: 554, outputTokens: 38 }
+      : { inputTokens: 121, outputTokens: 16 };
+    it.each([
+      { native: true, stream: false },
+      { native: false, stream: false },
+      { native: true, stream: true },
+      { native: false, stream: true },
+    ])("native=$native stream=$stream", async ({ native, stream }) => {
+      const edge = buildEdge({
+        models: [model],
+        provider: {
+          stream(req) {
+            expect(req.tools).toEqual([fn]);
+            expect(req.toolChoice).toBe("required");
+            return (anthropic ? mapAnthropicStream : mapOpenAiStream)(
+              Readable.from([Buffer.from(wire)]),
+            );
+          },
+          async close() {},
+        },
+      });
+      const res = await completions(
+        edge,
+        await seedSession(edge.sessions),
+        {
+          model,
+          stream,
+          messages: [{ role: "user", content: "Call weather for Paris." }],
+          ...(native
+            ? { tools: [fn], toolChoice: "required" }
+            : {
+                tools: [{ type: "function", function: fn }],
+                tool_choice: "required",
+                stream_options: { include_usage: true },
+              }),
+        },
+        { native },
+      );
+      expect(res.statusCode).toBe(200);
+      expect(edge.usage.records).toMatchObject([{ ...usage, outcome: "ok" }]);
+      expect(edge.usage.records[0]?.costMicroUsd).toBeGreaterThan(0);
+      const span = recording.spans().find((s) => s.name === SPAN_LLM);
+      expect(span?.attributes[ATTR_LLM_TOOLS]).toBe(true);
+      expect(JSON.stringify(span?.attributes)).not.toMatch(/Paris|weather|sample/);
+      if (!stream) {
+        if (native)
+          expect(res.json()).toMatchObject({
+            content: "",
+            stopReason: "tool_use",
+            toolCalls: [{ id, name: "weather", arguments: args }],
+            usage,
+          });
+        else
+          expect(res.json().choices).toEqual([
+            {
+              index: 0,
+              finish_reason: "tool_calls",
+              message: {
+                role: "assistant",
+                content: null,
+                tool_calls: [
+                  { type: "function", id, function: { name: "weather", arguments: args } },
+                ],
+              },
+            },
+          ]);
+      } else if (native) {
+        const parts = res.body
+          .split("\n\n")
+          .filter((p) => p.startsWith("event: tool_delta"))
+          .map((p) => JSON.parse(p.split("data: ")[1]!));
+        expect(parts[0]).toMatchObject({ index: 0, id, name: "weather" });
+        expect(parts.map((p) => p.arguments).join("")).toBe(args);
+        expect(res.body).toContain('event: done\ndata: {"stopReason":"tool_use"');
+      } else {
+        const chunks = sseChunks(res.body);
+        const parts = chunks.flatMap((c) => c.choices[0]?.delta.tool_calls ?? []);
+        expect(parts[0]).toMatchObject({
+          index: 0,
+          id,
+          type: "function",
+          function: { name: "weather" },
+        });
+        expect(parts.map((p) => p.function?.arguments).join("")).toBe(args);
+        expect(chunks.at(-2)?.choices[0]?.finish_reason).toBe("tool_calls");
+        expect(chunks.at(-1)?.usage?.prompt_tokens).toBe(usage.inputTokens);
+        expect(res.body.trim().endsWith("data: [DONE]")).toBe(true);
+      }
+    });
+  },
+);
+
+describe("function policy and errors", () => {
+  const tools = [{ type: "function", function: { name: "weather" } }];
+  it("rejects named choices before sending anything upstream", async () => {
+    const edge = buildEdge();
+    const res = await completions(edge, await seedSession(edge.sessions), {
+      ...ASK,
+      tools,
+      tool_choice: { type: "function", function: { name: "unknown" } },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.param).toBe("tool_choice");
+    expect(edge.provider.calls).toHaveLength(0);
+  });
+  it("still requires the existing grant", async () => {
+    const edge = buildEdge({ noGrant: true });
+    const res = await completions(edge, await seedSession(edge.sessions), { ...ASK, tools });
+    expect(res.statusCode).toBe(403);
+    expect(edge.provider.calls).toHaveLength(0);
+  });
+  it.each([true, false])(
+    "redacts upstream diagnostics on tool turns (stream=%s)",
+    async (stream) => {
+      const edge = buildEdge();
+      edge.provider.error = new LlmProviderError("rejected private argument", 400);
+      const res = await completions(edge, await seedSession(edge.sessions), {
+        ...ASK,
+        tools,
+        stream,
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.body).not.toContain("private argument");
+      expect(edge.usage.records[0]?.errorDetail).toBe("tool conversation failed (400)");
+    },
+  );
+  it("terminates a broken tool stream in band without a success sentinel", async () => {
+    const edge = buildEdge({
+      provider: {
+        async *stream() {
+          yield {
+            type: "tool_delta",
+            delta: { index: 0, id: "call_id", name: "weather", arguments: "{" },
+          };
+          throw new LlmProviderError("private argument");
+        },
+        async close() {},
+      },
+    });
+    const res = await completions(edge, await seedSession(edge.sessions), {
+      ...ASK,
+      tools,
+      stream: true,
+    });
+    expect(res.body).toContain("tool_calls");
+    expect(res.body).toContain('"error"');
+    expect(res.body).not.toMatch(/private argument|\[DONE\]/);
+    expect(edge.usage.records).toMatchObject([{ outcome: "error" }]);
   });
 });

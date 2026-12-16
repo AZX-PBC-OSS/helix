@@ -4,6 +4,8 @@ import {
   LlmChatResponseSchema,
   type ApiErrorCode,
   type LlmChatRequest,
+  type ToolCall,
+  type ToolDelta,
   type LlmUsage,
 } from "@azx-pbc/shared";
 
@@ -17,7 +19,7 @@ import {
  * format without touching a single policy check.
  *
  * `nativeCodec` (this file) is the original `POST /_api/llm/chat` behaviour,
- * byte-identical; `openAiCodec` (`openaiCodec.ts`) is the OpenAI-compatible
+ * with function events for tool calls. `openAiCodec` (`openaiCodec.ts`) is the OpenAI-compatible
  * `/_api/openai/v1/chat/completions` surface.
  */
 
@@ -61,6 +63,7 @@ export interface LlmWireCodec {
   ): void;
   /** Begin the streaming response (hijacks the socket + writes the head). */
   startStream(reply: FastifyReply, ctx: LlmWireContext): void;
+  writeToolDelta(reply: FastifyReply, ctx: LlmWireContext, delta: ToolDelta): void;
   /** One text delta frame. */
   writeDelta(reply: FastifyReply, ctx: LlmWireContext, text: string): void;
   /** The terminal frame(s): stop reason + usage (+ `[DONE]` for OpenAI). */
@@ -81,7 +84,7 @@ export interface LlmWireCodec {
   sendResponse(
     reply: FastifyReply,
     ctx: LlmWireContext,
-    res: { content: string; stopReason: string; usage: LlmUsage },
+    res: { toolCalls?: ToolCall[]; content: string; stopReason: string; usage: LlmUsage },
   ): void;
 }
 
@@ -124,8 +127,7 @@ function writeSseEvent(reply: FastifyReply, event: string, data: unknown): void 
 
 /**
  * The original `/_api/llm/chat` wire: the neutral request straight in, named-event
- * SSE (`event: delta|done|error`) and the neutral `LlmChatResponse` out. Kept
- * byte-identical so the existing gateway contract and its tests do not move.
+ * SSE (`event: delta|tool_delta|done|error`) and the neutral `LlmChatResponse` out.
  */
 export const nativeCodec: LlmWireCodec = {
   parse(body) {
@@ -144,6 +146,9 @@ export const nativeCodec: LlmWireCodec = {
   writeDelta(reply, _ctx, text) {
     writeSseEvent(reply, "delta", { text });
   },
+  writeToolDelta(reply, _ctx, d) {
+    writeSseEvent(reply, "tool_delta", d);
+  },
   writeDone(reply, _ctx, done) {
     writeSseEvent(reply, "done", { stopReason: done.stopReason, usage: done.usage });
   },
@@ -158,6 +163,7 @@ export const nativeCodec: LlmWireCodec = {
       LlmChatResponseSchema.parse({
         model: ctx.model,
         content: res.content,
+        toolCalls: res.toolCalls,
         stopReason: res.stopReason,
         usage: res.usage,
       }),

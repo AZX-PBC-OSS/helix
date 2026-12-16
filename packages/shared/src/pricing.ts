@@ -44,6 +44,8 @@ export interface ModelPrice {
    * Absent ⇒ a pre-GPT-5 chat model that still takes `max_tokens`.
    */
   reasoning?: boolean;
+  /** Chat Completions rejects function tools at the default reasoning effort (ADR-0059). */
+  toolsRequireNoReasoning?: boolean;
   /**
    * Floor for a reasoning model's `max_completion_tokens`. That budget covers
    * reasoning **and** visible output combined, so a small value can be spent
@@ -167,6 +169,7 @@ export const MODEL_PRICING: Record<string, ModelPrice> = {
     inputPerMTok: 2,
     outputPerMTok: 12,
     provider: "openai",
+    toolsRequireNoReasoning: true,
     reasoning: true,
     minCompletionTokens: 25_000,
     structuredOutputs: true,
@@ -175,6 +178,7 @@ export const MODEL_PRICING: Record<string, ModelPrice> = {
     inputPerMTok: 0.2,
     outputPerMTok: 1.2,
     provider: "openai",
+    toolsRequireNoReasoning: true,
     reasoning: true,
     minCompletionTokens: 25_000,
     structuredOutputs: true,

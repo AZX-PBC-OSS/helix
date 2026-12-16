@@ -12,6 +12,7 @@ const tags = ["LLM"] as const;
 const LLM_EVENT_STREAM =
   "Sent when `stream` is true (the default). Named events, each `data:` line one JSON object:\n\n" +
   "- `event: delta` — `{ text }` (`LlmStreamDelta`), zero or more.\n" +
+  "- `event: tool_delta` — `{ index, id?, name?, arguments }`. Append argument fragments by index.\n" +
   "- `event: done` — `{ stopReason, usage }` (`LlmStreamDone`), terminal on success.\n" +
   "- `event: error` — `{ code, message }` (`LlmStreamError`), terminal on a failure after the " +
   "stream started.\n\n" +

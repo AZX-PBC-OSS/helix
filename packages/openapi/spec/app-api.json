@@ -170,6 +170,69 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "tools": {
+                    "maxItems": 128,
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "name": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                        },
+                        "description": {
+                          "type": "string"
+                        },
+                        "parameters": {
+                          "type": "object",
+                          "propertyNames": {
+                            "type": "string"
+                          },
+                          "additionalProperties": {}
+                        },
+                        "strict": {
+                          "anyOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "name"
+                      ]
+                    }
+                  },
+                  "toolChoice": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "enum": [
+                          "auto",
+                          "none",
+                          "required"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ]
+                      }
+                    ]
+                  },
+                  "parallelToolCalls": {
+                    "type": "boolean"
+                  },
                   "model": {
                     "type": "string",
                     "minLength": 1
@@ -178,24 +241,109 @@
                     "minItems": 1,
                     "type": "array",
                     "items": {
-                      "type": "object",
-                      "properties": {
-                        "role": {
-                          "type": "string",
-                          "enum": [
-                            "user",
-                            "assistant"
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "role": {
+                              "type": "string",
+                              "const": "user"
+                            },
+                            "content": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "toolCalls": {
+                              "not": {}
+                            },
+                            "toolCallId": {
+                              "not": {}
+                            }
+                          },
+                          "required": [
+                            "role",
+                            "content"
                           ]
                         },
-                        "content": {
-                          "type": "string",
-                          "minLength": 1
+                        {
+                          "type": "object",
+                          "properties": {
+                            "role": {
+                              "type": "string",
+                              "const": "assistant"
+                            },
+                            "content": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "toolCalls": {
+                              "minItems": 1,
+                              "maxItems": 128,
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 256
+                                  },
+                                  "name": {
+                                    "type": "string",
+                                    "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                                  },
+                                  "arguments": {
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "id",
+                                  "name",
+                                  "arguments"
+                                ]
+                              }
+                            },
+                            "toolCallId": {
+                              "not": {}
+                            }
+                          },
+                          "required": [
+                            "role"
+                          ]
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "role": {
+                              "type": "string",
+                              "const": "tool"
+                            },
+                            "content": {
+                              "type": "string"
+                            },
+                            "toolCallId": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 256
+                            },
+                            "toolCalls": {
+                              "not": {}
+                            }
+                          },
+                          "required": [
+                            "role",
+                            "content",
+                            "toolCallId"
+                          ]
                         }
-                      },
-                      "required": [
-                        "role",
-                        "content"
-                      ]
+                      ],
+                      "type": "object"
                     }
                   },
                   "system": {
@@ -257,12 +405,38 @@
         },
         "responses": {
           "200": {
-            "description": "The completion: a JSON body when `stream` is false, otherwise an event stream.\n\n- `application/json`: The whole completion (`stream: false`).\n- `text/event-stream`: Sent when `stream` is true (the default). Named events, each `data:` line one JSON object:\n\n- `event: delta` — `{ text }` (`LlmStreamDelta`), zero or more.\n- `event: done` — `{ stopReason, usage }` (`LlmStreamDone`), terminal on success.\n- `event: error` — `{ code, message }` (`LlmStreamError`), terminal on a failure after the stream started.\n\nA failure before the first delta is answered with an error status instead of a stream.",
+            "description": "The completion: a JSON body when `stream` is false, otherwise an event stream.\n\n- `application/json`: The whole completion (`stream: false`).\n- `text/event-stream`: Sent when `stream` is true (the default). Named events, each `data:` line one JSON object:\n\n- `event: delta` — `{ text }` (`LlmStreamDelta`), zero or more.\n- `event: tool_delta` — `{ index, id?, name?, arguments }`. Append argument fragments by index.\n- `event: done` — `{ stopReason, usage }` (`LlmStreamDone`), terminal on success.\n- `event: error` — `{ code, message }` (`LlmStreamError`), terminal on a failure after the stream started.\n\nA failure before the first delta is answered with an error status instead of a stream.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "toolCalls": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 256
+                          },
+                          "name": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                          },
+                          "arguments": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "name",
+                          "arguments"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
                     "model": {
                       "type": "string"
                     },
@@ -474,7 +648,7 @@
           "OpenAI-compatible"
         ],
         "summary": "Create a chat completion (OpenAI-compatible)",
-        "description": "The recommended way to call a model, for every model the deployment serves, Claude included. An OpenAI-compatible subset over the same policy, budget and metering as the legacy `/_api/llm/chat`. Point an OpenAI client's `baseURL` at `<app origin>/_api/openai/v1`; the session cookie authenticates, and the SDK's `apiKey` is ignored. Errors raised by this surface use OpenAI's error envelope; the session gate's 401, JSON body-parser errors, and the edge's 500 keep the platform's `ApiError` envelope. Routing failures may return plain text or HTML.\n\nText chat only: tools, multimodal content, `json_object`, and the sampling parameters the platform cannot honor (`n` other than 1, `seed`, `logit_bias`, the penalties, `logprobs`) are refused with a 400 rather than dropped. The request must carry the app's own `Origin` (CSRF check).\n\nPublic apps accept anonymous callers; every other visibility mode requires the app's session.",
+        "description": "The recommended way to call a model, for every model the deployment serves, Claude included. An OpenAI-compatible subset over the same policy, budget and metering as the legacy `/_api/llm/chat`. Point an OpenAI client's `baseURL` at `<app origin>/_api/openai/v1`; the session cookie authenticates, and the SDK's `apiKey` is ignored. Errors raised by this surface use OpenAI's error envelope; the session gate's 401, JSON body-parser errors, and the edge's 500 keep the platform's `ApiError` envelope. Routing failures may return plain text or HTML.\n\nSupports function tools and tool results. Multimodal content, `json_object`, and the sampling parameters the platform cannot honor (`n` other than 1, `seed`, `logit_bias`, the penalties, `logprobs`) are refused with a 400 rather than dropped. The request must carry the app's own `Origin` (CSRF check).\n\nPublic apps accept anonymous callers; every other visibility mode requires the app's session.",
         "security": [
           {
             "session": []
@@ -531,8 +705,50 @@
                           ]
                         },
                         "tool_calls": {
-                          "type": "array",
-                          "items": {}
+                          "anyOf": [
+                            {
+                              "maxItems": 128,
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "type": {
+                                    "type": "string",
+                                    "const": "function"
+                                  },
+                                  "id": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 256
+                                  },
+                                  "function": {
+                                    "type": "object",
+                                    "properties": {
+                                      "name": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                                      },
+                                      "arguments": {
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "name",
+                                      "arguments"
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "id",
+                                  "function"
+                                ]
+                              }
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
                         },
                         "tool_call_id": {
                           "type": "string"
@@ -587,10 +803,94 @@
                     }
                   },
                   "tools": {
+                    "maxItems": 128,
                     "type": "array",
-                    "items": {}
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "function"
+                        },
+                        "function": {
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "type": "string",
+                              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                            },
+                            "description": {
+                              "type": "string"
+                            },
+                            "parameters": {
+                              "type": "object",
+                              "propertyNames": {
+                                "type": "string"
+                              },
+                              "additionalProperties": {}
+                            },
+                            "strict": {
+                              "anyOf": [
+                                {
+                                  "type": "boolean"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "name"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "function"
+                      ]
+                    }
                   },
-                  "tool_choice": {},
+                  "tool_choice": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "enum": [
+                          "auto",
+                          "none",
+                          "required"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "type": {
+                            "type": "string",
+                            "const": "function"
+                          },
+                          "function": {
+                            "type": "object",
+                            "properties": {
+                              "name": {
+                                "type": "string",
+                                "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                              }
+                            },
+                            "required": [
+                              "name"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "type",
+                          "function"
+                        ]
+                      }
+                    ]
+                  },
+                  "parallel_tool_calls": {
+                    "type": "boolean"
+                  },
                   "response_format": {
                     "anyOf": [
                       {
@@ -689,7 +989,7 @@
         },
         "responses": {
           "200": {
-            "description": "The completion: a JSON body unless `stream` is true.\n\n- `application/json`: A `chat.completion` object.\n- `text/event-stream`: Sent when `stream` is true. Each event is a `data:` line holding one `chat.completion.chunk` (`OpenAiChatCompletionChunk`): the first carries `delta.role`, then one per text delta, then one with `finish_reason`. When `stream_options.include_usage` is true a final chunk with empty `choices` carries `usage`. The stream ends with `data: [DONE]`. A failure after the stream started is sent as one `data:` line holding the OpenAI error envelope, with no `[DONE]`.",
+            "description": "The completion: a JSON body unless `stream` is true.\n\n- `application/json`: A `chat.completion` object.\n- `text/event-stream`: Sent when `stream` is true. Each event is a `data:` line holding one `chat.completion.chunk` (`OpenAiChatCompletionChunk`): the first carries `delta.role`, then text or indexed `delta.tool_calls` fragments, then one with `finish_reason`. When `stream_options.include_usage` is true a final chunk with empty `choices` carries `usage`. The stream ends with `data: [DONE]`. A failure after the stream started is sent as one `data:` line holding the OpenAI error envelope, with no `[DONE]`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -728,7 +1028,54 @@
                                 "const": "assistant"
                               },
                               "content": {
-                                "type": "string"
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "tool_calls": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "type": {
+                                      "type": "string",
+                                      "const": "function"
+                                    },
+                                    "id": {
+                                      "type": "string",
+                                      "minLength": 1,
+                                      "maxLength": 256
+                                    },
+                                    "function": {
+                                      "type": "object",
+                                      "properties": {
+                                        "name": {
+                                          "type": "string",
+                                          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                                        },
+                                        "arguments": {
+                                          "type": "string"
+                                        }
+                                      },
+                                      "required": [
+                                        "name",
+                                        "arguments"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "id",
+                                    "function"
+                                  ],
+                                  "additionalProperties": false
+                                }
                               }
                             },
                             "required": [

@@ -55,7 +55,7 @@ privilege *increase* — see [capabilities-and-manifests.md](./capabilities-and-
 
 `apps/edge/src/gateway/provider.ts` defines a vendor-agnostic `LlmProvider`:
 `stream(req, {signal, appId, userOid, requestId}) → AsyncIterable<LlmStreamEvent>`, where events
-are `{type: "delta", text}` then a final `{type: "done", stopReason, usage}`. It is a deliberate
+are text and indexed tool deltas followed by a final `{type: "done", stopReason, usage}`. It is a deliberate
 **seam, not a cloned vendor API namespace** — the app speaks the platform's own
 `packages/shared/src/llm.ts` wire contract, and the gateway translates. That indirection is what
 keeps the key out of reach: there is no edge surface that echoes the upstream request, so the app
@@ -81,7 +81,7 @@ The handler relays this two ways:
 
 - **Streaming** (`chat.stream`, the default) — hijacks the reply and writes
   `text/event-stream` with `x-accel-buffering: no` (defeats proxy buffering). Emits
-  `event: delta` records as text arrives, then `event: done` with `{stopReason, usage}`; on
+  `event: delta` for text and `event: tool_delta` for function fragments, then `event: done` with `{stopReason, usage}`; on
   failure, `event: error` `{code, message}`.
 - **Non-streaming** — accumulates deltas into a single `LlmChatResponseSchema` JSON body;
   upstream failures become `502` — except an upstream `429`, which passes through as
@@ -154,8 +154,7 @@ await client.chat.completions.create({ model: "claude-opus-4-8", messages, strea
   is `/_api/llm/chat` (byte-identical); `openAiCodec` (`gateway/openaiCodec.ts`) parses the OpenAI
   body into the neutral shape and frames the neutral stream back as `chat.completion.chunk` +
   `[DONE]` (or a single `chat.completion`). Errors are OpenAI-shaped (`{error:{message,type,...}}`).
-- **Scope: text chat + structured output.** `tools` (a non-empty list), an affirmative `tool_choice`,
-  `role:"tool"`, multimodal (array) content, and the behaviour-changing sampling params
+- **Scope includes function tools** ([ADR-0059](../adr/0059-function-tools.md)). Multimodal (array) content and the behaviour-changing sampling params
   (`seed`, `n` other than `1`, `logit_bias`, `presence_penalty`, `frequency_penalty`, `logprobs`,
   `top_logprobs`) are rejected with a clear `400` (naming the field in `error.param`) — never silently
   dropped. Opting *out* of tools (`tool_choice:"none"`, empty `tools:[]`) is served. `system`/
@@ -169,14 +168,29 @@ await client.chat.completions.create({ model: "claude-opus-4-8", messages, strea
   `max_completion_tokens`, **floored** (catalog `minCompletionTokens`, ~25k) so reasoning tokens can't
   starve visible output and leave a billed-empty answer.
 
+### Function tools
+
+The [app guide](../../apps/docs/src/apps/gateway.md#function-tools) shows both wire formats.
+The browser executes each function. The edge checks history before forwarding it.
+Every assistant call needs exactly one result in the next group of tool messages.
+Definitions can change between turns. Only a named choice must match the current list.
+
+`toolCalls.ts` translates definitions, choices and history. The stream mappers in
+`provider.ts` translate incremental arguments. The neutral stop reason `tool_use`
+becomes `tool_calls` on the OpenAI wire. Usage is metered on every generation.
+Tool conversations retain the upstream HTTP status in ledger errors and omit the
+vendor diagnostic because it can quote arguments or results.
+
+Replay tests read sanitized SSE payloads from `apps/edge/src/gateway/fixtures`.
+No vendor key or inference endpoint is needed.
+
 ### Structured output
 
 Constrain a completion to a JSON schema, on **both** surfaces (ADR-0034). This is the one
 "behaviour-changing output param" the gateway serves, and the reason it can is that both vendors
 return schema-constrained JSON as **ordinary text** — Anthropic in `text_delta` blocks, OpenAI in
 `delta.content`. So it rides the existing delta path: no new `LlmStreamEvent` variant, no codec
-framing change, no change to `mapAnthropicStream`/`mapOpenAiStream`. (Tool calling is a non-text
-content block, which is exactly why it is still deferred.)
+framing change, no change to `mapAnthropicStream`/`mapOpenAiStream`.
 
 The neutral field is `responseFormat` on `LlmChatRequestSchema`, and each side translates:
 
@@ -327,10 +341,7 @@ holds an API key. See [examples.md](./examples.md).
 
 ## Planned / not yet built
 
-- **Tool calling** on both surfaces — `tools`/`tool_calls` translation needs the neutral-seam
-  changes structured output did *not* (a tool call is a non-text content block, so it needs new
-  `LlmStreamEvent` variants and new codec framing); deferred (ADR-0033/0034). Other modalities
-  (`/v1/embeddings`, audio) are likewise additive behind the same seams.
+- Other modalities (embeddings and audio).
 - **`response_format: {type:"json_object"}`** — the loose JSON mode is refused rather than
   emulated, since Anthropic has no equivalent (ADR-0034). Revisit only if a permissive
   open-object schema turns out to be a faithful translation rather than a fake.

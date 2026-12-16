@@ -1,7 +1,16 @@
 import { StringDecoder } from "node:string_decoder";
 import type { Readable } from "node:stream";
 import { Pool, type Dispatcher } from "undici";
-import { priceForModel, type Env, type LlmChatRequest, type LlmUsage } from "@azx-pbc/shared";
+import {
+  OpenAiCallDeltaSchema,
+  ToolDeltaSchema,
+  type ToolDelta,
+  priceForModel,
+  type Env,
+  type LlmChatRequest,
+  type LlmUsage,
+} from "@azx-pbc/shared";
+import { anthropicConversation, openAiConversation, hasFunctionTools } from "./toolCalls.js";
 
 /**
  * The `LlmProvider` seam (architecture §6.1, project plan §4 M4). The gateway
@@ -9,13 +18,14 @@ import { priceForModel, type Env, type LlmChatRequest, type LlmUsage } from "@az
  * shape and lets the provider translate. Anthropic is the only member in M4;
  * Azure OpenAI etc. become new implementations behind this interface.
  *
- * Every provider streams: it yields `delta` events as text arrives and a final
+ * Every provider streams: it yields text and tool deltas and a final
  * `done` event carrying the stop reason and token usage (the basis for
  * metering). The handler relays those as SSE for streaming clients or
  * accumulates them into a single JSON body otherwise — one code path either way.
  */
 export type LlmStreamEvent =
   | { type: "delta"; text: string }
+  | { type: "tool_delta"; delta: ToolDelta }
   | { type: "done"; stopReason: string; usage: LlmUsage };
 
 /**
@@ -75,7 +85,7 @@ export function anthropicRequestBody(req: LlmChatRequest): string {
   return JSON.stringify({
     model: req.model,
     max_tokens: req.maxTokens ?? DEFAULT_MAX_TOKENS,
-    messages: req.messages,
+    ...anthropicConversation(req),
     ...(req.system ? { system: req.system } : {}),
     ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
     ...(req.topP !== undefined ? { top_p: req.topP } : {}),
@@ -91,7 +101,7 @@ export function anthropicRequestBody(req: LlmChatRequest): string {
 }
 
 /**
- * Map an Anthropic SSE response body to the neutral `delta`/`done` event stream.
+ * Map an Anthropic SSE response body to the neutral event stream.
  * Shared by the direct provider and the egress-routed one — the parsing is the
  * same whether the bytes came straight from the vendor or relayed through egress.
  */
@@ -101,6 +111,10 @@ export async function* mapAnthropicStream(body: Readable): AsyncIterable<LlmStre
   let cacheReadInputTokens = 0;
   let cacheCreationInputTokens = 0;
   let stopReason = "end_turn";
+  let toolIndex = -1;
+  // Anthropic counts every block (including text), OpenAI counts only calls.
+  let active: number | undefined;
+  let hasArgs = false;
 
   for await (const { data } of parseSse(body)) {
     let event: AnthropicEvent;
@@ -126,7 +140,51 @@ export async function* mapAnthropicStream(body: Readable): AsyncIterable<LlmStre
           "cache_creation_input_tokens",
         );
         break;
+      case "content_block_start":
+        if (event.content_block?.type === "tool_use") {
+          if (
+            active !== undefined ||
+            event.index === undefined ||
+            !event.content_block.id ||
+            !event.content_block.name
+          )
+            throw new LlmProviderError("invalid tool block");
+          active = event.index;
+          hasArgs = false;
+          yield {
+            type: "tool_delta",
+            delta: ToolDeltaSchema.parse({
+              index: ++toolIndex,
+              id: event.content_block.id,
+              name: event.content_block.name,
+              arguments: "",
+            }),
+          };
+        }
+        break;
+      case "content_block_stop":
+        if (active !== undefined) {
+          if (event.index !== active) throw new LlmProviderError("invalid tool block end");
+          if (!hasArgs) yield { type: "tool_delta", delta: { index: toolIndex, arguments: "{}" } };
+          active = undefined;
+        }
+        break;
       case "content_block_delta":
+        if (event.delta?.type === "input_json_delta") {
+          if (
+            active === undefined ||
+            active !== event.index ||
+            typeof event.delta.partial_json !== "string"
+          )
+            throw new LlmProviderError("invalid tool input delta");
+          if (event.delta.partial_json) {
+            hasArgs = true;
+            yield {
+              type: "tool_delta",
+              delta: { index: toolIndex, arguments: event.delta.partial_json },
+            };
+          }
+        }
         if (event.delta?.type === "text_delta" && event.delta.text) {
           yield { type: "delta", text: event.delta.text };
         }
@@ -140,6 +198,7 @@ export async function* mapAnthropicStream(body: Readable): AsyncIterable<LlmStre
       case "error":
         throw new LlmProviderError(`anthropic stream error: ${event.error?.message ?? "unknown"}`);
       case "message_stop":
+        if (active !== undefined) throw new LlmProviderError("unfinished tool block");
         yield {
           type: "done",
           stopReason,
@@ -148,6 +207,7 @@ export async function* mapAnthropicStream(body: Readable): AsyncIterable<LlmStre
         return;
     }
   }
+  if (toolIndex >= 0) throw new LlmProviderError("unfinished tool stream");
   // Stream ended without an explicit message_stop — emit what we have.
   yield {
     type: "done",
@@ -171,17 +231,14 @@ const DEFAULT_REASONING_FLOOR = 25_000;
  * requested so metering has token counts regardless of what the app asked for.
  */
 export function openAiRequestBody(req: LlmChatRequest): string {
-  const messages: Array<{ role: string; content: string }> = [];
-  if (req.system) messages.push({ role: "system", content: req.system });
-  for (const m of req.messages) messages.push({ role: m.role, content: m.content });
-
   const body: Record<string, unknown> = {
     model: req.model,
-    messages,
+    ...openAiConversation(req),
     stream: true,
     stream_options: { include_usage: true },
   };
   const price = priceForModel(req.model);
+  if (price?.toolsRequireNoReasoning && hasFunctionTools(req)) body.reasoning_effort = "none";
   if (price?.reasoning) {
     const floor = price.minCompletionTokens ?? DEFAULT_REASONING_FLOOR;
     body.max_completion_tokens = Math.max(req.maxTokens ?? floor, floor);
@@ -213,20 +270,19 @@ export function openAiRequestBody(req: LlmChatRequest): string {
 /** Map an OpenAI upstream `finish_reason` to the platform-neutral stop reason. */
 function neutralStopReason(finish: string | null): string {
   switch (finish) {
+    case "tool_calls":
+      return "tool_use";
     case "length":
       return "max_tokens";
     case "content_filter":
       return "refusal";
     default:
-      // "stop" and anything unrecognized. Tool-call finishes aren't mapped: the
-      // codec rejects tool use, so they can't occur, and the downstream
-      // (`finishReason`/`outcomeFor`) has no `tool_use` case to carry it to.
       return "end_turn";
   }
 }
 
 /**
- * Map an OpenAI chat/completions SSE body to the neutral `delta`/`done` stream.
+ * Map an OpenAI chat/completions SSE body to the neutral stream.
  * Shared by any OpenAI-compatible upstream (`api.openai.com` today, a Warden URL
  * later). OpenAI's `completion_tokens` already folds reasoning tokens in, so it
  * is used verbatim as the neutral `outputTokens`; OpenAI cache tokens aren't
@@ -252,8 +308,18 @@ export async function* mapOpenAiStream(body: Readable): AsyncIterable<LlmStreamE
     }
     for (const choice of event.choices ?? []) {
       if (choice.delta?.content) yield { type: "delta", text: choice.delta.content };
-      // A structured-output refusal (`delta.refusal`) is a refusal, not content —
-      // meter it as such rather than an empty `ok`.
+      for (const raw of choice.delta?.tool_calls ?? []) {
+        const d = OpenAiCallDeltaSchema.parse(raw);
+        yield {
+          type: "tool_delta",
+          delta: {
+            index: d.index,
+            id: d.id,
+            name: d.function?.name,
+            arguments: d.function?.arguments ?? "",
+          },
+        };
+      }
       if (choice.delta?.refusal) refused = true;
       if (choice.finish_reason) finish = choice.finish_reason;
     }
@@ -287,7 +353,7 @@ export async function* mapOpenAiStream(body: Readable): AsyncIterable<LlmStreamE
 /** The OpenAI chat/completions chunk fields we read (others ignored). */
 interface OpenAiChunk {
   choices?: Array<{
-    delta?: { content?: string; refusal?: string };
+    delta?: { tool_calls?: unknown[]; content?: string; refusal?: string };
     finish_reason?: string | null;
   }>;
   usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } | null;
@@ -407,6 +473,8 @@ export class AnthropicProvider implements LlmProvider {
  * are `unknown` on purpose: they are coerced through {@link wireCount}, never
  * trusted via this cast. */
 interface AnthropicEvent {
+  index?: number;
+  content_block?: { type: string; id?: string; name?: string };
   type: string;
   message?: {
     usage?: {
@@ -416,7 +484,7 @@ interface AnthropicEvent {
       cache_creation_input_tokens?: unknown;
     };
   };
-  delta?: { type?: string; text?: string; stop_reason?: string };
+  delta?: { type?: string; text?: string; partial_json?: string; stop_reason?: string };
   usage?: { output_tokens?: unknown };
   error?: { message?: string };
 }

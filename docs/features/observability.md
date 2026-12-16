@@ -43,7 +43,7 @@ terminates untrusted traffic (decision 4).
 
 | Span | Where |
 | --- | --- |
-| `helix.gateway.llm` / `.fetch` / `.data` | the `/_api/*` handlers |
+| `helix.gateway.llm` / `.fetch` / `.data` | the `/_api/*` handlers. LLM requests with function definitions or tool history set `helix.llm.tools=true`. No tool names, arguments or results are recorded on spans. |
 | `helix.auth.oidc.start` / `.callback`, `helix.auth.handoff.complete` | the auth routes |
 | `helix.auth.connections.proxy` | the auth host's `/connections/*` reverse proxy |
 | `helix.consent.start` | the app host's `/_api/connections/:ref/start` route — the consent popup's prod entry |

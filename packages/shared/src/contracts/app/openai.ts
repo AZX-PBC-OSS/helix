@@ -33,7 +33,7 @@ const COMPAT =
 const CHUNK_STREAM =
   "Sent when `stream` is true. Each event is a `data:` line holding one " +
   "`chat.completion.chunk` (`OpenAiChatCompletionChunk`): the first carries " +
-  "`delta.role`, then one per text delta, then one with `finish_reason`. When " +
+  "`delta.role`, then text or indexed `delta.tool_calls` fragments, then one with `finish_reason`. When " +
   "`stream_options.include_usage` is true a final chunk with empty `choices` carries " +
   "`usage`. The stream ends with `data: [DONE]`. A failure after the stream started is sent " +
   "as one `data:` line holding the OpenAI error envelope, with no `[DONE]`.";
@@ -45,7 +45,7 @@ export const createOpenAiChatCompletion = appRoute({
   tags,
   summary: "Create a chat completion (OpenAI-compatible)",
   description:
-    `${COMPAT}\n\nText chat only: tools, multimodal content, \`json_object\`, and the ` +
+    `${COMPAT}\n\nSupports function tools and tool results. Multimodal content, \`json_object\`, and the ` +
     "sampling parameters the platform cannot honor (`n` other than 1, `seed`, `logit_bias`, the " +
     "penalties, `logprobs`) are refused with a 400 rather than dropped. The request must " +
     "carry the app's own `Origin` (CSRF check).",

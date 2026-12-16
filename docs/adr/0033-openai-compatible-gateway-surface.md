@@ -4,7 +4,7 @@
 
 Accepted. §3's scope clause is amended by
 [ADR-0034](0034-structured-output-on-the-llm-gateway.md): `response_format`
-(structured output) is now served on both surfaces. Tool calling remains deferred.
+(structured output) is now served on both surfaces. [ADR-0059](0059-function-tools.md) adds function calling.
 
 ## Context
 
