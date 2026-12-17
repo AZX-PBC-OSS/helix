@@ -44,7 +44,9 @@ fetch settings. Add the target origin under **Fetch proxy** (`fetch.origins`).
 A new origin goes to an administrator for approval. Origins without
 credentials and origins with a stored secret both work. An origin that uses a
 delegated user connection does not, because no user is present when the job
-runs. The job also counts against the app's `fetch.requestsPerDay` budget.
+runs. If you set the [daily request cap](./manifest#daily-limits)
+(`fetch.requestsPerDay`), each outbound job request counts toward the same
+cap as requests from the app.
 
 **A signed-in user or a dev token.** Jobs belong to the person who started
 them. Only a signed-in user on the app's host, or a developer using a dev

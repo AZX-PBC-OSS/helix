@@ -457,7 +457,9 @@ both need a manifest grant:
     CDN-targeted ones).
 
   The app's own `cookie` and `authorization` headers are never forwarded. Calls
-  are audited and counted against `fetch.requestsPerDay`.
+  are always audited and metered. The [daily request cap](./manifest#daily-limits)
+  (`fetch.requestsPerDay`) is optional. If you omit it, the proxy has no daily
+  request cap.
 
 - **`externalOrigins`** adds an origin to the page's CSP so the browser calls it
   directly. Use it only for public, keyless APIs that allow cross-origin

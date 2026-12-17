@@ -38,7 +38,7 @@ not a bug.
       "sharedReadPrefixes": ["record:"], // every key starting with this prefix
       "sharedWritePrefixes": ["record:"], // same, for writes; REQUIRES writesPerDay
       "writesPerDay": 10000,
-      "bytesPerDay": 50000000
+      "bytesPerDay": 50000000 // accepted but not enforced
     },
     "mcp": [], // accepted but not enforced yet: no MCP transport exists
     "externalOrigins": [], // origins the browser may call directly (adds them to the CSP)
@@ -48,7 +48,7 @@ not a bug.
         { "origin": "https://api.stripe.com", "connection": "stripe-test" }, // stored secret, added server-side
         { "origin": "https://app.acme.example", "provider": "acme", "required": true } // the user's own OAuth connection
       ],
-      "requestsPerDay": 10000
+      "requestsPerDay": 10000 // optional daily request cap; omit for no daily cap
     },
     "shim": { "fetch": false, "connect": false }, // helper scripts the platform adds to your HTML
     "offline": { "scope": "/app/" }, // a service worker supplied by the platform
@@ -93,6 +93,26 @@ A fetch origin can carry one source of credentials, never both:
 - **`provider`** names an OAuth connection provider. The proxy adds **the
   signed-in user's own** token, so each user brings their own access. See
   [Connected accounts](./connected-accounts).
+
+## Daily limits
+
+The portal's **Daily request cap** is `fetch.requestsPerDay`. Leave it off
+or omit the field to keep metering requests without imposing a daily cap.
+To set a cap, enter a positive whole number. The example above allows
+10,000 requests per day across all approved origins, including calls from
+background jobs.
+
+| Manifest field | When required | If omitted |
+| --- | --- | --- |
+| `fetch.requestsPerDay` | Optional | No daily proxy request cap |
+| `data.writesPerDay` | Required when `data.sharedWritePrefixes` contains any prefixes | Otherwise, no daily write cap |
+| `data.bytesPerDay` | Optional | No byte cap. The gateway does not enforce this field even when set. |
+| `llm.dollarsPerDay` | Optional | No daily spend cap or associated hourly burst cap |
+
+Data reads don't count toward the write budget. Once a daily cap is reached,
+the gateway refuses new requests covered by that cap with
+[HTTP 429](./errors). Removing a cap while keeping the capability requires
+admin approval.
 
 ## Visibility
 
