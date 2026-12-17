@@ -27,6 +27,33 @@
             <input id="json-mode" type="checkbox" />
             JSON mode
           </label>
+          <label class="check">
+            <input id="tools-mode" type="checkbox" aria-controls="tools-box" />
+            Browser tools
+          </label>
+        </div>
+        <div id="tools-box" hidden>
+          <p>
+            Try a prompt. Your browser runs the tools and sends the results back for one more reply.
+          </p>
+          <button
+            type="button"
+            data-prompt="Use the dice tool to roll four six-sided dice. Drop the lowest roll and show the remaining total."
+          >
+            Roll 4d6
+          </button>
+          <button
+            type="button"
+            data-prompt="Use the clock tool twice to compare the current time in Tokyo and London. Which city is ahead and by how much?"
+          >
+            Tokyo vs London
+          </button>
+          <button
+            type="button"
+            data-prompt="Use both tools. Roll a 20-sided die and timestamp the result in New York time."
+          >
+            Timestamp a roll
+          </button>
         </div>
         <div id="schema-box" class="schema-box" hidden>
           <label for="schema">

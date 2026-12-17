@@ -1,6 +1,6 @@
 # chatbot
 
-A static chatbot that talks to Claude **through the AZX gateway**, not directly.
+A static chatbot that talks to allowlisted models **through the AZX gateway**, not directly.
 It's the canonical exercise for the M4 LLM proxy: the app holds no vendor key,
 makes a same-origin `POST /_api/openai/v1/chat/completions`, and renders the streamed reply.
 
@@ -23,6 +23,22 @@ browser → edge /_api/openai/v1/chat/completions → egress → model provider
   model that can enforce a schema (`claude-haiku-4-5`, `claude-opus-4-8`,
   `claude-fable-5`, any `gpt-*`/`o*`); others `400`.
 
+## Try browser tools
+
+Select **Browser tools**, choose a sample prompt, then press **Send**.
+Try **Timestamp a roll** to see two functions in one turn. Expand each
+result to inspect the arguments and the JSON returned to the model.
+
+- `roll_dice` rolls 1–12 dice with 2–100 sides each.
+- `world_clock` formats the browser's current time in an IANA time zone.
+
+The first request uses `tool_choice: "auto"`, so the model may answer directly.
+The app assembles streamed arguments by call index and waits for a completed
+`tool_calls` response. It runs up to eight local calls, replays the assistant
+message and matching tool results, then requests a final answer with
+`tool_choice: "none"`. Both requests count against the app's budget.
+JSON mode and browser tools are separate modes. No additional grant is needed.
+
 ## Grant the LLM capability
 
 Unlike `hello-world`/`notes`, this app needs an LLM grant in its manifest
@@ -43,6 +59,7 @@ You can also pass `capabilities` in the `POST /api/v1/apps` create body.
 ```bash
 cd examples/chatbot
 pnpm install --ignore-workspace   # standalone install (not the root workspace)
+pnpm test                         # offline browser tool tests (Node 24)
 pnpm build                        # regenerate dist/ (committed to git)
 
 export HELIX_TOKEN="$PORTAL_DEV_TOKEN"
