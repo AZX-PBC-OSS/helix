@@ -327,3 +327,29 @@ describe("PgUsageStore", () => {
     }
   });
 });
+
+it("drains buffered reads on shutdown and preserves each audit row", async () => {
+  const writer = new PgUsageStore(TEST_DATABASE_URL);
+  const models = ["user.get", "user.list", "shared.get", "shared.list", "shared.query"];
+  for (const model of models) {
+    await writer.record({
+      appId,
+      env: "prod",
+      userOid: "batch-user",
+      userName: null,
+      userEmail: null,
+      userKind: "user",
+      capability: "data",
+      model,
+      inputTokens: 0,
+      outputTokens: 0,
+      outcome: "ok",
+    });
+  }
+  await writer.close();
+  const result = await pool.query(
+    'SELECT model FROM gateway_calls WHERE "appId"=$1 AND "userOid"=$2',
+    [appId, "batch-user"],
+  );
+  expect(result.rows.map((row) => row.model).sort()).toEqual(models.sort());
+});

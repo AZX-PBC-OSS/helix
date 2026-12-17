@@ -1,3 +1,4 @@
+import { ReadAuditBuffer, type AuditRow } from "./readAudit.js";
 import { type Pool } from "pg";
 
 import { type Env, type GatewayOutcome } from "@azx-pbc/shared";
@@ -261,8 +262,11 @@ export interface UsageStore {
 /** The `model` values recorded for app-data write verbs (see dataWritesToday). */
 export const DATA_WRITE_VERBS = ["user.put", "collection.append", "shared.put"] as const;
 
+const readVerbs = new Set(["user.get", "user.list", "shared.get", "shared.list", "shared.query"]);
+
 export class PgUsageStore implements UsageStore {
   #pool: Pool;
+  #reads = new ReadAuditBuffer((rows) => this.#insert(rows));
 
   constructor(databaseUrl: string, opts: EdgePoolOpts = {}) {
     // Spread, don't re-list — see the note in auth/sessions.ts.
@@ -332,21 +336,19 @@ export class PgUsageStore implements UsageStore {
 
   async record(raw: GatewayCallRecord): Promise<void> {
     const call = clampRecord(raw);
-    await withPartition(this.#pool, call.appId, null, call.env, async (client) => {
-      await client.query(
-        // Prisma's @default(uuid()) is client-side, so the raw INSERT supplies
-        // the id itself (gen_random_uuid() — built into Postgres). `env` is set
-        // explicitly (not left to the column default) so a `dev` row satisfies the
-        // helix_dev WITH CHECK (env='dev') — the default 'prod' would fail it.
-        // Optional metering columns fall back to their column defaults / NULL.
-        `INSERT INTO gateway_calls
-           (id, "appId", env, "userOid", "userName", "userEmail", "userKind", capability, model,
-            "inputTokens", "outputTokens",
-            "cacheReadInputTokens", "cacheCreationInputTokens", "costMicroUsd", outcome,
-            "durationMs", "statusCode", "stopReason", "errorDetail", path, method)
-         VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-                 $16, $17, $18, $19, $20)`,
-        [
+    if (call.capability === "data" && call.outcome === "ok" && readVerbs.has(call.model)) {
+      this.#reads.enqueue(call);
+      return;
+    }
+    await this.#insert([call]);
+  }
+
+  async #insert(rows: AuditRow[]) {
+    const first = rows[0]!;
+    await withPartition(this.#pool, first.appId, null, first.env, async (client) => {
+      const values: unknown[] = [];
+      const tuples = rows.map((call) => {
+        const fields = [
           call.appId,
           call.env,
           call.userOid,
@@ -367,12 +369,31 @@ export class PgUsageStore implements UsageStore {
           call.errorDetail ?? null,
           call.path ?? null,
           call.method ?? null,
-        ],
+          call.createdAt?.toISOString() ?? null,
+        ];
+        const placeholders = fields.map((field) => "$" + values.push(field));
+        const timestamp = placeholders.pop();
+        return `(gen_random_uuid(), ${placeholders.join(", ")}, COALESCE(${timestamp}::timestamp, LOCALTIMESTAMP))`;
+      });
+      await client.query(
+        // Prisma's @default(uuid()) is client-side, so the raw INSERT supplies
+        // the id itself (gen_random_uuid() — built into Postgres). `env` is set
+        // explicitly (not left to the column default) so a `dev` row satisfies the
+        // helix_dev WITH CHECK (env='dev') — the default 'prod' would fail it.
+        // Optional metering columns fall back to their column defaults / NULL.
+        `INSERT INTO gateway_calls
+           (id, "appId", env, "userOid", "userName", "userEmail", "userKind", capability, model,
+            "inputTokens", "outputTokens",
+            "cacheReadInputTokens", "cacheCreationInputTokens", "costMicroUsd", outcome,
+            "durationMs", "statusCode", "stopReason", "errorDetail", path, method, "createdAt")
+         VALUES ${tuples.join(", ")}`,
+        values,
       );
     });
   }
 
   async close(): Promise<void> {
+    await this.#reads.close();
     await this.#pool.end();
   }
 }

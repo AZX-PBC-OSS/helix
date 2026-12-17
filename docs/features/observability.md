@@ -382,6 +382,7 @@ looked up:
 | `helix.registry.stale_for_ms` | observable gauge | — |
 | `helix.registry.load_failures` | counter | `outcome` |
 | `helix.gateway.calls` | counter | `capability`, `outcome`, `appId` |
+| `helix.gateway.audit.drops` | counter | Read audit events dropped at capacity or unconfirmed after insert failure. `reason` is `capacity` or `insert_failed`. |
 | `helix.gateway.duration` | histogram (ms) | `capability`, `outcome` |
 | `helix.egress.proxy.duration` | histogram (ms) | `outcome` |
 | `helix.egress.exchanges` | counter | `outcome`, `env` |

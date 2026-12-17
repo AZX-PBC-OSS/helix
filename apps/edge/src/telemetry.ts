@@ -18,6 +18,7 @@ import {
   INSTR_EDGE_HEAP_USED_BYTES,
   INSTR_EDGE_HEAP_LIMIT_BYTES,
   INSTR_GATEWAY_CALLS,
+  INSTR_GATEWAY_AUDIT_DROPS,
   INSTR_GATEWAY_DURATION,
   INSTR_JOBS_BURN_SWEEPS,
   INSTR_JOBS_CALLBACKS,
@@ -57,6 +58,7 @@ export interface EdgeInstruments {
   heapLimit: ObservableGauge;
   /** `capability`, `outcome`, `appId`. */
   gatewayCalls: Counter;
+  auditDrops: Counter;
   /** `capability`, `outcome` — no `appId`, per ADR-0037 decision 8's table. */
   gatewayDuration: Histogram;
   /** `outcome` ∈ `REGISTRY_LOAD_OUTCOMES`. */
@@ -158,6 +160,9 @@ export function instruments(): EdgeInstruments {
     heapLimit: meter.createObservableGauge(INSTR_EDGE_HEAP_LIMIT_BYTES, {
       description: "V8 heap size limit.",
       unit: "By",
+    }),
+    auditDrops: meter.createCounter(INSTR_GATEWAY_AUDIT_DROPS, {
+      description: "Read audit events discarded or unconfirmed after a failed insert",
     }),
     gatewayCalls: meter.createCounter(INSTR_GATEWAY_CALLS, {
       description: "Gateway calls by capability and outcome. Operational only — never billing.",

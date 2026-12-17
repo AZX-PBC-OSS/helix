@@ -26,6 +26,7 @@
  */
 export const INSTR_REGISTRY_STALE_FOR_MS = "helix.registry.stale_for_ms";
 export const INSTR_REGISTRY_LOAD_FAILURES = "helix.registry.load_failures";
+export const INSTR_GATEWAY_AUDIT_DROPS = "helix.gateway.audit.drops";
 export const INSTR_GATEWAY_CALLS = "helix.gateway.calls";
 export const INSTR_GATEWAY_DURATION = "helix.gateway.duration";
 export const INSTR_EGRESS_PROXY_DURATION = "helix.egress.proxy.duration";
