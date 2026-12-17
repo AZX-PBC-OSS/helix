@@ -308,8 +308,8 @@ export class PgUsageStore implements UsageStore {
         `SELECT COUNT(*)::int AS n
          FROM gateway_calls
          WHERE "appId" = $1 AND env = $2 AND capability = 'data' AND outcome = 'ok'
-           AND model = ANY($3) AND "createdAt" >= date_trunc('day', now())`,
-        [appId, env, DATA_WRITE_VERBS],
+           AND model IN (${DATA_WRITE_VERBS.map((verb) => `'${verb}'`).join(", ")}) AND "createdAt" >= date_trunc('day', now())`,
+        [appId, env],
       );
       const row = result.rows[0] as { n: string | number } | undefined;
       return row ? Number(row.n) : 0;
