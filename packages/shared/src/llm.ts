@@ -11,11 +11,58 @@ import { z } from "zod";
  * boundary on the way in, and on clients/tests via the inferred types.
  */
 
-/** A single conversational turn. `system` is carried top-level, not as a role. */
-export const LlmMessageSchema = z.object({
-  role: z.enum(["user", "assistant"]),
-  content: z.string().min(1),
+export const ToolNameSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
+export const ToolIdSchema = z.string().min(1).max(256);
+export const ToolCallSchema = z.object({
+  id: ToolIdSchema,
+  name: ToolNameSchema,
+  arguments: z.string(),
 });
+export type ToolCall = z.infer<typeof ToolCallSchema>;
+export const ToolDeltaSchema = z.object({
+  index: z.int().min(0).max(127),
+  id: ToolIdSchema.optional(),
+  name: ToolNameSchema.optional(),
+  arguments: z.string(),
+});
+export type ToolDelta = z.infer<typeof ToolDeltaSchema>;
+
+function objectArguments(value: string) {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+export const LlmMessageSchema = z.discriminatedUnion("role", [
+  z.object({
+    role: z.literal("user"),
+    content: z.string().min(1),
+    toolCalls: z.never().optional(),
+    toolCallId: z.never().optional(),
+  }),
+  z.object({
+    role: z.literal("assistant"),
+    content: z.string().nullish(),
+    toolCalls: z
+      .array(
+        ToolCallSchema.extend({
+          arguments: z.string().refine(objectArguments, "expected JSON object arguments"),
+        }),
+      )
+      .min(1)
+      .max(128)
+      .optional(),
+    toolCallId: z.never().optional(),
+  }),
+  z.object({
+    role: z.literal("tool"),
+    content: z.string(),
+    toolCallId: ToolIdSchema,
+    toolCalls: z.never().optional(),
+  }),
+]);
 export type LlmMessage = z.infer<typeof LlmMessageSchema>;
 
 /**
@@ -45,6 +92,7 @@ const MAX_SCHEMA_DEPTH = 12;
 
 /** Deepest nesting level in `value`, bailing out as soon as the cap is passed. */
 function schemaDepth(value: unknown, depth = 1): number {
+  if (depth > MAX_SCHEMA_DEPTH) return depth;
   if (value === null || typeof value !== "object") return depth;
   let deepest = depth;
   for (const child of Object.values(value)) {
@@ -99,6 +147,13 @@ export const LlmResponseFormatSchema = z.object({
 });
 export type LlmResponseFormat = z.infer<typeof LlmResponseFormatSchema>;
 
+export const FunctionToolSchema = z.object({
+  name: ToolNameSchema,
+  description: z.string().optional(),
+  parameters: LlmResponseFormatSchema.shape.schema.optional(),
+  strict: z.boolean().nullish(),
+});
+
 /**
  * `POST /_api/llm/chat` request body. `model` is matched against the app's
  * per-app allowlist (manifest `capabilities.llm.models`) before anything is
@@ -111,7 +166,12 @@ export type LlmResponseFormat = z.infer<typeof LlmResponseFormatSchema>;
  * endpoint). `temperature`/`topP`/`stop` are optional sampling controls forwarded
  * to whichever vendor serves the model.
  */
-export const LlmChatRequestSchema = z.object({
+const request = z.object({
+  tools: z.array(FunctionToolSchema).max(128).optional(),
+  toolChoice: z
+    .union([z.enum(["auto", "none", "required"]), z.object({ name: ToolNameSchema })])
+    .optional(),
+  parallelToolCalls: z.boolean().optional(),
   model: z.string().min(1),
   messages: z.array(LlmMessageSchema).min(1),
   /** Optional system prompt; maps to the vendor's system channel. */
@@ -133,10 +193,39 @@ export const LlmChatRequestSchema = z.object({
   /** SSE streaming (default) vs a single JSON body. */
   stream: z.boolean().default(true),
 });
+export const LlmChatRequestSchema = request.superRefine((req, ctx) => {
+  const fail = (field: string, message: string) =>
+    ctx.addIssue({ code: "custom", path: [field], message });
+  const names = new Set(req.tools?.map((t) => t.name));
+  if (names.size !== (req.tools?.length ?? 0)) fail("tools", "duplicate tool name");
+  if (
+    req.toolChoice &&
+    req.toolChoice !== "none" &&
+    (!names.size || (typeof req.toolChoice === "object" && !names.has(req.toolChoice.name)))
+  )
+    fail("toolChoice", "tool choice requires a matching definition");
+  const pending = new Set<string>();
+  for (const m of req.messages) {
+    if (m.role === "tool") {
+      if (!pending.delete(m.toolCallId)) return fail("messages", "unexpected tool result");
+      continue;
+    }
+    if (pending.size) return fail("messages", "missing tool result");
+    if (m.role === "assistant") {
+      if (!m.content && !m.toolCalls) return fail("messages", "assistant needs text or tool calls");
+      for (const call of m.toolCalls ?? []) {
+        if (pending.has(call.id)) return fail("messages", "duplicate tool call id");
+        pending.add(call.id);
+      }
+    }
+  }
+  if (pending.size) fail("messages", "missing tool result");
+});
 export type LlmChatRequest = z.infer<typeof LlmChatRequestSchema>;
 
 /** Non-streaming `POST /_api/llm/chat` response. */
 export const LlmChatResponseSchema = z.object({
+  toolCalls: z.array(ToolCallSchema).optional(),
   model: z.string(),
   content: z.string(),
   stopReason: z.string(),
@@ -150,6 +239,7 @@ export type LlmChatResponse = z.infer<typeof LlmChatResponseSchema>;
  * handles it:
  *
  *   event: delta   data: { "text": "..." }      (zero or more)
+ *   event: tool_delta data: { "index", "id"?, "name"?, "arguments" }
  *   event: done    data: { "stopReason", "usage" }   (terminal, success)
  *   event: error   data: { "code", "message" }       (terminal, failure)
  */
@@ -169,4 +259,4 @@ export const LlmStreamErrorSchema = z.object({
 export type LlmStreamError = z.infer<typeof LlmStreamErrorSchema>;
 
 /** SSE event names the edge emits — shared so clients/tests don't hardcode strings. */
-export const LLM_STREAM_EVENTS = ["delta", "done", "error"] as const;
+export const LLM_STREAM_EVENTS = ["delta", "tool_delta", "done", "error"] as const;

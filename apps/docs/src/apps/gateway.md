@@ -115,7 +115,7 @@ covers reasoning and visible output together; it is currently 25,000 tokens.
 
 ### What is supported
 
-The API covers **text chat and structured output**:
+The API covers **text chat, function tools and structured output**:
 
 - `system` and `developer` messages. Both become the model's system prompt.
 - `temperature`, `top_p`, `stop`, `stream`, and
@@ -123,7 +123,7 @@ The API covers **text chat and structured output**:
 - `response_format` with `json_schema`. See [Structured output](#structured-output).
 
 The following unsupported features are **refused with a `400`**, and
-`error.param` names the field: tools and function calling, image or other
+`error.param` names the field: image or other
 array `content`, `n` other than `1`, `seed`, `logit_bias`, `presence_penalty`,
 `frequency_penalty`, `logprobs`, `top_logprobs`, and
 `response_format: { type: "json_object" }`. Explicit defaults are accepted:
@@ -148,6 +148,68 @@ If it fails mid-stream, the stream ends with an error object instead of
 
 Without `stream`, the default is `false`, and you get a single
 `chat.completion` body.
+
+### Function tools
+
+Declare functions in `tools`. The model requests calls and your app runs them.
+For example, to look up weather with a browser function named `weather`:
+
+```js
+const model = "claude-sonnet-5"; // Choose a model allowed for this app.
+const messages = [{ role: "user", content: "What is the weather in Paris?" }];
+const tools = [
+  {
+    type: "function",
+    function: {
+      name: "weather",
+      parameters: {
+        type: "object",
+        properties: { city: { type: "string" } },
+        required: ["city"],
+      },
+    },
+  },
+];
+const chat = (tool_choice) =>
+  client.chat.completions.create({ model, messages, tools, tool_choice });
+const first = await chat("required");
+if (first.choices[0].finish_reason === "tool_calls") {
+  const assistant = first.choices[0].message;
+  messages.push(assistant);
+  for (const call of assistant.tool_calls) {
+    if (call.function.name !== "weather") throw Error("Unexpected function");
+    const { city } = JSON.parse(call.function.arguments);
+    if (typeof city !== "string") throw Error("Expected a city");
+    const content = JSON.stringify(await weather(city));
+    messages.push({ role: "tool", tool_call_id: call.id, content });
+  }
+  const final = await chat("none");
+  console.log(final.choices[0].message.content);
+}
+```
+
+Use `auto`, `none`, `required`, or `{ type: "function", function: { name: "weather" } }`
+for `tool_choice`. Set `parallel_tool_calls: false` to limit calls to one per turn.
+Tool definitions and results count toward input usage. Generated calls count
+toward output usage. Each request uses the existing LLM grant and budget.
+On Luna and Terra, tool conversations run with reasoning effort set to none.
+
+When streaming, append `delta.tool_calls[].function.arguments` by call index.
+Wait for a successful finish with `finish_reason: "tool_calls"` before parsing.
+Treat arguments as untrusted and confirm sensitive actions with the user.
+Return one string result per call before adding a new turn.
+
+On `/_api/llm/chat`, pass the inner function objects in `tools`, use `toolChoice`
+(a string or `{ name }`) and `parallelToolCalls`. The assistant returns
+`toolCalls: [{ id, name, arguments }]` with `stopReason: "tool_use"`. Replay
+these fields on an assistant message and reply with `{ role: "tool", toolCallId, content }`.
+Streamed `tool_delta` events carry `index`, an argument fragment in `arguments`,
+and the initial `id` and `name` for each call.
+
+Both APIs accept up to 128 uniquely named functions. Parameter schemas
+must be objects up to 32,768 serialized characters and depth 12. Replayed
+arguments must encode a JSON object and fit within the request body limit.
+Only client functions are supported.
 
 ### Structured output
 

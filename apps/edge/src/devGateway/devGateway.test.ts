@@ -12,6 +12,7 @@ import { testDevGatewayConfig } from "../test/config.js";
 import { FakeAppDataStore, FakeRegistry, FakeUsageStore, registryEntry } from "../test/fakes.js";
 import { TRUST_PROXY_CHECK_NAME, TRUST_PROXY_WINDOW } from "../routing/trustProxyHealth.js";
 import type { AppDataStore, PutResult, SharedKeyPage, StoredValue } from "../gateway/data.js";
+import type { LlmProvider } from "../gateway/provider.js";
 import type { EgressProvider, EgressRequest, EgressResponse } from "../gateway/egressProvider.js";
 import { deriveInstructionKey } from "../gateway/instruction.js";
 import type { ProxiedOriginCredential } from "../registry/projection.js";
@@ -94,11 +95,16 @@ function past(): Date {
   return new Date(Date.now() - 60_000);
 }
 
-function build(devTokens: FakeDevTokenStore, store: AppDataStore = new FakeAppDataStore()) {
+function build(
+  devTokens: FakeDevTokenStore,
+  store: AppDataStore = new FakeAppDataStore(),
+  llmProvider: LlmProvider | null = null,
+) {
   const registry = new FakeRegistry([
     registryEntry({
       slug: "myapp",
       appId: APP_A,
+      llm: llmProvider ? { models: ["claude-sonnet-5"], dollarsPerDay: 1 } : null,
       data: {
         user: true,
         collections: [],
@@ -127,7 +133,7 @@ function build(devTokens: FakeDevTokenStore, store: AppDataStore = new FakeAppDa
     devTokens,
     appData: store,
     usage: new FakeUsageStore(),
-    llmProvider: null,
+    llmProvider,
     egress: null,
     instructionKey: null,
     jobsForwarder: null,
@@ -602,4 +608,62 @@ describe("dev-gateway delegated fetch minting", () => {
     );
     await app.close();
   });
+});
+
+describe("dev-gateway function calls", () => {
+  it.each(["llm/chat", "openai/v1/chat/completions"])(
+    "streams a tool-only response with CORS on %s",
+    async (path) => {
+      const tokens = new FakeDevTokenStore();
+      const token = newDevToken();
+      tokens.add(token, {
+        appId: APP_A,
+        developerOid: "dev@example.test",
+        origins: [GOOD_ORIGIN],
+        expiresAt: future(),
+        revokedAt: null,
+      });
+      const app = build(tokens, undefined, {
+        async *stream(req, opts) {
+          expect(opts.env).toBe("dev");
+          expect(req.tools).toEqual([{ name: "weather" }]);
+          yield {
+            type: "tool_delta",
+            delta: { index: 0, id: "c", name: "weather", arguments: "{}" },
+          };
+          yield {
+            type: "done",
+            stopReason: "tool_use",
+            usage: {
+              inputTokens: 3,
+              outputTokens: 4,
+              cacheCreationInputTokens: 0,
+              cacheReadInputTokens: 0,
+            },
+          };
+        },
+        async close() {},
+      });
+      const native = path === "llm/chat";
+      const fn = { name: "weather" };
+      const res = await app.inject({
+        method: "POST",
+        url: "/myapp/_api/" + path,
+        headers: { origin: GOOD_ORIGIN, authorization: "Bearer " + token },
+        payload: {
+          model: "claude-sonnet-5",
+          stream: true,
+          messages: [{ role: "user", content: "Weather?" }],
+          tools: [native ? fn : { type: "function", function: fn }],
+        },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.headers["access-control-allow-origin"]).toBe(GOOD_ORIGIN);
+      expect(res.body).toContain(native ? "event: tool_delta" : '"tool_calls":[');
+      expect(res.body).toContain(
+        native ? '"stopReason":"tool_use"' : '"finish_reason":"tool_calls"',
+      );
+      await app.close();
+    },
+  );
 });

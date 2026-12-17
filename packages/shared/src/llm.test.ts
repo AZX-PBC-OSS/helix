@@ -156,3 +156,56 @@ describe("LlmChatResponseSchema / stream done", () => {
     ).toBe(3);
   });
 });
+
+describe("native function tools", () => {
+  const user = { role: "user", content: "hello" };
+  const tool = { name: "hello" };
+  const chat = { model: "claude-sonnet-5", messages: [user], tools: [tool] };
+  const call = { id: "c", name: tool.name, arguments: "{}" };
+  const answer = { role: "tool", content: "", toolCallId: "c" };
+  it.each([JSON.stringify({ s: "x".repeat(40000) }), '{"x":'.repeat(14) + "0" + "}".repeat(14)])(
+    "replays arguments beyond the parameter schema budget %#",
+    (args) => {
+      expect(
+        LlmChatRequestSchema.safeParse({
+          ...chat,
+          messages: [
+            user,
+            { role: "assistant", toolCalls: [{ ...call, arguments: args }] },
+            answer,
+          ],
+        }).success,
+      ).toBe(true);
+    },
+  );
+  it("accepts history after definitions have been removed", () => {
+    expect(
+      LlmChatRequestSchema.safeParse({
+        model: chat.model,
+        messages: [user, { role: "assistant", toolCalls: [call] }, answer],
+      }).success,
+    ).toBe(true);
+  });
+  it.each([
+    { tools: Array.from({ length: 129 }, (_, i) => ({ name: "f" + i })) },
+    { tools: [{ ...tool, parameters: { type: "array" } }] },
+    { tools: [{ ...tool, parameters: { type: "object", description: "x".repeat(32768) } }] },
+    {
+      tools: [
+        {
+          ...tool,
+          parameters: {
+            type: "object",
+            properties: JSON.parse("[".repeat(14) + "0" + "]".repeat(14)),
+          },
+        },
+      ],
+    },
+    { messages: [{ ...user, toolCalls: [call] }] },
+    { messages: [{ role: "assistant", content: null }] },
+    { messages: [{ role: "assistant", toolCalls: [call] }, answer, answer] },
+    { toolChoice: { name: "unknown" } },
+  ])("rejects invalid native request %#", (override) => {
+    expect(LlmChatRequestSchema.safeParse({ ...chat, ...override }).success).toBe(false);
+  });
+});

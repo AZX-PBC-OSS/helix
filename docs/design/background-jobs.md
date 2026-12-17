@@ -37,13 +37,11 @@ Three properties of the reference implementation are worth carrying forward beca
 
 This is the one capability job #1 needs that the LLM gateway does not have, and the research changed the recommendation, so it is worked in full.
 
-### 2.1 It is not the tool use the gateway rejects
+### 2.1 Provider search and client functions
 
-`tools` / `tool_choice` are declared in `packages/shared/src/llmOpenai.ts` specifically so the codec can `400` them. That rejection is about **app-defined function calling**: the model asks the caller to run a function, the caller runs it and calls back, repeat. On this platform the caller would be untrusted app code, so the loop is a real design problem.
+[Client functions](../adr/0059-function-tools.md) run in the app. The model asks the app to run a function and the app submits its result in another request.
 
-**Provider-side search is a different thing.** The vendor runs the searches inside its own infrastructure and returns a completed response. Nothing of ours executes, nothing app-defined is involved, and there is no callback. From the gateway's side it is closer to a flag on the request than to a tool loop.
-
-The distinction matters enough to state plainly, because scoping them as one feature would make job #1 depend on the hardest thing in the LLM roadmap rather than one of the easier ones.
+For provider-side search, the vendor runs the searches inside its own infrastructure and returns a completed response. Helix does not run a callback or execute app code.
 
 ### 2.2 The one place it *is* a loop: `pause_turn`
 

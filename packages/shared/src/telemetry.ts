@@ -77,6 +77,7 @@ export const ATTR_TARGET_PATH = "helix.target.path";
 export const ATTR_CONNECTION = "helix.connection";
 export const ATTR_UPSTREAM_STATUS = "helix.upstream.status";
 export const ATTR_CLIENT_DISCONNECTED = "helix.client_disconnected";
+export const ATTR_LLM_TOOLS = "helix.llm.tools";
 /**
  * How egress sourced the injected credential — `secret` (a sealed `app_secrets`
  * row), `managed-identity` (a minted Entra token, ADR-0046), or `delegated`

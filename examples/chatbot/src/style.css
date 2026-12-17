@@ -19,7 +19,12 @@ body {
   min-height: 100vh;
   background: var(--bg);
   color: var(--text);
-  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font:
+    16px/1.5 system-ui,
+    -apple-system,
+    "Segoe UI",
+    Roboto,
+    sans-serif;
   display: flex;
   justify-content: center;
 }
@@ -222,4 +227,58 @@ header h1 {
 #send:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+[hidden] {
+  display: none;
+}
+#tools-box {
+  padding: 0.8rem;
+  margin-bottom: 0.8rem;
+  background: var(--panel);
+  border-radius: 12px;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+#tools-box p {
+  margin: 0 0 0.45rem;
+}
+#tools-box button {
+  font: inherit;
+  color: var(--accent);
+  background: transparent;
+  border: 1px solid #26605f;
+  border-radius: 18px;
+  margin: 0.2rem 0.2rem 0.2rem 0;
+  padding: 0.35rem 0.7rem;
+  cursor: pointer;
+}
+#tools-box button:hover {
+  background: #134044;
+}
+#tools-box button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.bubble.tool {
+  background: var(--panel);
+  border-left: 3px solid var(--accent);
+  border-radius: 4px 12px 12px 4px;
+  font:
+    0.85rem/1.6 ui-monospace,
+    monospace;
+  overflow-wrap: anywhere;
+}
+.bubble.tool summary {
+  cursor: pointer;
+  color: var(--accent);
+  font: 600 0.88rem/1.8 system-ui;
+}
+.bubble.tool pre {
+  white-space: pre-wrap;
+  margin: 0.25rem 0;
+  color: var(--muted);
+}
+#chat-input {
+  min-width: 0;
 }

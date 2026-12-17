@@ -56,7 +56,7 @@ export interface paths {
      * Create a chat completion (OpenAI-compatible)
      * @description The recommended way to call a model, for every model the deployment serves, Claude included. An OpenAI-compatible subset over the same policy, budget and metering as the legacy `/_api/llm/chat`. Point an OpenAI client's `baseURL` at `<app origin>/_api/openai/v1`; the session cookie authenticates, and the SDK's `apiKey` is ignored. Errors raised by this surface use OpenAI's error envelope; the session gate's 401, JSON body-parser errors, and the edge's 500 keep the platform's `ApiError` envelope. Routing failures may return plain text or HTML.
      *
-     *     Text chat only: tools, multimodal content, `json_object`, and the sampling parameters the platform cannot honor (`n` other than 1, `seed`, `logit_bias`, the penalties, `logprobs`) are refused with a 400 rather than dropped. The request must carry the app's own `Origin` (CSRF check).
+     *     Supports function tools and tool results. Multimodal content, `json_object`, and the sampling parameters the platform cannot honor (`n` other than 1, `seed`, `logit_bias`, the penalties, `logprobs`) are refused with a 400 rather than dropped. The request must carry the app's own `Origin` (CSRF check).
      *
      *     Public apps accept anonymous callers; every other visibility mode requires the app's session.
      */
@@ -792,12 +792,48 @@ export interface operations {
     requestBody: {
       content: {
         "application/json": {
-          model: string;
-          messages: {
-            /** @enum {string} */
-            role: "user" | "assistant";
-            content: string;
+          tools?: {
+            name: string;
+            description?: string;
+            parameters?: {
+              [key: string]: unknown;
+            };
+            strict?: boolean | null;
           }[];
+          toolChoice?:
+            | ("auto" | "none" | "required")
+            | {
+                name: string;
+              };
+          parallelToolCalls?: boolean;
+          model: string;
+          messages: (
+            | {
+                /** @constant */
+                role: "user";
+                content: string;
+                toolCalls?: unknown;
+                toolCallId?: unknown;
+              }
+            | {
+                /** @constant */
+                role: "assistant";
+                content?: string | null;
+                toolCalls?: {
+                  id: string;
+                  name: string;
+                  arguments: string;
+                }[];
+                toolCallId?: unknown;
+              }
+            | {
+                /** @constant */
+                role: "tool";
+                content: string;
+                toolCallId: string;
+                toolCalls?: unknown;
+              }
+          )[];
           system?: string;
           maxTokens?: number;
           temperature?: number;
@@ -824,6 +860,7 @@ export interface operations {
        *     - `text/event-stream`: Sent when `stream` is true (the default). Named events, each `data:` line one JSON object:
        *
        *     - `event: delta` — `{ text }` (`LlmStreamDelta`), zero or more.
+       *     - `event: tool_delta` — `{ index, id?, name?, arguments }`. Append argument fragments by index.
        *     - `event: done` — `{ stopReason, usage }` (`LlmStreamDone`), terminal on success.
        *     - `event: error` — `{ code, message }` (`LlmStreamError`), terminal on a failure after the stream started.
        *
@@ -835,6 +872,11 @@ export interface operations {
         };
         content: {
           "application/json": {
+            toolCalls?: {
+              id: string;
+              name: string;
+              arguments: string;
+            }[];
             model: string;
             content: string;
             stopReason: string;
@@ -994,7 +1036,17 @@ export interface operations {
             /** @enum {string} */
             role: "system" | "developer" | "user" | "assistant" | "tool";
             content?: (string | unknown[]) | null;
-            tool_calls?: unknown[];
+            tool_calls?:
+              | {
+                  /** @constant */
+                  type: "function";
+                  id: string;
+                  function: {
+                    name: string;
+                    arguments: string;
+                  };
+                }[]
+              | null;
             tool_call_id?: string;
             name?: string;
           }[];
@@ -1007,8 +1059,28 @@ export interface operations {
           stream_options?: {
             include_usage?: boolean;
           };
-          tools?: unknown[];
-          tool_choice?: unknown;
+          tools?: {
+            /** @constant */
+            type: "function";
+            function: {
+              name: string;
+              description?: string;
+              parameters?: {
+                [key: string]: unknown;
+              };
+              strict?: boolean | null;
+            };
+          }[];
+          tool_choice?:
+            | ("auto" | "none" | "required")
+            | {
+                /** @constant */
+                type: "function";
+                function: {
+                  name: string;
+                };
+              };
+          parallel_tool_calls?: boolean;
           response_format?:
             | (
                 | {
@@ -1048,7 +1120,7 @@ export interface operations {
        * @description The completion: a JSON body unless `stream` is true.
        *
        *     - `application/json`: A `chat.completion` object.
-       *     - `text/event-stream`: Sent when `stream` is true. Each event is a `data:` line holding one `chat.completion.chunk` (`OpenAiChatCompletionChunk`): the first carries `delta.role`, then one per text delta, then one with `finish_reason`. When `stream_options.include_usage` is true a final chunk with empty `choices` carries `usage`. The stream ends with `data: [DONE]`. A failure after the stream started is sent as one `data:` line holding the OpenAI error envelope, with no `[DONE]`.
+       *     - `text/event-stream`: Sent when `stream` is true. Each event is a `data:` line holding one `chat.completion.chunk` (`OpenAiChatCompletionChunk`): the first carries `delta.role`, then text or indexed `delta.tool_calls` fragments, then one with `finish_reason`. When `stream_options.include_usage` is true a final chunk with empty `choices` carries `usage`. The stream ends with `data: [DONE]`. A failure after the stream started is sent as one `data:` line holding the OpenAI error envelope, with no `[DONE]`.
        */
       200: {
         headers: {
@@ -1066,7 +1138,16 @@ export interface operations {
               message: {
                 /** @constant */
                 role: "assistant";
-                content: string;
+                content: string | null;
+                tool_calls?: {
+                  /** @constant */
+                  type: "function";
+                  id: string;
+                  function: {
+                    name: string;
+                    arguments: string;
+                  };
+                }[];
               };
               finish_reason: string;
             }[];

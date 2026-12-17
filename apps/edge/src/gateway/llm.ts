@@ -18,6 +18,7 @@ import { nativeCodec, type LlmWireCodec, type LlmWireContext } from "./llmCodec.
 import { errorDetailOf, meterGatewayCall, type GatewayOutcome, type UsageStore } from "./usage.js";
 import { trace } from "@opentelemetry/api";
 import {
+  ATTR_LLM_TOOLS,
   ATTR_APP_SLUG,
   ATTR_CAPABILITY,
   ATTR_CLIENT_DISCONNECTED,
@@ -25,6 +26,7 @@ import {
   SPAN_LLM,
 } from "@azx-pbc/shared/telemetry";
 import { withRootSpan } from "../telemetry.js";
+import { hasFunctionTools, ToolCalls } from "./toolCalls.js";
 
 /**
  * `POST /_api/llm/chat` — the gateway's LLM capability (architecture §6.1,
@@ -136,6 +138,8 @@ export function makeLlmHandler(
       return;
     }
     const chat = parsed.chat;
+    const hasTools = hasFunctionTools(chat);
+    if (hasTools) trace.getActiveSpan()?.setAttribute(ATTR_LLM_TOOLS, true);
 
     // Authz: the app must hold an LLM grant and the model must be allowlisted
     // (manifest capabilities.llm — §6.3).
@@ -323,7 +327,14 @@ export function makeLlmHandler(
 
     // Whether a schema was requested, so an upstream 400 can name the likely cause
     // (ADR-0034) without blaming a schema the app never sent.
-    const structured = chat.responseFormat !== undefined;
+    const structured = chat.responseFormat !== undefined && !hasTools;
+    const tools = new ToolCalls(!chat.stream);
+    // Vendor diagnostics can quote private function arguments or results.
+    const errorDetail = (err: unknown) => {
+      if (!hasTools) return errorDetailOf(err);
+      const status = err instanceof LlmProviderError ? err.upstreamStatus : undefined;
+      return status ? `tool conversation failed (${status})` : "tool conversation failed";
+    };
 
     if (chat.stream) {
       let started = false;
@@ -338,6 +349,10 @@ export function makeLlmHandler(
           if (ev.type === "delta") {
             start();
             codec.writeDelta(reply, ctx, ev.text);
+          } else if (ev.type === "tool_delta") {
+            const delta = tools.add(ev.delta);
+            start();
+            codec.writeToolDelta(reply, ctx, delta);
           } else {
             Object.assign(finalUsage, ev.usage);
             finalStopReason = ev.stopReason;
@@ -348,6 +363,7 @@ export function makeLlmHandler(
         codec.endStream(reply);
         await recordOnce(outcomeFor(finalStopReason));
       } catch (err) {
+        if (err instanceof LlmProviderError && err.usage) Object.assign(finalUsage, err.usage);
         // The app hung up: the abort above is what ended this stream, so there is
         // no upstream failure to describe and no socket left to describe it on.
         // Meter it as an `error` carrying a distinct detail — `GatewayOutcome` has
@@ -357,7 +373,7 @@ export function makeLlmHandler(
           await recordOnce("error", { errorDetail: CLIENT_DISCONNECTED });
           return;
         }
-        await recordOnce("error", { errorDetail: errorDetailOf(err) });
+        await recordOnce("error", { errorDetail: errorDetail(err) });
         const { status, code, message, param, retryAfter } = describeError(err, { structured });
         if (!started) {
           // `start()` is lazy, so a failure before the first delta has written
@@ -379,6 +395,7 @@ export function makeLlmHandler(
     try {
       for await (const ev of events) {
         if (ev.type === "delta") content += ev.text;
+        else if (ev.type === "tool_delta") tools.add(ev.delta);
         else {
           Object.assign(finalUsage, ev.usage);
           finalStopReason = ev.stopReason;
@@ -387,16 +404,18 @@ export function makeLlmHandler(
       await recordOnce(outcomeFor(finalStopReason));
       codec.sendResponse(reply, ctx, {
         content,
+        toolCalls: tools.calls.length ? tools.calls : undefined,
         stopReason: finalStopReason,
         usage: finalUsage,
       });
     } catch (err) {
+      if (err instanceof LlmProviderError && err.usage) Object.assign(finalUsage, err.usage);
       // As above: our own abort ended this, not the vendor.
       if (clientGone) {
         await recordOnce("error", { errorDetail: CLIENT_DISCONNECTED });
         return;
       }
-      await recordOnce("error", { errorDetail: errorDetailOf(err) });
+      await recordOnce("error", { errorDetail: errorDetail(err) });
       const { status, code, message, param, retryAfter } = describeError(err, { structured });
       // 502 for upstream failures, 400 when the vendor rejected the app's request,
       // 429 (with retry-after) when it throttled one; the code stays within the

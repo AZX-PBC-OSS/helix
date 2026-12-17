@@ -1,4 +1,5 @@
 import "./style.css";
+import { CallBatch, tools, runTool, type Call, type Fragment } from "./tools.js";
 
 /**
  * A static chatbot that calls an LLM through the AZX gateway. There is no API
@@ -12,10 +13,12 @@ import "./style.css";
  */
 
 type Role = "user" | "assistant";
-interface Message {
-  role: Role;
-  content: string;
-}
+type Message =
+  | { role: Role; content: string }
+  | { role: "assistant"; content: string | null; tool_calls: Call[] }
+  | { role: "tool"; tool_call_id: string; content: string };
+const toolMode = document.querySelector<HTMLInputElement>("#tools-mode")!;
+const toolBox = document.querySelector<HTMLElement>("#tools-box")!;
 
 const messagesEl = document.querySelector<HTMLUListElement>("#messages")!;
 const form = document.querySelector<HTMLFormElement>("#chat-form")!;
@@ -31,7 +34,7 @@ const schemaStatusEl = document.querySelector<HTMLParagraphElement>("#schema-sta
 const history: Message[] = [];
 
 /** Append a bubble and return its content node so streaming can grow it. */
-function addBubble(role: Role | "error", text = ""): HTMLElement {
+function addBubble(role: Role | "error" | "tool", text = ""): HTMLElement {
   const li = document.createElement("li");
   li.className = `bubble ${role}`;
   const body = document.createElement("span");
@@ -127,16 +130,26 @@ function dataOf(record: string): string {
 }
 
 /** OpenAI surface: `data: {chunk}` frames; `[DONE]` ends; an `error` object throws. */
-function openAiRecord(record: string, onDelta: (text: string) => void): boolean {
+function openAiRecord(
+  record: string,
+  onDelta: (text: string) => void,
+  batch: CallBatch,
+  onFinish: (reason: string) => void,
+): boolean {
   const data = dataOf(record);
   if (data === "[DONE]") return true;
   if (!data) return false;
   const parsed = JSON.parse(data) as {
-    choices?: Array<{ delta?: { content?: string }; finish_reason?: string | null }>;
+    choices?: Array<{
+      delta?: { content?: string; tool_calls?: Fragment[] };
+      finish_reason?: string | null;
+    }>;
     error?: { message?: string };
   };
   if (parsed.error) throw new Error(parsed.error.message ?? "stream error");
   for (const choice of parsed.choices ?? []) {
+    for (const part of choice.delta?.tool_calls ?? []) batch.add(part);
+    if (choice.finish_reason) onFinish(choice.finish_reason);
     if (choice.delta?.content) onDelta(choice.delta.content);
     if (choice.finish_reason === "length") {
       throw new Error("The reply was cut short by the model's output cap. Try a shorter request.");
@@ -188,7 +201,24 @@ function jsonModeBody(): Record<string, unknown> | null {
 schemaEl.value = JSON.stringify(DEFAULT_SCHEMA, null, 2);
 jsonModeEl.addEventListener("change", () => {
   schemaBoxEl.hidden = !jsonModeEl.checked;
+  if (jsonModeEl.checked) {
+    toolMode.checked = false;
+    toolBox.hidden = true;
+  }
 });
+toolMode.addEventListener("change", () => {
+  toolBox.hidden = !toolMode.checked;
+  if (toolMode.checked) {
+    jsonModeEl.checked = false;
+    schemaBoxEl.hidden = true;
+  }
+});
+for (const button of toolBox.querySelectorAll("button")) {
+  button.addEventListener("click", () => {
+    input.value = button.dataset.prompt!;
+    input.focus();
+  });
+}
 schemaEl.addEventListener("input", () => {
   if (jsonModeEl.checked) currentSchema();
 });
@@ -200,6 +230,80 @@ function prettify(raw: string): string {
   } catch {
     return raw;
   }
+}
+
+function showResult(call: Call, result: ReturnType<typeof runTool>) {
+  const body = addBubble("tool");
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  const label = call.function.name === "roll_dice" ? "Dice roller" : "World clock";
+  const value =
+    result.error ??
+    (result.rolls
+      ? result.rolls.join(" + ") + " = " + result.total
+      : result.zone + " · " + result.localTime);
+  summary.textContent = label + "   ·   " + value;
+  const code = document.createElement("pre");
+  code.textContent =
+    call.function.name + "(" + call.function.arguments + ")\n→ " + JSON.stringify(result);
+  details.append(summary, code);
+  body.append(details);
+}
+
+async function complete(
+  model: string,
+  outgoing: Message[],
+  options: Record<string, unknown>,
+  reply: HTMLElement,
+) {
+  const batch = new CallBatch();
+  let reason: string | undefined;
+
+  let accumulated = "";
+  let completed = false;
+
+  const res = await fetch("/_api/openai/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model,
+      messages: outgoing,
+      max_tokens: 4096,
+      stream: true,
+      ...options,
+    }),
+  });
+
+  if (!res.ok || !res.body) {
+    // The session gate can return a 401 before the OpenAI handler runs.
+    const err = (await res.json().catch(() => null)) as {
+      error?: { code?: string; message?: string };
+    } | null;
+    throw new Error(
+      res.status === 401
+        ? "Your session expired — reload to sign in again."
+        : `Request failed (${res.status}): ${err?.error?.message ?? res.statusText}`,
+    );
+  }
+
+  await readSse(res.body, (record) => {
+    const done = openAiRecord(
+      record,
+      (delta) => {
+        accumulated += delta;
+        reply.textContent = accumulated;
+        reply.parentElement?.scrollIntoView({ block: "end" });
+      },
+      batch,
+      (value) => {
+        reason = value;
+      },
+    );
+    completed ||= done;
+  });
+  if (!completed) throw new Error("The stream ended before the reply was complete. Try again.");
+  const calls = batch.finish(reason);
+  return { accumulated, calls };
 }
 
 async function send(text: string): Promise<void> {
@@ -222,53 +326,36 @@ async function send(text: string): Promise<void> {
   // content is validated non-empty upstream.
   const outgoing: Message[] = [...history, { role: "user", content: text }];
 
-  const reply = addBubble("assistant");
-  let accumulated = "";
-  let completed = false;
-
+  let reply = addBubble("assistant", "Thinking…");
+  const useTools = toolMode.checked;
   try {
-    const res = await fetch("/_api/openai/v1/chat/completions", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        model,
-        messages: outgoing,
-        max_tokens: 4096,
-        stream: true,
-        ...jsonBody,
-      }),
-    });
+    for (let turn = 0; turn < 2; turn++) {
+      const options = useTools ? { tools, tool_choice: turn === 0 ? "auto" : "none" } : jsonBody;
+      const { accumulated, calls } = await complete(model, outgoing, options, reply);
+      if (calls.length) {
+        if (!useTools || turn !== 0 || calls.length > 8)
+          throw Error("Unexpected tool request or too many calls.");
+        const results = calls.map((call) => ({ call, result: runTool(call) }));
+        if (!accumulated) reply.parentElement?.remove();
+        outgoing.push({ role: "assistant", content: accumulated || null, tool_calls: calls });
+        for (const { call, result } of results) {
+          const content = JSON.stringify(result);
+          outgoing.push({ role: "tool", tool_call_id: call.id, content });
+          showResult(call, result);
+        }
+        reply = addBubble("assistant", "Reading tool results…");
+        continue;
+      }
+      if (!accumulated) throw Error("The model returned an empty answer.");
 
-    if (!res.ok || !res.body) {
-      // The session gate can return a 401 before the OpenAI handler runs.
-      const err = (await res.json().catch(() => null)) as
-        | { error?: { code?: string; message?: string } }
-        | null;
-      reply.parentElement?.classList.replace("assistant", "error");
-      reply.textContent =
-        res.status === 401
-          ? "Your session expired — reload to sign in again."
-          : `Request failed (${res.status}): ${err?.error?.message ?? res.statusText}`;
-      return;
-    }
-
-    await readSse(res.body, (record) => {
-      const done = openAiRecord(record, (delta) => {
-        accumulated += delta;
-        reply.textContent = accumulated;
-        reply.parentElement?.scrollIntoView({ block: "end" });
-      });
-      completed ||= done;
-    });
-    if (!completed) throw new Error("The stream ended before the reply was complete. Try again.");
-    if (accumulated) {
       // Re-render prettified once complete (partial JSON can't be parsed mid-stream).
       // History keeps the model's raw text — prettifying is display-only.
       if (jsonModeEl.checked) {
         reply.textContent = prettify(accumulated);
         reply.parentElement?.classList.add("json"); // the `li.bubble`, not the inner span
       }
-      history.push({ role: "user", content: text }, { role: "assistant", content: accumulated });
+      history.push(...outgoing.slice(history.length), { role: "assistant", content: accumulated });
+      return;
     }
   } catch (err) {
     reply.parentElement?.classList.replace("assistant", "error");
@@ -281,11 +368,18 @@ form.addEventListener("submit", (event) => {
   const text = input.value.trim();
   if (!text) return;
   input.value = "";
-  input.disabled = true;
-  sendBtn.disabled = true;
+  const controls = [
+    input,
+    sendBtn,
+    modelSel,
+    jsonModeEl,
+    toolMode,
+    schemaEl,
+    ...toolBox.querySelectorAll("button"),
+  ];
+  for (const control of controls) control.disabled = true;
   void send(text).finally(() => {
-    input.disabled = false;
-    sendBtn.disabled = false;
+    for (const control of controls) control.disabled = false;
     input.focus();
   });
 });
