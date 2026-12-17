@@ -350,9 +350,9 @@ export function makeLlmHandler(
             start();
             codec.writeDelta(reply, ctx, ev.text);
           } else if (ev.type === "tool_delta") {
-            tools.add(ev.delta);
+            const delta = tools.add(ev.delta);
             start();
-            codec.writeToolDelta(reply, ctx, ev.delta);
+            codec.writeToolDelta(reply, ctx, delta);
           } else {
             Object.assign(finalUsage, ev.usage);
             finalStopReason = ev.stopReason;
@@ -363,6 +363,7 @@ export function makeLlmHandler(
         codec.endStream(reply);
         await recordOnce(outcomeFor(finalStopReason));
       } catch (err) {
+        if (err instanceof LlmProviderError && err.usage) Object.assign(finalUsage, err.usage);
         // The app hung up: the abort above is what ended this stream, so there is
         // no upstream failure to describe and no socket left to describe it on.
         // Meter it as an `error` carrying a distinct detail — `GatewayOutcome` has
@@ -408,6 +409,7 @@ export function makeLlmHandler(
         usage: finalUsage,
       });
     } catch (err) {
+      if (err instanceof LlmProviderError && err.usage) Object.assign(finalUsage, err.usage);
       // As above: our own abort ended this, not the vendor.
       if (clientGone) {
         await recordOnce("error", { errorDetail: CLIENT_DISCONNECTED });

@@ -163,6 +163,21 @@ describe("native function tools", () => {
   const chat = { model: "claude-sonnet-5", messages: [user], tools: [tool] };
   const call = { id: "c", name: tool.name, arguments: "{}" };
   const answer = { role: "tool", content: "", toolCallId: "c" };
+  it.each([JSON.stringify({ s: "x".repeat(40000) }), '{"x":'.repeat(14) + "0" + "}".repeat(14)])(
+    "replays arguments beyond the parameter schema budget %#",
+    (args) => {
+      expect(
+        LlmChatRequestSchema.safeParse({
+          ...chat,
+          messages: [
+            user,
+            { role: "assistant", toolCalls: [{ ...call, arguments: args }] },
+            answer,
+          ],
+        }).success,
+      ).toBe(true);
+    },
+  );
   it("accepts history after definitions have been removed", () => {
     expect(
       LlmChatRequestSchema.safeParse({
@@ -187,15 +202,6 @@ describe("native function tools", () => {
       ],
     },
     { messages: [{ ...user, toolCalls: [call] }] },
-    {
-      messages: [
-        {
-          role: "assistant",
-          toolCalls: [{ ...call, arguments: JSON.stringify({ s: "x".repeat(32768) }) }],
-        },
-        answer,
-      ],
-    },
     { messages: [{ role: "assistant", content: null }] },
     { messages: [{ role: "assistant", toolCalls: [call] }, answer, answer] },
     { toolChoice: { name: "unknown" } },

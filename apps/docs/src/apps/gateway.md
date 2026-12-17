@@ -206,8 +206,9 @@ these fields on an assistant message and reply with `{ role: "tool", toolCallId,
 Streamed `tool_delta` events carry `index`, an argument fragment in `arguments`,
 and the initial `id` and `name` for each call.
 
-Both APIs accept up to 128 uniquely named functions. Use object schemas and
-JSON object arguments, each up to 32,768 serialized characters and depth 12.
+Both APIs accept up to 128 uniquely named functions. Parameter schemas
+must be objects up to 32,768 serialized characters and depth 12. Replayed
+arguments must encode a JSON object and fit within the request body limit.
 Only client functions are supported.
 
 ### Structured output

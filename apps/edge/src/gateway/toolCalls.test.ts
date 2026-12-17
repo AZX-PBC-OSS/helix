@@ -203,3 +203,67 @@ describe("stream state", () => {
     expect(() => buffered.add({ index: 3, arguments: "" })).toThrow();
   });
 });
+
+describe("replay compatibility", () => {
+  it.each([undefined, []])("keeps Claude history when definitions are removed %#", (tools) => {
+    const parsed = openAiCodec.parse({
+      model: "claude-sonnet-5",
+      tools,
+      tool_choice: "none",
+      messages,
+    });
+    if (!parsed.ok) throw Error(parsed.message);
+    const body = JSON.parse(anthropicRequestBody(parsed.chat));
+    expect(body.tools).toBeUndefined();
+    expect(body.tool_choice).toBeUndefined();
+    expect(body.messages[1].content[1]).toMatchObject({ type: "tool_use", id: "c0" });
+    expect(body.messages[2].content[1]).toMatchObject({ type: "tool_result", tool_use_id: "c0" });
+  });
+  it("fills only empty completed calls and emits identity once", async () => {
+    const chunk = (tool_calls: unknown[]) => ({ choices: [{ delta: { tool_calls } }] });
+    const first = { index: 0, id: "a", function: { name: "weather", arguments: "" } };
+    const second = { index: 1, id: "b", function: { name: "weather", arguments: "" } };
+    const events = mapOpenAiStream(
+      sse(
+        chunk([first, second]),
+        chunk([{ ...first, function: { ...first.function, arguments: '{"city":"Paris"}' } }]),
+        chunk([first]),
+        {
+          choices: [{ finish_reason: "tool_calls" }],
+          usage: { prompt_tokens: 10, completion_tokens: 20 },
+        },
+      ),
+    );
+    const calls = new ToolCalls(true);
+    const parts = [];
+    for await (const e of events) if (e.type === "tool_delta") parts.push(calls.add(e.delta));
+    expect(parts.slice(2)).toEqual([
+      { index: 0, arguments: '{"city":"Paris"}' },
+      { index: 0, arguments: "" },
+      { index: 1, arguments: "{}" },
+    ]);
+    expect(calls.calls.map((c) => c.arguments)).toEqual(['{"city":"Paris"}', "{}"]);
+    expect(() => calls.add({ index: 1, name: "different", arguments: "" })).toThrow("inconsistent");
+  });
+  it("accepts closed blocks with a final message delta but no message_stop", async () => {
+    const events = await collect(
+      mapAnthropicStream(
+        sse(
+          { type: "message_start", message: { usage: { input_tokens: 500 } } },
+          start,
+          { type: "content_block_stop", index: 2 },
+          {
+            type: "message_delta",
+            delta: { stop_reason: "tool_use" },
+            usage: { output_tokens: 100 },
+          },
+        ),
+      ),
+    );
+    expect(events.at(-1)).toMatchObject({
+      type: "done",
+      stopReason: "tool_use",
+      usage: { inputTokens: 500, outputTokens: 100 },
+    });
+  });
+});

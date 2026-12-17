@@ -30,12 +30,7 @@ export type ToolDelta = z.infer<typeof ToolDeltaSchema>;
 function objectArguments(value: string) {
   try {
     const parsed: unknown = JSON.parse(value);
-    return (
-      parsed !== null &&
-      typeof parsed === "object" &&
-      !Array.isArray(parsed) &&
-      withinSchemaBudget(parsed as Record<string, unknown>)
-    );
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
   } catch {
     return false;
   }

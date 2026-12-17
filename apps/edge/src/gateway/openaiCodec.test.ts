@@ -820,3 +820,43 @@ describe("function policy and errors", () => {
     expect(edge.usage.records).toMatchObject([{ outcome: "error" }]);
   });
 });
+
+it.each([true, false])(
+  "charges reported usage on an incomplete Claude tool block (stream=%s)",
+  async (stream) => {
+    const edge = buildEdge({
+      provider: {
+        stream() {
+          const events = [
+            {
+              type: "message_start",
+              message: {
+                usage: { input_tokens: 500, output_tokens: 8, cache_read_input_tokens: 12 },
+              },
+            },
+            {
+              type: "content_block_start",
+              index: 0,
+              content_block: { type: "tool_use", id: "c", name: "clock" },
+            },
+          ];
+          return mapAnthropicStream(
+            Readable.from(events.map((e) => Buffer.from("data: " + JSON.stringify(e) + "\n\n"))),
+          );
+        },
+        async close() {},
+      },
+    });
+    const res = await completions(edge, await seedSession(edge.sessions), {
+      ...ASK,
+      tools: [{ type: "function", function: { name: "clock" } }],
+      stream,
+    });
+    expect(res.statusCode).toBe(stream ? 200 : 502);
+    expect(res.body).not.toContain("[DONE]");
+    expect(edge.usage.records).toMatchObject([
+      { outcome: "error", inputTokens: 500, outputTokens: 8, cacheReadInputTokens: 12 },
+    ]);
+    expect(edge.usage.records[0]?.costMicroUsd).toBeGreaterThan(0);
+  },
+);

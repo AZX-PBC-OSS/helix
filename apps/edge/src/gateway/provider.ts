@@ -116,104 +116,110 @@ export async function* mapAnthropicStream(body: Readable): AsyncIterable<LlmStre
   let active: number | undefined;
   let hasArgs = false;
 
-  for await (const { data } of parseSse(body)) {
-    let event: AnthropicEvent;
-    try {
-      event = JSON.parse(data) as AnthropicEvent;
-    } catch {
-      continue; // ignore non-JSON keepalives/comments
-    }
-    switch (event.type) {
-      case "message_start":
-        // `input_tokens` is the uncached remainder; cache classes are separate
-        // (0 today — we send no cache_control yet). Counts are coerced at the
-        // wire boundary — see {@link wireCount}; an absent field stays 0, a
-        // present-but-unusable one throws.
-        inputTokens = wireCount(event.message?.usage?.input_tokens ?? 0, "input_tokens");
-        outputTokens = wireCount(event.message?.usage?.output_tokens ?? 0, "output_tokens");
-        cacheReadInputTokens = wireCount(
-          event.message?.usage?.cache_read_input_tokens ?? 0,
-          "cache_read_input_tokens",
-        );
-        cacheCreationInputTokens = wireCount(
-          event.message?.usage?.cache_creation_input_tokens ?? 0,
-          "cache_creation_input_tokens",
-        );
-        break;
-      case "content_block_start":
-        if (event.content_block?.type === "tool_use") {
-          if (
-            active !== undefined ||
-            event.index === undefined ||
-            !event.content_block.id ||
-            !event.content_block.name
-          )
-            throw new LlmProviderError("invalid tool block");
-          active = event.index;
-          hasArgs = false;
-          yield {
-            type: "tool_delta",
-            delta: ToolDeltaSchema.parse({
-              index: ++toolIndex,
-              id: event.content_block.id,
-              name: event.content_block.name,
-              arguments: "",
-            }),
-          };
-        }
-        break;
-      case "content_block_stop":
-        if (active !== undefined) {
-          if (event.index !== active) throw new LlmProviderError("invalid tool block end");
-          if (!hasArgs) yield { type: "tool_delta", delta: { index: toolIndex, arguments: "{}" } };
-          active = undefined;
-        }
-        break;
-      case "content_block_delta":
-        if (event.delta?.type === "input_json_delta") {
-          if (
-            active === undefined ||
-            active !== event.index ||
-            typeof event.delta.partial_json !== "string"
-          )
-            throw new LlmProviderError("invalid tool input delta");
-          if (event.delta.partial_json) {
-            hasArgs = true;
+  const usage = () => ({
+    inputTokens,
+    outputTokens,
+    cacheReadInputTokens,
+    cacheCreationInputTokens,
+  });
+  try {
+    for await (const { data } of parseSse(body)) {
+      let event: AnthropicEvent;
+      try {
+        event = JSON.parse(data) as AnthropicEvent;
+      } catch {
+        continue; // ignore non-JSON keepalives/comments
+      }
+      if (event.type === "message_stop") break;
+      switch (event.type) {
+        case "message_start":
+          // `input_tokens` is the uncached remainder; cache classes are separate
+          // (0 today — we send no cache_control yet). Counts are coerced at the
+          // wire boundary — see {@link wireCount}; an absent field stays 0, a
+          // present-but-unusable one throws.
+          inputTokens = wireCount(event.message?.usage?.input_tokens ?? 0, "input_tokens");
+          outputTokens = wireCount(event.message?.usage?.output_tokens ?? 0, "output_tokens");
+          cacheReadInputTokens = wireCount(
+            event.message?.usage?.cache_read_input_tokens ?? 0,
+            "cache_read_input_tokens",
+          );
+          cacheCreationInputTokens = wireCount(
+            event.message?.usage?.cache_creation_input_tokens ?? 0,
+            "cache_creation_input_tokens",
+          );
+          break;
+        case "content_block_start":
+          if (event.content_block?.type === "tool_use") {
+            if (
+              active !== undefined ||
+              event.index === undefined ||
+              !event.content_block.id ||
+              !event.content_block.name
+            )
+              throw new LlmProviderError("invalid tool block");
+            active = event.index;
+            hasArgs = false;
             yield {
               type: "tool_delta",
-              delta: { index: toolIndex, arguments: event.delta.partial_json },
+              delta: ToolDeltaSchema.parse({
+                index: ++toolIndex,
+                id: event.content_block.id,
+                name: event.content_block.name,
+                arguments: "",
+              }),
             };
           }
-        }
-        if (event.delta?.type === "text_delta" && event.delta.text) {
-          yield { type: "delta", text: event.delta.text };
-        }
-        break;
-      case "message_delta":
-        if (event.usage?.output_tokens != null) {
-          outputTokens = wireCount(event.usage.output_tokens, "output_tokens");
-        }
-        if (event.delta?.stop_reason) stopReason = event.delta.stop_reason;
-        break;
-      case "error":
-        throw new LlmProviderError(`anthropic stream error: ${event.error?.message ?? "unknown"}`);
-      case "message_stop":
-        if (active !== undefined) throw new LlmProviderError("unfinished tool block");
-        yield {
-          type: "done",
-          stopReason,
-          usage: { inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens },
-        };
-        return;
+          break;
+        case "content_block_stop":
+          if (active !== undefined) {
+            if (event.index !== active) throw new LlmProviderError("invalid tool block end");
+            if (!hasArgs)
+              yield { type: "tool_delta", delta: { index: toolIndex, arguments: "{}" } };
+            active = undefined;
+          }
+          break;
+        case "content_block_delta":
+          if (event.delta?.type === "input_json_delta") {
+            if (
+              active === undefined ||
+              active !== event.index ||
+              typeof event.delta.partial_json !== "string"
+            )
+              throw new LlmProviderError("invalid tool input delta");
+            if (event.delta.partial_json) {
+              hasArgs = true;
+              yield {
+                type: "tool_delta",
+                delta: { index: toolIndex, arguments: event.delta.partial_json },
+              };
+            }
+          }
+          if (event.delta?.type === "text_delta" && event.delta.text) {
+            yield { type: "delta", text: event.delta.text };
+          }
+          break;
+        case "message_delta":
+          if (event.usage?.output_tokens != null) {
+            outputTokens = wireCount(event.usage.output_tokens, "output_tokens");
+          }
+          if (event.delta?.stop_reason) stopReason = event.delta.stop_reason;
+          break;
+        case "error":
+          throw new LlmProviderError(
+            `anthropic stream error: ${event.error?.message ?? "unknown"}`,
+          );
+      }
     }
+    if (active !== undefined) throw new LlmProviderError("unfinished tool block");
+  } catch (err) {
+    if (toolIndex < 0) throw err;
+    // A failed call can still incur charges for tokens already reported.
+    const failure =
+      err instanceof LlmProviderError ? err : new LlmProviderError("interrupted tool stream");
+    failure.usage = usage();
+    throw failure;
   }
-  if (toolIndex >= 0) throw new LlmProviderError("unfinished tool stream");
-  // Stream ended without an explicit message_stop — emit what we have.
-  yield {
-    type: "done",
-    stopReason,
-    usage: { inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens },
-  };
+  yield { type: "done", stopReason, usage: usage() };
 }
 
 /** Floor for a reasoning model's `max_completion_tokens` when the catalog gives none. */
@@ -294,6 +300,8 @@ export async function* mapOpenAiStream(body: Readable): AsyncIterable<LlmStreamE
   let finish: string | null = null;
   let sawUsage = false;
   let refused = false;
+  // Parallel calls can interleave. Only the finish reason closes the batch.
+  const hasArguments = new Map<number, boolean>();
 
   for await (const { data } of parseSse(body)) {
     if (data === "[DONE]") break; // OpenAI's terminal sentinel
@@ -310,6 +318,7 @@ export async function* mapOpenAiStream(body: Readable): AsyncIterable<LlmStreamE
       if (choice.delta?.content) yield { type: "delta", text: choice.delta.content };
       for (const raw of choice.delta?.tool_calls ?? []) {
         const d = OpenAiCallDeltaSchema.parse(raw);
+        hasArguments.set(d.index, Boolean(d.function?.arguments || hasArguments.get(d.index)));
         yield {
           type: "tool_delta",
           delta: {
@@ -343,6 +352,10 @@ export async function* mapOpenAiStream(body: Readable): AsyncIterable<LlmStreamE
     throw new LlmProviderError("openai stream ended without a usage block");
   }
 
+  if (finish === "tool_calls" && !refused) {
+    for (const [index, received] of hasArguments)
+      if (!received) yield { type: "tool_delta", delta: { index, arguments: "{}" } };
+  }
   yield {
     type: "done",
     stopReason: refused ? "refusal" : neutralStopReason(finish),
@@ -388,6 +401,7 @@ function wireCount(raw: unknown, field: string): number {
 
 /** A provider call that failed upstream — the handler maps it to an error response. */
 export class LlmProviderError extends Error {
+  usage?: LlmUsage;
   /** HTTP status from the vendor, if the failure was an HTTP response. */
   readonly upstreamStatus?: number;
   /**

@@ -87,7 +87,7 @@ export class ToolCalls {
 
   constructor(private readonly collect: boolean) {}
 
-  add(d: ToolDelta) {
+  add(d: ToolDelta): ToolDelta {
     const current = this.calls[d.index];
     if (!current) {
       if (
@@ -98,10 +98,13 @@ export class ToolCalls {
       )
         throw new Error("invalid upstream tool start");
       this.calls.push({ id: d.id, name: d.name, arguments: this.collect ? d.arguments : "" });
+      return d;
     } else {
       if ((d.id && d.id !== current.id) || (d.name && d.name !== current.name))
         throw new Error("inconsistent upstream tool delta");
       if (this.collect) current.arguments += d.arguments;
+      // Stream assemblers may concatenate repeated identity fields.
+      return { index: d.index, arguments: d.arguments };
     }
   }
 }
