@@ -144,7 +144,8 @@ describe("filing a provider-bound origin (the write-gate)", () => {
       (internalRow.deltas as { publicApp?: boolean }[]).every((d) => d.publicApp === false),
     ).toBe(true);
 
-    const pub = await createApp({ mode: "public" });
+    const pub = await createApp();
+    await t.prisma.app.update({ where: { id: pub.appId }, data: { visibilityMode: "public" } });
     const publicPut = await putManifest(pub.slug, [
       { origin: "https://api.asana.com", provider: provider.ref },
     ]);

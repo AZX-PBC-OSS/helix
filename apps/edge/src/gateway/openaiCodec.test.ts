@@ -64,7 +64,7 @@ interface Edge {
 }
 
 function buildEdge(
-  opts: { models?: string[]; provider?: LlmProvider; noGrant?: boolean } = {},
+  opts: { models?: string[]; provider?: LlmProvider; noGrant?: boolean; uncapped?: boolean } = {},
 ): Edge {
   const sessions = new FakeSessionStore();
   const provider = new FakeLlmProvider();
@@ -76,7 +76,9 @@ function buildEdge(
         appId: APP_ID,
         slug: "demo",
         blobPrefix: PREFIX,
-        llm: opts.noGrant ? null : { models: opts.models ?? [MODEL], dollarsPerDay: 1 },
+        llm: opts.noGrant
+          ? null
+          : { models: opts.models ?? [MODEL], dollarsPerDay: opts.uncapped ? undefined : 1 },
       }),
     ]),
     blob: new FakeBlobReader(),
@@ -608,6 +610,11 @@ describe("GET /_api/openai/v1/models", () => {
       headers: { host: HOST, ...(token ? { cookie: `${SESSION_COOKIE}=${token}` } : {}) },
     });
   }
+
+  it("keeps model discovery available for legacy grants", async () => {
+    const edge = buildEdge({ uncapped: true });
+    expect((await models(edge, await seedSession(edge.sessions))).statusCode).toBe(200);
+  });
 
   it("lists the app's allowlisted models in OpenAI list shape", async () => {
     const edge = buildEdge({ models: [MODEL, "gpt-4o"] });

@@ -47,7 +47,7 @@ Common flags: --slug <slug>  --portal-url <url>  --token <token>
 Env:  HELIX_PORTAL_URL, HELIX_TOKEN (static token — skips login; local scripts).
       In GitHub Actions, deploy uses the job's OIDC token (permissions: id-token: write).
 Config file: helix.json { slug, portalUrl, dir, description }
-Visibility: internal | group:<id>[,<id>...] | password | public
+Visibility: internal | group:<id>[,<id>...] | password
 `;
 
 async function main(): Promise<void> {

@@ -3,11 +3,12 @@ export type webhooks = Record<string, never>;
 export interface components {
   schemas: {
     ManifestUpdate: {
+      /** @description The llm block requires a positive daily USD cap. Shared write prefixes require a daily write cap. */
       capabilities: {
         llm?: {
           /** @default [] */
           models?: string[];
-          dollarsPerDay?: number;
+          dollarsPerDay: number;
         };
         data?: {
           /** @default false */
@@ -52,6 +53,8 @@ export interface components {
           connect?: boolean;
         };
         jobs?: unknown;
+      } & {
+        data?: unknown;
       };
       reason?: string;
     };

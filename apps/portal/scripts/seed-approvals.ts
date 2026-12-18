@@ -301,7 +301,7 @@ const APPS: AppSeed[] = [
         status: "pending",
         effective: {},
         requested: {
-          llm: { models: ["gpt-5"] },
+          llm: { models: ["gpt-5"], dollarsPerDay: 10 },
           fetch: { origins: [{ origin: "https://api.github.com", connection: "gh-pat" }] },
           data: { sharedReadPrefixes: ["cfg:"] },
         },

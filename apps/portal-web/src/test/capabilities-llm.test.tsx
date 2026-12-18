@@ -110,6 +110,21 @@ afterEach(() => {
   clearToken();
 });
 
+describe("CapabilitiesTab — optional budgets", () => {
+  it("offers a write cap without a prefix and keeps fetch optional", async () => {
+    stubFetch(manifest({}));
+    render();
+    const toggle = await screen.findByRole("switch", { name: /Limit daily writes/ });
+    expect(toggle).toHaveProperty("checked", false);
+    await userEvent.click(toggle);
+    expect(await screen.findByLabelText(/Daily write budget/)).toHaveProperty("value", "10,000");
+    expect(screen.getByRole("switch", { name: /Daily request cap/ })).toHaveProperty(
+      "checked",
+      false,
+    );
+  });
+});
+
 describe("CapabilitiesTab — LLM access", () => {
   it("renders the advertised catalogue as checkbox rows", async () => {
     stubFetch(manifest({}));
@@ -168,11 +183,14 @@ describe("CapabilitiesTab — LLM access", () => {
     expect(cap.disabled).toBe(false);
   });
 
-  it("requires a cap: a legacy uncapped app warns and blocks save", async () => {
+  it("shows the default on legacy grants and blocks clearing it", async () => {
     stubFetch(manifest({ llm: { models: ["claude-opus-4-8"] } }));
     setToken("test-token");
     render();
 
+    const cap = await screen.findByPlaceholderText("10");
+    expect(cap).toHaveProperty("value", "$10");
+    await userEvent.clear(cap);
     expect(await screen.findByText(/A daily spend cap is required/)).toBeDefined();
     expect(screen.getByRole("button", { name: /Set a spend cap to save/ })).toHaveProperty(
       "disabled",

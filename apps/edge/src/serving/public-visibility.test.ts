@@ -64,7 +64,7 @@ function buildEdge(opts: {
         slug,
         blobPrefix: PREFIX,
         visibilityMode: opts.visibilityMode,
-        llm: opts.withLlm ? { models: [MODEL] } : null,
+        llm: opts.withLlm ? { models: [MODEL], dollarsPerDay: 1 } : null,
       }),
     ]),
     blob,

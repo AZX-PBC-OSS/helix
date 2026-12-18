@@ -18,7 +18,14 @@ try {
   for (const value of [{ capabilities: {} }, { capabilities: {}, reason: "Request access" }]) {
     if (!validate(value)) throw new Error("Valid manifest rejected");
   }
-  for (const value of [{}, { capabilities: false }, { capabilities: {}, reason: 42 }]) {
+  for (const value of [
+    {},
+    { capabilities: { llm: { models: ["model"] } } },
+    { capabilities: { llm: { dollarsPerDay: 0 } } },
+    { capabilities: { data: { sharedWritePrefixes: ["record:"] } } },
+    { capabilities: false },
+    { capabilities: {}, reason: 42 },
+  ]) {
     if (validate(value)) throw new Error("Invalid manifest accepted");
   }
   const pkg = JSON.parse(readFileSync(join(dir, "package/package.json"), "utf8"));
@@ -32,6 +39,9 @@ try {
 import type { ManifestUpdate, ConnectResult, MeResponse, paths } from "@azx-pbc/helix-types";
 import type {} from "@azx-pbc/helix-types/global";
 const update: ManifestUpdate = { capabilities: {} };
+const capped: ManifestUpdate = { capabilities: {llm: {models:["model"], dollarsPerDay:10}} };
+// @ts-expect-error a submitted LLM block needs an explicit spend cap
+const uncapped: ManifestUpdate = { capabilities: {llm: {models:["model"]}} };
 const outcome: ConnectResult["outcome"] = "connected";
 type Me = paths["/_api/me"]["get"];
 // @ts-expect-error capabilities is required

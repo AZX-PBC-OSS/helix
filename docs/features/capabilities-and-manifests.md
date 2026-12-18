@@ -15,7 +15,7 @@ Approval classifier + thresholds: `packages/shared/src/approval.ts`.
 
 ```ts
 Capabilities = {
-  llm?:  { models: string[]; dollarsPerDay?: number }   // daily USD spend cap
+  llm?:  { models: string[]; dollarsPerDay?: number }   // positive daily USD cap required with models
   data?: { user: boolean
            collections: string[]      // append-only; no app-facing read
            sharedRead: string[]       // world-readable-within-gate keys
@@ -120,13 +120,10 @@ holds only effective state, "requested state" is just the set of open `ApprovalR
 the whole system ships without touching the edge's security-sensitive code (except the independent
 CSP `report-to` / `externalOrigins` loop).
 
-**Known gap, reported not resolved:** the write-gate covers *edits*. App **creation**
-(`POST /api/v1/apps`) accepts a full capabilities payload and stores it with no classification —
-so every elevated class (an `mcp` server, an `externalOrigins` entry, a `fetch.origins` origin, an
-over-baseline budget) can be born granted with no approval request. Whether births are gated, or
-creation's payload is restricted to baseline-shaped grants, is an open operator decision (see the
-initiative's decision log); the jobs slice of this hole is closed — an uninstalled type cannot be
-born granted at all, and an installed one is baseline by definition.
+**Creation.** The portal compares initial capabilities against an empty grant
+and visibility against internal access. Any elevated change rejects the whole
+create request with HTTP 400 before any write. Create with baseline permissions
+and submit elevated changes through the manifest or visibility routes.
 
 **Baseline vs. elevated.** A pure classifier in `@azx-pbc/shared` (`classifyChange`,
 `classifyVisibilityChange`) diffs the requested capabilities against effective state and splits the
@@ -180,9 +177,9 @@ Two invariants keep it safe without being annoying (`docs/design/approvals.md` �
 - **Reducing privilege is always baseline** — removing a grant, shrinking a budget, public→internal
   never needs approval; only increases gate. For visibility the rule is really *crossing the tenant
   boundary*: `group → internal` widens access and is still baseline, because `internal` is the
-  baseline trust level and the default. Subtle corollary: an **unset budget is unlimited**
-  (the edge only enforces a defined cap), so *removing* a cap is a privilege increase and gates,
-  while *adding* one is a reduction and commits.
+  baseline trust level and the default. Removing an optional fetch or write cap while keeping the grant
+  requires approval. Models require a positive daily cap. A first above-baseline
+  cap and new models wait for approval together.
 - **Any elevated part makes the whole submission one atomic request** (the reviewer sees the full
   diff), with `risk` = the max across its deltas.
 

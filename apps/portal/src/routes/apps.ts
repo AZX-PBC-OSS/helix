@@ -5,6 +5,7 @@ import {
   SLUG_PATTERN,
   captureSnapshot,
   slugRejectionMessage,
+  classifyChange,
   classifyVisibilityChange,
   visibilityGroupIds,
   visibilityLabel,
@@ -134,12 +135,22 @@ export async function appRoutes(app: FastifyInstance): Promise<void> {
     // jobs type in the payload an addition). Checked before the directory
     // lookup below — the refusal owes no side work.
     assertNoUnavailableJobTypeAdds({}, capabilities);
-    // Known gap, reported not fixed: unlike the manifest PUT, creation runs no
-    // classifier, so an elevated-shaped grant out of this payload (an mcp
-    // server, an externalOrigin, a fetch origin, an over-baseline budget)
-    // commits with no approval request. Closing it decides whether app births
-    // are approval-gated — a product decision recorded in the initiative's
-    // decision log, not a route-local fix.
+    // Creation has no app against which to file a request. Reject the entire
+    // payload before any write, even when it also contains baseline grants.
+    const { elevatedDeltas } = classifyChange({}, capabilities);
+    const visibilityChange = classifyVisibilityChange({ mode: "internal" }, body.visibility);
+    if (elevatedDeltas.length || visibilityChange?.elevated) {
+      throw new AppError(
+        "validation_failed",
+        "Create the app with baseline permissions and non-public visibility, then request approval through Capabilities or Access.",
+        {
+          fields: [
+            ...elevatedDeltas.map((d) => d.path),
+            ...(visibilityChange?.elevated ? ["visibility"] : []),
+          ],
+        },
+      );
+    }
     // Best-effort, like the visibility route's: a name the directory could not
     // supply costs the audit row its names and nothing else.
     const createGroupNames = await resolveGroupNamesForAudit(visibilityColumns.visibilityGroupIds);

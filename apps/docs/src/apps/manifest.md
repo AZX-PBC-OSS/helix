@@ -28,7 +28,7 @@ not a bug.
   "capabilities": {
     "llm": {
       "models": ["claude-haiku-4-5"], // exact ids; anything else is 403 model_not_allowed
-      "dollarsPerDay": 5 // daily spend cap in USD; omit for no cap
+      "dollarsPerDay": 5 // required daily spend cap in USD when models are enabled
     },
     "data": {
       "user": true, // a private store for each signed-in user
@@ -107,11 +107,15 @@ background jobs.
 | `fetch.requestsPerDay` | Optional | No daily proxy request cap |
 | `data.writesPerDay` | Required when `data.sharedWritePrefixes` contains any prefixes | Otherwise, no daily write cap |
 | `data.bytesPerDay` | Optional | No byte cap. The gateway does not enforce this field even when set. |
-| `llm.dollarsPerDay` | Optional | No daily spend cap or associated hourly burst cap |
+| `llm.dollarsPerDay` | Required in every `llm` block | Omit the entire block to disable LLM access. |
+
+Older apps with models but no saved spend cap use $10/day. The portal shows
+that amount until you choose another positive cap. New grants and manifest
+updates must include a positive cap whenever they include `llm`.
 
 Data reads don't count toward the write budget. Once a daily cap is reached,
 the gateway refuses new requests covered by that cap with
-[HTTP 429](./errors). Removing a cap while keeping the capability requires
+[HTTP 429](./errors). Removing an optional cap while keeping the capability requires
 admin approval.
 
 ## Visibility
@@ -127,8 +131,13 @@ An app is one of:
 
 ## Approvals
 
+Create the app with baseline permissions first. If any grant needs approval
+or visibility is public, creation fails with HTTP 400. No app or approval
+request is created. Retry without those permissions, then request them in
+**Capabilities** or **Access**.
+
 Changes inside your deployment's **baselines** apply immediately. The baselines
-are the curated models and daily caps on LLM spend, data writes, data bytes,
+are the curated models and approval thresholds for LLM spend, data writes, data bytes,
 and proxied requests; `helix capabilities` shows the numbers.
 
 These changes are filed as an approval request for a platform admin instead:
@@ -150,12 +159,12 @@ Two more rules:
 
 - **Reducing privilege never needs approval.** Removing a grant, lowering a
   budget, or going from public back to internal all apply immediately.
-- **Adding a budget is a reduction, and removing one is an increase.** An unset
-  budget means unlimited, so removing a cap gives the app more power and needs
-  approval.
+- **Removing an optional request or write cap requires approval** if you
+  keep the grant. To remove the LLM spend cap, remove the entire `llm` block.
 
-If a submission contains anything that needs approval, the whole submission
-becomes one pending request, and the admin sees the full diff.
+Changes within the baseline apply immediately. Changes that need approval
+go into one pending request. If your first LLM cap needs approval, new models
+wait for that approval too.
 
 A write prefix also requires a `writesPerDay` budget. The manifest refuses
 `sharedWritePrefixes` without one (a `400` naming the field), because each write

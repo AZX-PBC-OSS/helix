@@ -93,7 +93,8 @@ helix deploy
 
 `create` registers the app. It reads `slug` and `description` from
 `helix.json`; a flag wins when you give both. Pass `--visibility` to set who can
-open the app (`internal`, `group:<id>[,<id>…]`, `password`, or `public`).
+open the app (`internal`, `group:<id>[,<id>…]`, or `password`).
+For public access, create the app as internal and request approval on the **Access** tab.
 
 `deploy` zips the build output (default `dist/`), uploads it as a **preview
 version**, and `--promote` makes it live. `--bundle <zip>` uploads an

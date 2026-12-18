@@ -1053,6 +1053,7 @@
                     "type": "object"
                   },
                   "capabilities": {
+                    "description": "Only baseline grants can be set at creation. Request elevated permissions after creation.",
                     "type": "object",
                     "properties": {
                       "llm": {
@@ -1069,7 +1070,10 @@
                             "type": "number",
                             "exclusiveMinimum": 0
                           }
-                        }
+                        },
+                        "required": [
+                          "dollarsPerDay"
+                        ]
                       },
                       "data": {
                         "type": "object",
@@ -1210,7 +1214,30 @@
                         }
                       },
                       "jobs": {}
-                    }
+                    },
+                    "allOf": [
+                      {
+                        "properties": {
+                          "data": {
+                            "if": {
+                              "required": [
+                                "sharedWritePrefixes"
+                              ],
+                              "properties": {
+                                "sharedWritePrefixes": {
+                                  "minItems": 1
+                                }
+                              }
+                            },
+                            "then": {
+                              "required": [
+                                "writesPerDay"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -3192,7 +3219,10 @@
                             "type": "number",
                             "exclusiveMinimum": 0
                           }
-                        }
+                        },
+                        "required": [
+                          "dollarsPerDay"
+                        ]
                       },
                       "data": {
                         "type": "object",
@@ -3333,7 +3363,31 @@
                         }
                       },
                       "jobs": {}
-                    }
+                    },
+                    "description": "The llm block requires a positive daily USD cap. Shared write prefixes require a daily write cap.",
+                    "allOf": [
+                      {
+                        "properties": {
+                          "data": {
+                            "if": {
+                              "required": [
+                                "sharedWritePrefixes"
+                              ],
+                              "properties": {
+                                "sharedWritePrefixes": {
+                                  "minItems": 1
+                                }
+                              }
+                            },
+                            "then": {
+                              "required": [
+                                "writesPerDay"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    ]
                   },
                   "reason": {
                     "type": "string",

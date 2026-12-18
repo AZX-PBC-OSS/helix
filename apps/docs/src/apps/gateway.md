@@ -102,8 +102,9 @@ usually right for classification, extraction, and short text. The operator
 chooses whether calls go to first-party vendors or Azure AI Foundry. The model
 ids and the request format are the same either way.
 
-Every call is priced and counted against the app's daily USD budget
-(`llm.dollarsPerDay`). Once the budget is spent, new calls are refused and calls
+Enabling any model requires a positive daily USD budget (`llm.dollarsPerDay`).
+Older model grants without a cap use $10/day. Include a positive cap when saving the manifest.
+All models share the budget and a rolling hourly burst limit. Once the budget is spent, new calls are refused and calls
 already running finish.
 
 **Set an output budget with `max_tokens` or `max_completion_tokens`.** If

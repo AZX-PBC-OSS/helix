@@ -354,36 +354,61 @@ describe("manifest (capabilities) GET/PUT", () => {
     expect(got.json().capabilities).toEqual({ mcp: [], externalOrigins: [] });
   });
 
-  it("births elevated-shaped grants with no approval request — the create route runs no classifier", async () => {
-    // The known gap the create route's comment records: unlike the manifest
-    // PUT, creation classifies nothing, so every elevated capability class
-    // (an mcp server, a direct-CSP origin, a fetch origin, an over-baseline
-    // budget) commits verbatim. This pins the gap's exact shape at the route
-    // level — the existing storage test uses an under-baseline grant — so a
-    // change here (closing the gap, or gating only part of it) cannot land
-    // without touching this test and the marker beside the route together.
+  it.each([
+    { capabilities: { mcp: ["pagerduty"] } },
+    { capabilities: { externalOrigins: ["https://one.example"] } },
+    { capabilities: { fetch: { origins: [{ origin: "https://one.example" }] } } },
+    { capabilities: { llm: { models: ["claude-opus-4-8"], dollarsPerDay: 51 } } },
+    { capabilities: { data: { user: true, sharedReadPrefixes: ["record:"] } } },
+    { visibility: { mode: "public" } },
+  ])("rejects creation requiring approval without reserving the slug: %j", async (input) => {
     const slug = uniqueSlug();
-    const created = await createApp({
-      slug,
-      displayName: "Born elevated",
-      capabilities: {
-        mcp: ["pagerduty"],
-        externalOrigins: ["https://one.example"],
-      },
+    const res = await createApp({ slug, displayName: "Elevated", ...input });
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toContain("request approval");
+    expect(await t.prisma.app.findUnique({ where: { slug } })).toBeNull();
+    expect((await createApp({ slug, displayName: "Baseline" })).statusCode).toBe(201);
+  });
+
+  it("returns the default spend cap for a stored legacy grant", async () => {
+    const slug = uniqueSlug();
+    await createApp({ slug, displayName: "Legacy" });
+    await t.prisma.app.update({
+      where: { slug },
+      data: { capabilities: { llm: { models: ["claude-opus-4-8"] } } },
     });
-    expect(created.statusCode).toBe(201);
-    const got = await t.app.inject({
+    const res = await t.app.inject({
       method: "GET",
       url: `/api/v1/apps/${slug}/manifest`,
       headers: authHeader(),
     });
-    expect(got.json().capabilities.mcp).toEqual(["pagerduty"]);
-    expect(got.json().capabilities.externalOrigins).toEqual(["https://one.example"]);
-    // No pending request exists for the elevated classes the PUT would queue.
-    const reqs = await t.prisma.approvalRequest.findMany({
-      where: { appId: created.json().id },
+    expect(res.json().capabilities.llm.dollarsPerDay).toBe(10);
+  });
+
+  it("rejects even an empty LLM block without a spend cap", async () => {
+    const res = await createApp({
+      slug: uniqueSlug(),
+      displayName: "Empty",
+      capabilities: { llm: {} },
     });
-    expect(reqs).toHaveLength(0);
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toContain("dollarsPerDay");
+  });
+
+  it("refuses uncapped model access on create and manifest replacement", async () => {
+    const capabilities = { llm: { models: ["claude-opus-4-8"] } };
+    const slug = uniqueSlug();
+    const rejected = await createApp({ slug, displayName: "No cap", capabilities });
+    expect(rejected.statusCode).toBe(400);
+    await createApp({ slug, displayName: "No models" });
+    const put = await t.app.inject({
+      method: "PUT",
+      url: `/api/v1/apps/${slug}/manifest`,
+      headers: authHeader(),
+      payload: { capabilities },
+    });
+    expect(put.statusCode).toBe(400);
+    expect(put.body).toContain("dollarsPerDay");
   });
 
   it("replaces grants via PUT (auth required) and audits the change", async () => {
@@ -393,7 +418,7 @@ describe("manifest (capabilities) GET/PUT", () => {
     const noAuth = await t.app.inject({
       method: "PUT",
       url: `/api/v1/apps/${slug}/manifest`,
-      payload: { capabilities: { llm: { models: ["m"] } } },
+      payload: { capabilities: { llm: { models: ["m"], dollarsPerDay: 1 } } },
     });
     expect(noAuth.statusCode).toBe(401);
 
@@ -455,7 +480,7 @@ describe("manifest (capabilities) GET/PUT", () => {
       method: "PUT",
       url: `/api/v1/apps/${uniqueSlug()}/manifest`,
       headers: authHeader(),
-      payload: { capabilities: { llm: { models: ["m"] } } },
+      payload: { capabilities: { llm: { models: ["m"], dollarsPerDay: 1 } } },
     });
     expect(res.statusCode).toBe(404);
   });

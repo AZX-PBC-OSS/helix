@@ -4,6 +4,7 @@ import {
   AppSchema,
   ApprovalRequestSchema,
   CapabilitiesSchema,
+  DEFAULT_LLM_DOLLARS_PER_DAY,
   CspViolationSchema,
   DeployReportSchema,
   GatewayCallSchema,
@@ -137,7 +138,12 @@ export function toAppListItem(row: AppRow, aggregates?: Partial<DeployAggregates
  * boundary; the gateway depends on this shape (architecture §6.3).
  */
 export function capabilitiesFromRow(row: AppRow): Capabilities {
-  return CapabilitiesSchema.parse(row.capabilities ?? {});
+  const caps = CapabilitiesSchema.parse(row.capabilities ?? {});
+  if (caps.llm && caps.llm.dollarsPerDay === undefined) {
+    if (caps.llm.models.length) caps.llm.dollarsPerDay = DEFAULT_LLM_DOLLARS_PER_DAY;
+    else delete caps.llm;
+  }
+  return caps;
 }
 
 /** Map an `apps` row to the wire `AppManifest` (§6.3) — slug, visibility, grants. */

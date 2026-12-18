@@ -290,6 +290,14 @@ export async function approvalRoutes(app: FastifyInstance): Promise<void> {
       const visDelta = deltas.find((d) => d.path === "visibility");
       const data: Prisma.AppUpdateManyMutationInput = {};
       const applied = applyDeltas(effective, capDeltas);
+      // A pending request may predate mandatory spend caps.
+      if (
+        capDeltas.some((d) => d.path.startsWith("llm.")) &&
+        applied.llm?.models.length &&
+        applied.llm.dollarsPerDay === undefined
+      ) {
+        throw new AppError("forbidden", "Resubmit the LLM grant with a daily spend cap");
+      }
       if (capDeltas.length > 0) {
         data.capabilities = applied as unknown as Prisma.InputJsonValue;
       }

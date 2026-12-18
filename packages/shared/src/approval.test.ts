@@ -57,17 +57,29 @@ describe("classifyChange — LLM", () => {
     expect(paths(over.elevatedDeltas)).toEqual(["llm.dollarsPerDay"]);
   });
 
-  it("treats removing a spend cap (→ unlimited) as elevated", () => {
+  it("allows clearing a spend cap with no models", () => {
     const eff: Capabilities = {
       mcp: [],
       externalOrigins: [],
       llm: { models: [], dollarsPerDay: 500 },
     };
     const r = classifyChange(eff, { mcp: [], externalOrigins: [], llm: { models: [] } });
-    expect(paths(r.elevatedDeltas)).toEqual(["llm.dollarsPerDay"]);
+    expect(paths(r.baselineDeltas)).toEqual(["llm.dollarsPerDay"]);
   });
 
-  it("treats adding a cap (unlimited → capped) as baseline privilege reduction", () => {
+  it("holds curated models with their first above-baseline cap, including after an empty grant", () => {
+    const r = classifyChange(
+      { ...EMPTY, llm: { models: [] } },
+      {
+        ...EMPTY,
+        llm: { models: ["claude-fable-5"], dollarsPerDay: BASELINE_DOLLARS_PER_DAY + 1 },
+      },
+    );
+    expect(r.baselineDeltas).toEqual([]);
+    expect(paths(r.elevatedDeltas)).toEqual(["llm.models[+claude-fable-5]", "llm.dollarsPerDay"]);
+  });
+
+  it("allows a small initial cap", () => {
     const eff: Capabilities = { mcp: [], externalOrigins: [], llm: { models: [] } };
     const r = classifyChange(eff, {
       mcp: [],
@@ -948,7 +960,7 @@ describe("applyDeltas", () => {
       llm: { models: [], dollarsPerDay: 500 },
     };
     const r = classifyChange(eff, { mcp: [], externalOrigins: [], llm: { models: [] } });
-    const applied = applyDeltas(eff, r.elevatedDeltas);
+    const applied = applyDeltas(eff, r.baselineDeltas);
     expect(applied.llm?.dollarsPerDay).toBeUndefined();
   });
 

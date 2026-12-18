@@ -73,8 +73,8 @@ helix ci show | helix ci remove                              # the app's repo bi
 ```
 
 `deploy` uploads the bundle as a **preview**; `--promote` flips it live in the
-same step (architecture §5.1). `visibility` is `internal | group:<id>[,<id>…] | password
-| public`.
+same step (architecture §5.1). `visibility` is `internal | group:<id>[,<id>…] | password`.
+Request public visibility after creation from the portal’s Access tab.
 
 `helix capabilities` prints the deployment capability catalogue
 (`GET /api/v1/capabilities`, ADR-0036) in readable form:

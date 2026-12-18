@@ -19,6 +19,7 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import {
   BASELINE_DOLLARS_PER_DAY,
+  DEFAULT_LLM_DOLLARS_PER_DAY,
   BASELINE_WRITES_PER_DAY,
   isValidDataKey,
   isValidServiceWorkerScope,
@@ -48,9 +49,6 @@ import { SecretsCard } from "./SecretsCard";
  * classifier (`@azx-pbc/shared` `classifyChange`) draws that line, and the
  * `pending` banner below reports when a save lands one.
  */
-
-/** Default daily LLM spend cap when an app first enables a model. */
-const DEFAULT_CAP = 10;
 
 /** The 3-way credential select's values (spec decision 28). */
 type CredentialMode = "none" | "secret" | "provider";
@@ -90,6 +88,7 @@ interface Draft {
   sharedWritePrefixes: string[];
   /** Per-app daily data-write budget; required alongside write prefixes (ADR-0042 review finding 3). */
   dataWritesPerDay: number | undefined;
+  dataBytesPerDay: number | undefined;
   mcp: string[];
   externalOrigins: string[];
   /** Background jobs (ADR-0001): the qualified job types the app may submit. */
@@ -139,7 +138,8 @@ function toOriginDraft(o: FetchConnection): OriginDraft {
 function toDraft(c: Capabilities): Draft {
   return {
     models: c.llm?.models ?? [],
-    dollarsPerDay: c.llm?.dollarsPerDay,
+    dollarsPerDay:
+      c.llm?.dollarsPerDay ?? (c.llm?.models.length ? DEFAULT_LLM_DOLLARS_PER_DAY : undefined),
     dataUser: c.data?.user ?? false,
     collections: c.data?.collections ?? [],
     sharedRead: c.data?.sharedRead ?? [],
@@ -147,6 +147,7 @@ function toDraft(c: Capabilities): Draft {
     sharedReadPrefixes: c.data?.sharedReadPrefixes ?? [],
     sharedWritePrefixes: c.data?.sharedWritePrefixes ?? [],
     dataWritesPerDay: c.data?.writesPerDay,
+    dataBytesPerDay: c.data?.bytesPerDay,
     mcp: c.mcp,
     externalOrigins: c.externalOrigins,
     jobsTypes: c.jobs?.types ?? [],
@@ -166,7 +167,8 @@ function hasDataGrant(d: Draft): boolean {
     d.sharedWrite.length > 0 ||
     d.sharedReadPrefixes.length > 0 ||
     d.sharedWritePrefixes.length > 0 ||
-    d.dataWritesPerDay !== undefined
+    d.dataWritesPerDay !== undefined ||
+    d.dataBytesPerDay !== undefined
   );
 }
 
@@ -207,6 +209,7 @@ function fromDraft(d: Draft): Capabilities {
             sharedWrite: d.sharedWrite,
             sharedReadPrefixes: d.sharedReadPrefixes,
             sharedWritePrefixes: d.sharedWritePrefixes,
+            ...(d.dataBytesPerDay !== undefined ? { bytesPerDay: d.dataBytesPerDay } : {}),
             ...(d.dataWritesPerDay !== undefined ? { writesPerDay: d.dataWritesPerDay } : {}),
           },
         }
@@ -431,7 +434,8 @@ export function CapabilitiesTab({ app }: { app: App }) {
   // A spend cap is mandatory once any model is enabled (no app ships unbounded
   // by accident); a budget over baseline opens an approval request on save.
   const capRequired = draft.models.length > 0;
-  const capMissing = capRequired && draft.dollarsPerDay === undefined;
+  const capMissing =
+    capRequired && !(Number.isFinite(draft.dollarsPerDay) && (draft.dollarsPerDay ?? 0) > 0);
   const overBaseline =
     draft.dollarsPerDay !== undefined && draft.dollarsPerDay > BASELINE_DOLLARS_PER_DAY;
   // The same rule the server enforces, run here so a typo is a field error
@@ -450,8 +454,12 @@ export function CapabilitiesTab({ app }: { app: App }) {
   // A write-prefix grant requires its bound (ADR-0042 review finding 3): the
   // schema refuses `sharedWritePrefixes` without `writesPerDay`, so the editor
   // states the requirement instead of letting the save 400.
+  const writeRequired = draft.sharedWritePrefixes.length > 0;
+  const validCount = (n: number) => Number.isSafeInteger(n) && n > 0;
   const budgetMissing =
-    draft.sharedWritePrefixes.length > 0 && draft.dataWritesPerDay === undefined;
+    draft.dataWritesPerDay === undefined ? writeRequired : !validCount(draft.dataWritesPerDay);
+  const invalidFetchCap =
+    draft.fetchRequestsPerDay !== undefined && !validCount(draft.fetchRequestsPerDay);
 
   /**
    * The server's binding rules, run here so a bad binding is a field error
@@ -519,7 +527,9 @@ export function CapabilitiesTab({ app }: { app: App }) {
                     // it the moment the first model is picked, clear it when the
                     // last one is removed (so `fromDraft` drops the llm block).
                     dollarsPerDay:
-                      models.length > 0 ? (draft.dollarsPerDay ?? DEFAULT_CAP) : undefined,
+                      models.length > 0
+                        ? (draft.dollarsPerDay ?? DEFAULT_LLM_DOLLARS_PER_DAY)
+                        : undefined,
                   })
                 }
               />
@@ -533,9 +543,9 @@ export function CapabilitiesTab({ app }: { app: App }) {
                         <Button
                           size="xs"
                           variant="default"
-                          onClick={() => patch({ dollarsPerDay: DEFAULT_CAP })}
+                          onClick={() => patch({ dollarsPerDay: DEFAULT_LLM_DOLLARS_PER_DAY })}
                         >
-                          Set ${DEFAULT_CAP}/day
+                          Set ${DEFAULT_LLM_DOLLARS_PER_DAY}/day
                         </Button>
                       }
                     >
@@ -607,7 +617,14 @@ export function CapabilitiesTab({ app }: { app: App }) {
                   description="Every key starting with one of these prefixes becomes shared-writable (create via If-None-Match: *). Same warning as shared-write keys, unboundedly many of them."
                   placeholder="add shared-write prefix — e.g. record:"
                   value={draft.sharedWritePrefixes}
-                  onChange={(sharedWritePrefixes) => patch({ sharedWritePrefixes })}
+                  onChange={(sharedWritePrefixes) =>
+                    patch({
+                      sharedWritePrefixes,
+                      dataWritesPerDay: sharedWritePrefixes.length
+                        ? (draft.dataWritesPerDay ?? 10_000)
+                        : draft.dataWritesPerDay,
+                    })
+                  }
                   classNames={{ input: "az-mono" }}
                   error={writePrefixInvalid ? prefixError : undefined}
                 />
@@ -622,31 +639,47 @@ export function CapabilitiesTab({ app }: { app: App }) {
                     request (ADR-0042)
                   </ToneBadge>
                 )}
-                {draft.sharedWritePrefixes.length > 0 && (
-                  <>
-                    <Hint icon="shield" tone="warn">
-                      Write prefixes allow the app to create shared rows at runtime, and shared rows
-                      cannot be deleted yet — a daily write budget is required with the grant, so
-                      both are approved together.
-                    </Hint>
-                    <NumberInput
-                      label="Daily write budget (writesPerDay)"
-                      description={`Caps user/collection/shared writes per day. Over ${BASELINE_WRITES_PER_DAY.toLocaleString()}/day opens an approval request.`}
-                      value={draft.dataWritesPerDay ?? 10_000}
-                      onChange={(v) =>
-                        patch({
-                          dataWritesPerDay: typeof v === "number" ? v : Number(v) || 0,
-                        })
-                      }
-                      min={1}
-                      step={1_000}
-                      thousandSeparator=","
-                      w={220}
-                      size="xs"
-                      classNames={{ input: "az-mono" }}
-                      error={budgetMissing ? "a daily write budget is required" : undefined}
-                    />
-                  </>
+                {writeRequired && (
+                  <Hint icon="shield" tone="warn">
+                    Write prefixes allow the app to create shared rows at runtime, and shared rows
+                    cannot be deleted yet — a daily write budget is required with the grant, so both
+                    are approved together.
+                  </Hint>
+                )}
+                {!writeRequired && (
+                  <Switch
+                    label="Limit daily writes"
+                    description="Optional unless you grant shared write prefixes. Reads do not count."
+                    checked={draft.dataWritesPerDay !== undefined}
+                    onChange={(e) =>
+                      patch({ dataWritesPerDay: e.currentTarget.checked ? 10_000 : undefined })
+                    }
+                  />
+                )}
+                {(writeRequired || draft.dataWritesPerDay !== undefined) && (
+                  <NumberInput
+                    allowDecimal={false}
+                    label="Daily write budget (writesPerDay)"
+                    description={`Caps user/collection/shared writes per day. Over ${BASELINE_WRITES_PER_DAY.toLocaleString()}/day opens an approval request.`}
+                    value={draft.dataWritesPerDay || ""}
+                    onChange={(v) =>
+                      patch({
+                        dataWritesPerDay: typeof v === "number" ? v : Number(v) || 0,
+                      })
+                    }
+                    min={1}
+                    step={1_000}
+                    thousandSeparator=","
+                    w={220}
+                    size="xs"
+                    classNames={{ input: "az-mono" }}
+                    error={budgetMissing ? "Enter a positive whole number" : undefined}
+                  />
+                )}
+                {draft.dataBytesPerDay !== undefined && (
+                  <Hint icon="alert" tone="warn">
+                    The gateway does not enforce the saved bytesPerDay limit.
+                  </Hint>
                 )}
               </Stack>
             </CapBlock>
@@ -833,7 +866,10 @@ export function CapabilitiesTab({ app }: { app: App }) {
                   {draft.fetchRequestsPerDay !== undefined && (
                     <NumberInput
                       mt={10}
-                      value={draft.fetchRequestsPerDay}
+                      allowDecimal={false}
+                      aria-label="Requests per day"
+                      error={invalidFetchCap ? "Enter a positive whole number" : undefined}
+                      value={draft.fetchRequestsPerDay || ""}
                       onChange={(v) =>
                         patch({ fetchRequestsPerDay: typeof v === "number" ? v : Number(v) || 0 })
                       }
@@ -965,6 +1001,7 @@ export function CapabilitiesTab({ app }: { app: App }) {
                   capMissing ||
                   scopeInvalid ||
                   prefixInvalid ||
+                  invalidFetchCap ||
                   budgetMissing ||
                   bindingInvalid
                 }

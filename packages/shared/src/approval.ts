@@ -244,10 +244,10 @@ export interface ClassifyResult {
 }
 
 /**
- * Budget privilege, ordered least→most permissive:
- *  - no grant at all (`llm`/`data` absent) ⇒ 0 — the edge 403s without the grant.
+ * Optional data and fetch budget privilege, ordered least→most permissive:
+ *  - no grant at all (`fetch`/`data` absent) ⇒ 0 — the edge 403s without the grant.
  *  - grant present, budget unset ⇒ +∞ — the edge only enforces a defined budget
- *    (`llm.ts` / `data-handler.ts`), so an unset cap is unlimited.
+ *    (`fetchPolicy.ts` / `data-handler.ts`), so an unset cap is unlimited.
  *  - grant present, budget = n ⇒ n.
  * Removing a cap (n → unset) is therefore a privilege increase; adding one
  * (unset → n) is a reduction.
@@ -324,7 +324,11 @@ export function classifyChange(effective: unknown, requested: unknown): Classify
   const reqModels = req.llm?.models ?? [];
   const models = diffArray(effModels, reqModels);
   for (const m of models.added) {
-    const isElevated = !CURATED_LLM_MODELS.includes(m);
+    // Keep new models pending with their first cap if it needs approval.
+    const isElevated =
+      !CURATED_LLM_MODELS.includes(m) ||
+      (eff.llm?.dollarsPerDay === undefined &&
+        (req.llm?.dollarsPerDay ?? 0) > BASELINE_DOLLARS_PER_DAY);
     push({ path: `llm.models[+${m}]`, to: m, risk: "med" }, isElevated);
   }
   for (const m of models.removed) {
@@ -335,8 +339,8 @@ export function classifyChange(effective: unknown, requested: unknown): Classify
   const effDollars = eff.llm?.dollarsPerDay;
   const reqDollars = req.llm?.dollarsPerDay;
   if (effDollars !== reqDollars) {
-    const reqPriv = budgetPrivilege(req.llm !== undefined, reqDollars);
-    const increase = reqPriv > budgetPrivilege(eff.llm !== undefined, effDollars);
+    const reqPriv = reqDollars ?? 0;
+    const increase = reqPriv > (effDollars ?? 0);
     push(
       { path: "llm.dollarsPerDay", from: effDollars, to: reqDollars, risk: "med" },
       increase && reqPriv > BASELINE_DOLLARS_PER_DAY,
@@ -661,6 +665,7 @@ export function applyDeltas(capabilities: unknown, deltas: Delta[]): Capabilitie
     applyScalar(next, d);
   }
 
+  if (next.llm?.models.length === 0 && next.llm.dollarsPerDay === undefined) delete next.llm;
   return CapabilitiesSchema.parse(next);
 }
 

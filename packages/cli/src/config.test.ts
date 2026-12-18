@@ -114,7 +114,7 @@ describe("parseVisibility", () => {
   it("parses each mode", () => {
     expect(parseVisibility(undefined)).toBeUndefined();
     expect(parseVisibility("internal")).toEqual({ mode: "internal" });
-    expect(parseVisibility("public")).toEqual({ mode: "public" });
+    expect(() => parseVisibility("public")).toThrow(/requires approval/);
     expect(parseVisibility("group:eng")).toEqual({ mode: "group", groupIds: ["eng"] });
     // The comma list is additive — a single id still parses exactly as it did
     // before ADR-0040, which is what keeps the published CLI usable unchanged.

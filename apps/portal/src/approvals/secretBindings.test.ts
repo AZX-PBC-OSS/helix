@@ -243,16 +243,11 @@ describe("service-account approval and lifecycle", () => {
     expect(await t.prisma.secretConnectionBinding.count({ where: { appId } })).toBe(0);
     expect((await save(slug)).json().pending).toBeTruthy();
   });
-  it("requires approval for an existing app-creation declaration when a static key becomes available", async () => {
-    const slug = uniqueSlug();
+  it("requires approval for a legacy declaration when a static key becomes available", async () => {
+    const { slug, appId } = await setup();
     const caps = { fetch: { origins: [{ origin: "https://api.example", connection: "service" }] } };
-    const created = await t.app.inject({
-      method: "POST",
-      url: "/api/v1/apps",
-      headers: owner,
-      payload: { slug, displayName: "At creation", capabilities: caps },
-    });
-    expect(created.statusCode).toBe(201);
+    // A stored declaration can predate approval checks at creation.
+    await t.prisma.app.update({ where: { id: appId }, data: { capabilities: caps } });
     const missing = await save(slug);
     expect(missing.json().manifest.secretBindings).toMatchObject([
       { missing: true, effective: false },
@@ -266,7 +261,7 @@ describe("service-account approval and lifecycle", () => {
     });
     expect(baseline.statusCode).toBe(200);
     expect(baseline.json().pending).toBeNull();
-    expect(await t.prisma.approvalRequest.count({ where: { appId: created.json().id } })).toBe(0);
+    expect(await t.prisma.approvalRequest.count({ where: { appId } })).toBe(0);
     const secret = await t.app.inject({
       method: "POST",
       url: `/api/v1/apps/${slug}/secrets`,
@@ -274,7 +269,7 @@ describe("service-account approval and lifecycle", () => {
       payload: { name: "service", value: "fixture" },
     });
     expect(secret.statusCode).toBe(201);
-    const binding = { where: { appId: created.json().id } };
+    const binding = { where: { appId } };
     expect(await t.prisma.secretConnectionBinding.count(binding)).toBe(0);
     const refile = () =>
       t.app.inject({
@@ -306,7 +301,7 @@ describe("service-account approval and lifecycle", () => {
   });
 
   it("refiles a whole pending request when one of its two credential identities changes", async () => {
-    const slug = uniqueSlug();
+    const { slug, appId } = await setup();
     const caps = {
       fetch: {
         origins: [
@@ -315,12 +310,7 @@ describe("service-account approval and lifecycle", () => {
         ],
       },
     };
-    await t.app.inject({
-      method: "POST",
-      url: "/api/v1/apps",
-      headers: owner,
-      payload: { slug, displayName: "Bundled", capabilities: caps },
-    });
+    await t.prisma.app.update({ where: { id: appId }, data: { capabilities: caps } });
     const add = (name: string) =>
       t.app.inject({
         method: "POST",

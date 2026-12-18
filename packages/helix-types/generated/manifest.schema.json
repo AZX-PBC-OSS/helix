@@ -10,7 +10,8 @@
           "properties": {
             "models": { "default": [], "type": "array", "items": { "type": "string" } },
             "dollarsPerDay": { "type": "number", "exclusiveMinimum": 0 }
-          }
+          },
+          "required": ["dollarsPerDay"]
         },
         "data": {
           "type": "object",
@@ -87,7 +88,21 @@
           }
         },
         "jobs": {}
-      }
+      },
+      "description": "The llm block requires a positive daily USD cap. Shared write prefixes require a daily write cap.",
+      "allOf": [
+        {
+          "properties": {
+            "data": {
+              "if": {
+                "required": ["sharedWritePrefixes"],
+                "properties": { "sharedWritePrefixes": { "minItems": 1 } }
+              },
+              "then": { "required": ["writesPerDay"] }
+            }
+          }
+        }
+      ]
     },
     "reason": { "type": "string", "maxLength": 2000 }
   },

@@ -18,8 +18,7 @@ function requireSlug(config: ResolvedConfig): string {
 }
 
 /**
- * Parse a CLI visibility string: `internal` | `group:<id>[,<id>…]` | `password`
- * | `public`.
+ * Parse a CLI visibility string: `internal` | `group:<id>[,<id>…]` | `password`.
  *
  * The comma list is **additive** — `group:<one-id>` still parses to exactly what
  * it always did, so a published CLI already on someone's machine or in a CI
@@ -54,7 +53,12 @@ export function parseVisibility(input?: string): Visibility | undefined {
     }
     return { mode: "group", groupIds };
   }
-  if (input === "internal" || input === "password" || input === "public") {
+  if (input === "public") {
+    throw new CliError(
+      "Public visibility requires approval. Create the app as internal and request public access from the Access tab.",
+    );
+  }
+  if (input === "internal" || input === "password") {
     return { mode: input };
   }
   // Named explicitly rather than falling into the generic error below. This is a
@@ -68,9 +72,7 @@ export function parseVisibility(input?: string): Visibility | undefined {
         "reserved for a future owner-only mode, so it is not accepted as an alias.",
     );
   }
-  throw new CliError(
-    `invalid visibility "${input}" (internal | group:<id>[,<id>…] | password | public)`,
-  );
+  throw new CliError(`invalid visibility "${input}" (internal | group:<id>[,<id>…] | password)`);
 }
 
 function printVersion(v: Version): void {

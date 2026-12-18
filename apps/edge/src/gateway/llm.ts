@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import {
+  DEFAULT_LLM_DOLLARS_PER_DAY,
   costUsd,
   priceForModel,
   supportsStructuredOutputs,
@@ -188,35 +189,33 @@ export function makeLlmHandler(
     // hour USD budget, refuse before sending anything upstream. An in-flight
     // request is never cut. Both windows read the frozen costMicroUsd column.
     const usage = rt.usage;
-    const cap = entry.llm.dollarsPerDay;
-    if (cap !== undefined) {
-      const capMicro = cap * 1_000_000;
-      const { todayMicro, hourMicro } = await usage.llmSpendMicroUsd(entry.appId, caller.env);
-      const overDay = todayMicro >= capMicro;
-      const overBurst = hourMicro >= capMicro * BURST_BUDGET_FRACTION;
-      if (overDay || overBurst) {
-        meterGatewayCall({ appId: entry.appId, capability: "llm", outcome: "quota_blocked" });
-        await usage
-          .record({
-            appId: entry.appId,
-            env: caller.env,
-            ...identity,
-            capability: "llm",
-            model: chat.model,
-            inputTokens: 0,
-            outputTokens: 0,
-            costMicroUsd: 0,
-            outcome: "quota_blocked",
-          })
-          .catch(() => {});
-        // Day cap is the harder stop ("done for the day"); prefer its message.
-        if (overDay) {
-          codec.error(reply, 429, "quota_exceeded", "daily spend budget exhausted");
-        } else {
-          codec.error(reply, 429, "rate_limited", "burst spend budget exhausted — retry shortly");
-        }
-        return;
+    const cap = entry.llm.dollarsPerDay ?? DEFAULT_LLM_DOLLARS_PER_DAY;
+    const capMicro = cap * 1_000_000;
+    const { todayMicro, hourMicro } = await usage.llmSpendMicroUsd(entry.appId, caller.env);
+    const overDay = todayMicro >= capMicro;
+    const overBurst = hourMicro >= capMicro * BURST_BUDGET_FRACTION;
+    if (overDay || overBurst) {
+      meterGatewayCall({ appId: entry.appId, capability: "llm", outcome: "quota_blocked" });
+      await usage
+        .record({
+          appId: entry.appId,
+          env: caller.env,
+          ...identity,
+          capability: "llm",
+          model: chat.model,
+          inputTokens: 0,
+          outputTokens: 0,
+          costMicroUsd: 0,
+          outcome: "quota_blocked",
+        })
+        .catch(() => {});
+      // Day cap is the harder stop ("done for the day"); prefer its message.
+      if (overDay) {
+        codec.error(reply, 429, "quota_exceeded", "daily spend budget exhausted");
+      } else {
+        codec.error(reply, 429, "rate_limited", "burst spend budget exhausted — retry shortly");
       }
+      return;
     }
 
     // Admitted. Abort the upstream if the client goes away.

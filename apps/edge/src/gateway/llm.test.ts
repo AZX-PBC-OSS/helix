@@ -370,12 +370,13 @@ describe("quota: block-new, finish-in-flight (USD)", () => {
     });
   });
 
-  it("imposes no cap when the grant omits dollarsPerDay", async () => {
+  it("applies the $10 daily default to legacy grants", async () => {
     const edge = buildLlmEdge({ llm: { models: [MODEL] } });
-    edge.usage.spendTodayMicro = 10_000_000_000;
+    edge.usage.spendTodayMicro = 10_000_000;
     const token = await seedSession(edge.sessions);
     const res = await chat(edge, token, ASK);
-    expect(res.statusCode).toBe(200);
+    expect(res.statusCode).toBe(429);
+    expect(edge.provider.calls).toHaveLength(0);
   });
 
   it("403s a model with no configured price before reaching the provider", async () => {

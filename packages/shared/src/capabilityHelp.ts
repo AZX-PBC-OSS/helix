@@ -82,8 +82,8 @@ const ENTRIES: Record<string, CapabilityHelp> = {
   "llm.dollarsPerDay": {
     title: "LLM spend budget",
     grants:
-      "Caps the app's daily LLM spend at the requested amount. Removing the cap means unlimited.",
-    risks: ["The cap is a ceiling, not a prediction — a runaway loop can burn up to it every day."],
+      "Caps the app's daily LLM spend at the requested amount. Every enabled model requires a daily cap.",
+    risks: ["Calls already in progress can take spending above the cap."],
     riskWhy:
       "Spend above the $50/day baseline is a human accepting a larger worst-case daily bill.",
   },
@@ -128,7 +128,7 @@ const ENTRIES: Record<string, CapabilityHelp> = {
   "data.budget": {
     title: "Data budgets",
     grants:
-      "Caps the app's daily data writes or stored bytes. Removing a cap entirely means unlimited.",
+      "The daily write cap covers user, collection and shared writes. A write prefix requires a cap. The gateway does not enforce bytesPerDay.",
     risks: ["An unset or large budget raises the worst-case storage and write abuse."],
     riskWhy: "Budgets above the platform baseline get a human look.",
   },
@@ -176,7 +176,8 @@ const ENTRIES: Record<string, CapabilityHelp> = {
 
   "fetch.budget": {
     title: "Proxy request budget",
-    grants: "Caps the app's daily proxied requests. Removing the cap means unlimited.",
+    grants:
+      "Caps the app's daily proxied requests. Removing the cap leaves requests metered without a daily limit.",
     risks: ["An unset or large budget raises the worst-case proxy abuse."],
     riskWhy: "Budgets above the platform baseline get a human look.",
   },

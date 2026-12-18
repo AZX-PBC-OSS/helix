@@ -25,14 +25,18 @@ export function formatCapabilities(c: CapabilityCatalogue): string {
     `Visibility modes:   ${c.visibility.modes.join(", ")}`,
     "",
     "LLM (capabilities.llm)",
+    "  dollarsPerDay:    required in llm (positive USD amount)",
     `  models:           ${c.llm.models.length ? c.llm.models.join(", ") : "(none servable)"}`,
     `  baseline:         $${n(b.dollarsPerDay)}/day`,
     "",
     "App data (capabilities.data)",
+    "  writesPerDay:     required with sharedWritePrefixes, optional otherwise",
+    "  bytesPerDay:      accepted but not enforced",
     `  available:        ${c.data.provisioned ? "yes" : "no"}`,
     `  baselines:        ${n(b.writesPerDay)} writes/day, ${n(b.bytesPerDay)} bytes/day`,
     "",
     "Outbound HTTP (capabilities.fetch, externalOrigins)",
+    "  requestsPerDay:   optional, metered without a daily cap if omitted",
     `  connections:      ${c.fetch.connections.length ? c.fetch.connections.map((x) => x.name).join(", ") : "(none)"}`,
     ...(c.fetch.providers.length
       ? [

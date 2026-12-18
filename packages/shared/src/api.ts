@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { APP_DESCRIPTION_MAX, AppSchema } from "./app.js";
-import { CapabilitiesSchema, ExternalOriginSchema } from "./manifest.js";
+import { CapabilitiesSchema, LlmCapabilitySchema, ExternalOriginSchema } from "./manifest.js";
 import { VersionSchema } from "./version.js";
 import { WritableVisibilitySchema } from "./visibility.js";
 
@@ -11,6 +11,28 @@ import { WritableVisibilitySchema } from "./visibility.js";
  * validated on both ends.
  */
 
+// Stored grants can predate mandatory caps. Require explicit caps on writes only.
+const RequestedCapabilitiesSchema = CapabilitiesSchema.safeExtend({
+  llm: LlmCapabilitySchema.required({ dollarsPerDay: true }).optional(),
+}).meta({
+  description:
+    "The llm block requires a positive daily USD cap. Shared write prefixes require a daily write cap.",
+  // JSON Schema cannot infer the conditional write budget from the Zod refinement.
+  allOf: [
+    {
+      properties: {
+        data: {
+          if: {
+            required: ["sharedWritePrefixes"],
+            properties: { sharedWritePrefixes: { minItems: 1 } },
+          },
+          then: { required: ["writesPerDay"] },
+        },
+      },
+    },
+  ],
+});
+
 /** `POST /api/v1/apps` body. Visibility defaults to internal (architecture §4.2). */
 export const CreateAppRequestSchema = z.object({
   slug: AppSchema.shape.slug,
@@ -19,7 +41,9 @@ export const CreateAppRequestSchema = z.object({
   description: AppSchema.shape.description,
   visibility: WritableVisibilitySchema.default({ mode: "internal" }),
   /** Optional per-app capability grant set at create time (architecture §6.3). */
-  capabilities: CapabilitiesSchema.optional(),
+  capabilities: RequestedCapabilitiesSchema.optional().describe(
+    "Only baseline grants can be set at creation. Request elevated permissions after creation.",
+  ),
 });
 export type CreateAppRequest = z.infer<typeof CreateAppRequestSchema>;
 
@@ -36,7 +60,7 @@ export type UpdateAppRequest = z.infer<typeof UpdateAppRequestSchema>;
 
 /** `PUT /api/v1/apps/:slug/manifest` body — replaces the app's capability grants. */
 export const SetManifestRequestSchema = z.object({
-  capabilities: CapabilitiesSchema,
+  capabilities: RequestedCapabilitiesSchema,
   /** Justification carried onto an approval request for any elevated deltas. */
   reason: z.string().max(2000).optional(),
 });
