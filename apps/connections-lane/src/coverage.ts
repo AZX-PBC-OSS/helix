@@ -16,4 +16,8 @@ export const JOURNEY_COVERAGE: Record<Journey, string> = {
   "lost-completion-signaling": "failures.spec.ts › lost completion signaling",
   "safe-completion-notification":
     "failures.spec.ts › forged success rejected (app window + vendor page)",
+  "coop-hop-consent-success": "coopHop.spec.ts › COOP-hop success recovers via status polling",
+  "coop-hop-manual-close": "coopHop.spec.ts › COOP-hop manual close cancels",
+  "coop-hop-denial": "coopHop.spec.ts › COOP-hop denial collapses to cancelled",
+  "cross-user-isolation": "crossUser.spec.ts › cross-user status isolation",
 };

@@ -28,11 +28,12 @@ import { usableSession } from "./consentStart.js";
 
 /**
  * `POST /_api/connections/attempt/cancel` — the connect helper's cancellation
- * acknowledgement. When
- * the popup closes without a completion message, only the opener-side helper
- * can see it (the rejected pagehide-beacon alternative), so the helper POSTs
- * here — session-gated, own-attempts-only — and this route wraps the
- * cancel operation over the same internal portal seam the consult rides.
+ * acknowledgement. When the popup closes without a completion message, only
+ * the opener-side helper can see it (the rejected pagehide-beacon alternative),
+ * so its close recovery POSTs here once it either proves a live connection
+ * (retiring the pending attempt) or accepts a settled not-connected close,
+ * session-gated and own-attempts-only, and this route wraps the cancel operation
+ * over the same internal portal seam the consult rides.
  *
  * What identifies the attempt, and why the correlation lives here: the helper
  * knows only the attempt tag it put on the start URL, and the control plane's

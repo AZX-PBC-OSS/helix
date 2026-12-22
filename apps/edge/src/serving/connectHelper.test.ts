@@ -10,7 +10,11 @@ import {
   HELIX_CONNECT_MESSAGE_SOURCE,
   type ConnectOutcomeMessage,
 } from "@azx-pbc/shared";
-import { ROUTE_CONSENT_CANCEL, ROUTE_CONSENT_START } from "@azx-pbc/shared/telemetry";
+import {
+  ROUTE_CONSENT_CANCEL,
+  ROUTE_CONSENT_START,
+  ROUTE_CONSENT_STATUS,
+} from "@azx-pbc/shared/telemetry";
 import { buildApp } from "../app.js";
 import { testEdgeConfig } from "../test/config.js";
 import { FakeBlobReader, FakeRegistry, registryEntry } from "../test/fakes.js";
@@ -36,6 +40,12 @@ const AUTH_ORIGIN = "https://auth.local.helix.azxlabs.io:8080";
 const VENDOR_ORIGIN = "https://vendor.example";
 const PLATFORM_ORIGINS = [APP_ORIGIN, AUTH_ORIGIN];
 const CANCEL_URL = `${APP_ORIGIN}${ROUTE_CONSENT_CANCEL}`;
+const statusUrlFor = (ref: string): string =>
+  `${APP_ORIGIN}${ROUTE_CONSENT_STATUS.replace(":ref", encodeURIComponent(ref))}`;
+/** The helper's shipped cadences; the real script constant drives behaviour. */
+const CLOSE_POLL_MS = 250;
+const STATUS_POLL_MS = 1500;
+const SETTLE_MS = 300;
 
 /** A valid completion message the way a platform popup page posts it. */
 function message(overrides: Partial<ConnectOutcomeMessage> = {}): ConnectOutcomeMessage {
@@ -101,25 +111,42 @@ interface RecordedFetch {
   url: string;
   method: string | undefined;
   credentials: string | undefined;
+  cache: string | undefined;
   body: unknown;
+  signal: AbortSignal | undefined;
 }
 
 interface FakePopup {
   closed: boolean;
 }
 
+/** A scripted answer for a status-route GET; the helper treats only 200 JSON decisively. */
+type StatusReply =
+  | { kind: "status"; httpStatus?: number; body?: unknown }
+  | { kind: "malformed-json" }
+  | { kind: "network-error" };
+
+interface HeldStatus {
+  release(reply: StatusReply): void;
+}
+
 /**
  * The browser-shaped sandbox: `window` with addEventListener/open/fetch/
- * location/crypto, timers wired to the manual clock. `dispatchMessage` plays
- * the browser delivering a postMessage event to the page.
+ * location/crypto, a scriptable status route, timers wired to the manual
+ * clock, and optionally a `document` for visibility tracking.
+ * `dispatchMessage`/`dispatchFocus`/`dispatchBlur`/`dispatchVisibility` play
+ * the browser delivering those events to the page.
  */
-function createSandbox(opts: { openReturns?: FakePopup | null; fetchRejects?: boolean } = {}) {
+function createSandbox(
+  opts: { blockPopup?: boolean; acknowledgeRejects?: boolean; withDocument?: boolean } = {},
+) {
   const clock = new ManualClock();
   const listeners = new Map<string, ((event: unknown) => void)[]>();
   const addedTypes: string[] = [];
   const removedTypes: string[] = [];
   const opens: { url: string; features: string }[] = [];
   const fetches: RecordedFetch[] = [];
+  const popups: FakePopup[] = [];
 
   const addEventListener = (type: string, fn: (event: unknown) => void): void => {
     addedTypes.push(type);
@@ -133,8 +160,38 @@ function createSandbox(opts: { openReturns?: FakePopup | null; fetchRejects?: bo
     const at = list.indexOf(fn);
     if (at >= 0) list.splice(at, 1);
   };
+  const dispatch = (type: string, event?: unknown): void => {
+    for (const fn of [...(listeners.get(type) ?? [])]) fn(event);
+  };
 
-  const popup: FakePopup = { closed: false };
+  let statusDefault: StatusReply = {
+    kind: "status",
+    httpStatus: 200,
+    body: { status: "not_connected" },
+  };
+  let holdNextStatus = false;
+  const heldStatuses: HeldStatus[] = [];
+  let statusFetchCount = 0;
+  let activeStatusFetches = 0;
+  let maxConcurrentStatusFetches = 0;
+
+  const responseFor = (reply: StatusReply): Promise<unknown> => {
+    if (reply.kind === "network-error") return Promise.reject(new Error("network down"));
+    if (reply.kind === "malformed-json") {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.reject(new SyntaxError("Unexpected token in JSON")),
+      });
+    }
+    const httpStatus = reply.httpStatus ?? 200;
+    return Promise.resolve({
+      ok: httpStatus >= 200 && httpStatus < 300,
+      status: httpStatus,
+      json: () => Promise.resolve(reply.body ?? { status: "not_connected" }),
+    });
+  };
+
   const windowObj: {
     location: { origin: string };
     crypto: { getRandomValues(array: Uint8Array): Uint8Array };
@@ -143,7 +200,13 @@ function createSandbox(opts: { openReturns?: FakePopup | null; fetchRejects?: bo
     open: (url: string, target: string, features: string) => FakePopup | null;
     fetch: (
       url: string,
-      init?: { method?: string; credentials?: string; body?: string },
+      init?: {
+        method?: string;
+        credentials?: string;
+        cache?: string;
+        body?: string;
+        signal?: AbortSignal;
+      },
     ) => Promise<unknown>;
     helix?: { connect?: (ref: unknown) => Promise<unknown> };
   } = {
@@ -153,20 +216,60 @@ function createSandbox(opts: { openReturns?: FakePopup | null; fetchRejects?: bo
     removeEventListener,
     open: (url: string, _target: string, features: string): FakePopup | null => {
       opens.push({ url, features });
-      if (opts.openReturns === null) return null;
+      if (opts.blockPopup) return null;
+      const popup: FakePopup = { closed: false };
+      popups.push(popup);
       return popup;
     },
     // A sentinel: if the helper (or anything it runs) patched fetch, the test
     // sees the identity change — patching is the fetch shim's job, never the
     // helper's.
-    fetch: (url: string, init?: { method?: string; credentials?: string; body?: string }) => {
+    fetch: (
+      url: string,
+      init?: {
+        method?: string;
+        credentials?: string;
+        cache?: string;
+        body?: string;
+        signal?: AbortSignal;
+      },
+    ) => {
       fetches.push({
         url,
         method: init?.method,
         credentials: init?.credentials,
+        cache: init?.cache,
         body: init?.body === undefined ? undefined : (JSON.parse(init.body) as unknown),
+        signal: init?.signal,
       });
-      if (opts.fetchRejects) return Promise.reject(new Error("network down"));
+      if (init?.method === "GET") {
+        statusFetchCount += 1;
+        activeStatusFetches += 1;
+        maxConcurrentStatusFetches = Math.max(maxConcurrentStatusFetches, activeStatusFetches);
+        const tracked = (promise: Promise<unknown>): Promise<unknown> =>
+          promise.then(
+            (response) => {
+              activeStatusFetches -= 1;
+              return response;
+            },
+            (err: unknown) => {
+              activeStatusFetches -= 1;
+              throw err;
+            },
+          );
+        if (holdNextStatus) {
+          holdNextStatus = false;
+          return tracked(
+            new Promise((resolve) => {
+              heldStatuses.push({
+                release: (reply) => resolve(responseFor(reply)),
+              });
+            }),
+          );
+        }
+        return tracked(responseFor(statusDefault));
+      }
+      if (opts.acknowledgeRejects) return Promise.reject(new Error("network down"));
       return Promise.resolve({
         ok: true,
         status: 200,
@@ -175,13 +278,21 @@ function createSandbox(opts: { openReturns?: FakePopup | null; fetchRejects?: bo
     },
   };
 
-  const sandbox = {
+  const doc = {
+    visibilityState: "visible" as string,
+    addEventListener,
+    removeEventListener,
+  };
+
+  const sandbox: Record<string, unknown> = {
     window: windowObj,
+    AbortController,
     setTimeout: (fn: () => void, ms: number) => clock.setTimeout(fn, ms),
     clearTimeout: (id: number) => clock.clearTimeout(id),
     setInterval: (fn: () => void, ms: number) => clock.setInterval(fn, ms),
     clearInterval: (id: number) => clock.clearTimeout(id),
   };
+  if (opts.withDocument !== false) sandbox.document = doc;
   vm.runInNewContext(buildConnectScript({ platformOrigins: PLATFORM_ORIGINS }), sandbox);
 
   return {
@@ -190,19 +301,60 @@ function createSandbox(opts: { openReturns?: FakePopup | null; fetchRejects?: bo
     helixObject: windowObj.helix as object,
     opens,
     fetches,
-    popup,
+    popups,
+    get popup(): FakePopup {
+      return popups[0]!;
+    },
+    doc,
     addedTypes,
     removedTypes,
     messageListenerCount: () => (listeners.get("message") ?? []).length,
+    listenerCount: (type: string) => (listeners.get(type) ?? []).length,
     dispatchMessage: (event: { source: unknown; origin: string; data: unknown }): void => {
-      for (const fn of [...(listeners.get("message") ?? [])]) fn(event);
+      dispatch("message", event);
     },
+    dispatchBlur: (): void => {
+      dispatch("blur");
+    },
+    dispatchFocus: (): void => {
+      dispatch("focus");
+    },
+    dispatchVisibility: (): void => {
+      dispatch("visibilitychange");
+    },
+    setStatusDefault: (reply: StatusReply): void => {
+      statusDefault = reply;
+    },
+    setStatus: (status: string, httpStatus = 200): void => {
+      statusDefault = { kind: "status", httpStatus, body: { status } };
+    },
+    holdNextStatus: (): void => {
+      holdNextStatus = true;
+    },
+    heldStatusCount: (): number => heldStatuses.length,
+    releaseHeldStatus: (reply: StatusReply): void => {
+      const held = heldStatuses.shift();
+      if (!held) throw new Error("no held status request");
+      held.release(reply);
+    },
+    statusFetchCount: (): number => statusFetchCount,
+    maxConcurrentStatusFetches: (): number => maxConcurrentStatusFetches,
+    cancelFetches: (): RecordedFetch[] => fetches.filter((f) => f.url === CANCEL_URL),
+    statusFetches: (): RecordedFetch[] => fetches.filter((f) => f.method === "GET"),
   };
 }
 
+/** Let every pending microtask (fetch response chains included) settle. */
+async function flush(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 /** Resolve-or-not probe: flush the microtask queue and see whether `p` settled. */
-async function resolvedValue(p: Promise<unknown>): Promise<{ settled: boolean; value?: unknown }> {
+async function resolvedValue(
+  p: Promise<unknown>,
+): Promise<{ settled: boolean; rejected?: boolean; value?: unknown }> {
   let settled = false;
+  let rejected = false;
   let value: unknown;
   p.then(
     (v) => {
@@ -211,11 +363,20 @@ async function resolvedValue(p: Promise<unknown>): Promise<{ settled: boolean; v
     },
     () => {
       settled = true;
+      rejected = true;
     },
   );
-  await Promise.resolve();
-  await Promise.resolve();
-  return { settled, value };
+  await flush();
+  return { settled, rejected, value };
+}
+
+type Sandbox = ReturnType<typeof createSandbox>;
+
+/** Detect the popup closure on the helper's close poll and let the immediate status check settle. */
+async function closeDetected(s: Sandbox, popup: FakePopup = s.popup): Promise<void> {
+  popup.closed = true;
+  s.clock.advance(CLOSE_POLL_MS);
+  await flush();
 }
 
 describe("the connect helper script — surface", () => {
@@ -269,7 +430,7 @@ describe("the connect helper script — surface", () => {
 
 describe("the connect helper script — blocked", () => {
   it("resolves blocked immediately when window.open refuses, with no navigation and no retry", async () => {
-    const s = createSandbox({ openReturns: null });
+    const s = createSandbox({ blockPopup: true });
     const { settled, value } = await resolvedValue(s.connect("asana"));
     expect(settled).toBe(true);
     // No attempt was started — no tag on the result, nothing to cancel.
@@ -454,52 +615,594 @@ describe("the connect helper script — outcome relay", () => {
 });
 
 describe("the connect helper script — cancelled", () => {
-  it("a popup closed without a completion message acknowledges cancellation and resolves cancelled", async () => {
+  it("acknowledges cancellation after focus returns and the settle check still shows not_connected", async () => {
     const s = createSandbox();
     const p = s.connect("asana");
     const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
 
-    s.popup.closed = true;
-    s.clock.advance(250);
+    s.dispatchBlur();
+    await closeDetected(s);
+    s.dispatchFocus();
+    await flush();
+    s.clock.advance(SETTLE_MS);
+    await flush();
 
-    const { settled, value } = await resolvedValue(p);
+    const { settled, rejected, value } = await resolvedValue(p);
     expect(settled).toBe(true);
+    expect(rejected).toBe(false);
     expect(value).toEqual({ outcome: "cancelled", provider: "asana", attempt: tag });
     // The acknowledgement rides the session (same-origin credentials) with the
     // helper's own correlation body — the route maps the tag to the attempt.
-    expect(s.fetches).toHaveLength(1);
-    expect(s.fetches[0]!.url).toBe(CANCEL_URL);
-    expect(s.fetches[0]!.method).toBe("POST");
-    expect(s.fetches[0]!.credentials).toBe("same-origin");
-    expect(s.fetches[0]!.body).toEqual({ provider: "asana", attempt: tag });
+    const cancels = s.cancelFetches();
+    expect(cancels).toHaveLength(1);
+    expect(cancels[0]!.url).toBe(CANCEL_URL);
+    expect(cancels[0]!.method).toBe("POST");
+    expect(cancels[0]!.credentials).toBe("same-origin");
+    expect(cancels[0]!.body).toEqual({ provider: "asana", attempt: tag });
     expect(s.messageListenerCount()).toBe(0);
     expect(s.clock.pendingCount).toBe(0);
   });
 
   it("resolves cancelled even when the acknowledgement fails — best-effort, fire once", async () => {
-    const s = createSandbox({ fetchRejects: true });
+    const s = createSandbox({ acknowledgeRejects: true });
     const p = s.connect("asana");
     const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
-    s.popup.closed = true;
-    s.clock.advance(250);
+    s.dispatchBlur();
+    await closeDetected(s);
+    s.dispatchFocus();
+    await flush();
+    s.clock.advance(SETTLE_MS);
+    await flush();
     const { settled, value } = await resolvedValue(p);
     expect(settled).toBe(true);
     expect(value).toEqual({ outcome: "cancelled", provider: "asana", attempt: tag });
-    expect(s.fetches).toHaveLength(1); // fired once — never retried, never replayed
+    expect(s.cancelFetches()).toHaveLength(1); // fired once, never retried, never replayed
   });
 
-  it("a late message after the close resolves nothing further", async () => {
+  it("a late message after cancellation resolves nothing further", async () => {
     const s = createSandbox();
     const p = s.connect("asana");
     const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
-    s.popup.closed = true;
-    s.clock.advance(250);
+    s.dispatchBlur();
+    await closeDetected(s);
+    s.dispatchFocus();
+    await flush();
+    s.clock.advance(SETTLE_MS);
+    await flush();
     await resolvedValue(p);
+    const statusBefore = s.statusFetchCount();
     // A forged "connected" after cancellation changes nothing: the outcome was
     // delivered, the listeners are gone — the flip side.
     s.dispatchMessage({ source: s.popup, origin: AUTH_ORIGIN, data: message({ attempt: tag }) });
-    expect(s.fetches).toHaveLength(1);
+    await flush();
+    expect(s.cancelFetches()).toHaveLength(1);
+    expect(s.statusFetchCount()).toBe(statusBefore);
     expect(s.messageListenerCount()).toBe(0);
+  });
+});
+
+describe("the connect helper script: COOP close recovery", () => {
+  it("closing while unfocused does not cancel; status polling resolves connected and cancels only this call's attempt tag", async () => {
+    const s = createSandbox();
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    await closeDetected(s);
+    let state = await resolvedValue(p);
+    expect(state.settled).toBe(false);
+    expect(state.rejected).toBe(false);
+    expect(s.cancelFetches()).toHaveLength(0);
+
+    // The immediate close check rides the session-gated status route with no-store.
+    const statuses = s.statusFetches();
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0]!.url).toBe(statusUrlFor("asana"));
+    expect(statuses[0]!.method).toBe("GET");
+    expect(statuses[0]!.credentials).toBe("same-origin");
+    expect(statuses[0]!.cache).toBe("no-store");
+
+    // The next poll arrives at ~1.5 s cadence, not sooner.
+    s.clock.advance(STATUS_POLL_MS - 1);
+    await flush();
+    expect(s.statusFetchCount()).toBe(1);
+    expect(s.cancelFetches()).toHaveLength(0);
+
+    s.setStatus("connected");
+    s.clock.advance(1);
+    await flush();
+    state = await resolvedValue(p);
+    expect(state.settled).toBe(true);
+    expect(state.rejected).toBe(false);
+    expect(state.value).toEqual({ outcome: "connected", provider: "asana", attempt: tag });
+    expect(s.statusFetchCount()).toBe(2);
+    const cancels = s.cancelFetches();
+    expect(cancels).toHaveLength(1);
+    expect(cancels[0]!.url).toBe(CANCEL_URL);
+    expect(cancels[0]!.method).toBe("POST");
+    expect(cancels[0]!.credentials).toBe("same-origin");
+    expect(cancels[0]!.body).toEqual({ provider: "asana", attempt: tag });
+    for (const type of ["message", "blur", "focus", "visibilitychange"]) {
+      expect(s.listenerCount(type)).toBe(0);
+    }
+    expect(s.clock.pendingCount).toBe(0);
+  });
+
+  it("while the popup stays open, losing focus starts status polling and resolves connected when saved", async () => {
+    const s = createSandbox();
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    await flush();
+    expect(s.popup.closed).toBe(false);
+    expect(s.statusFetchCount()).toBe(0);
+
+    s.clock.advance(STATUS_POLL_MS - 1);
+    await flush();
+    expect(s.statusFetchCount()).toBe(0);
+
+    s.setStatus("connected");
+    s.clock.advance(1);
+    await flush();
+    const state = await resolvedValue(p);
+    expect(state.settled).toBe(true);
+    expect(state.rejected).toBe(false);
+    expect(state.value).toEqual({ outcome: "connected", provider: "asana", attempt: tag });
+    expect(s.statusFetchCount()).toBe(1);
+    expect(s.cancelFetches()).toHaveLength(1);
+    expect((s.cancelFetches()[0]!.body as { attempt: string }).attempt).toBe(tag);
+    for (const type of ["message", "blur", "focus", "visibilitychange"]) {
+      expect(s.listenerCount(type)).toBe(0);
+    }
+    expect(s.clock.pendingCount).toBe(0);
+  });
+
+  it("focus and visibility recheck status immediately before the popup closes without cancelling", async () => {
+    const s = createSandbox();
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    await flush();
+    expect(s.statusFetchCount()).toBe(0);
+
+    s.dispatchFocus();
+    await flush();
+    expect(s.statusFetchCount()).toBe(1);
+    expect((await resolvedValue(p)).settled).toBe(false);
+    expect(s.cancelFetches()).toHaveLength(0);
+
+    s.doc.visibilityState = "hidden";
+    s.dispatchVisibility();
+    await flush();
+    expect(s.statusFetchCount()).toBe(1);
+
+    s.doc.visibilityState = "visible";
+    s.setStatus("connected");
+    s.dispatchVisibility();
+    await flush();
+    const state = await resolvedValue(p);
+    expect(state.settled).toBe(true);
+    expect(state.rejected).toBe(false);
+    expect(state.value).toEqual({ outcome: "connected", provider: "asana", attempt: tag });
+    expect(s.statusFetchCount()).toBe(2);
+    expect(s.cancelFetches()).toHaveLength(1);
+    expect(s.popup.closed).toBe(false);
+    expect(s.clock.pendingCount).toBe(0);
+  });
+
+  it("returning focus triggers an immediate status recheck and resolves connected when persisted", async () => {
+    const s = createSandbox();
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    await closeDetected(s);
+    expect((await resolvedValue(p)).settled).toBe(false);
+    expect(s.statusFetchCount()).toBe(1);
+
+    s.setStatus("connected");
+    s.dispatchFocus();
+    await flush();
+    const state = await resolvedValue(p);
+    expect(state.settled).toBe(true);
+    expect(state.value).toEqual({ outcome: "connected", provider: "asana", attempt: tag });
+    expect(s.statusFetchCount()).toBe(2);
+    expect(s.cancelFetches()).toHaveLength(1);
+  });
+
+  it("becoming visible on visibilitychange triggers an immediate status recheck and resolves connected", async () => {
+    const s = createSandbox();
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    await closeDetected(s);
+    expect(s.statusFetchCount()).toBe(1);
+
+    s.doc.visibilityState = "hidden";
+    s.dispatchVisibility();
+    await flush();
+    expect(s.statusFetchCount()).toBe(1); // hidden is not a recheck
+
+    s.doc.visibilityState = "visible";
+    s.setStatus("connected");
+    s.dispatchVisibility();
+    await flush();
+    const state = await resolvedValue(p);
+    expect(state.settled).toBe(true);
+    expect(state.value).toEqual({ outcome: "connected", provider: "asana", attempt: tag });
+    expect(s.statusFetchCount()).toBe(2);
+    expect(s.cancelFetches()).toHaveLength(1);
+  });
+
+  it("after blur, close, and focus waits the settle check and resolves connected if status flips during it", async () => {
+    const s = createSandbox();
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    await closeDetected(s);
+    s.dispatchFocus();
+    await flush();
+    expect(s.statusFetchCount()).toBe(2); // close check + focus recheck
+
+    s.setStatus("connected");
+    s.clock.advance(SETTLE_MS - 1);
+    await flush();
+    let state = await resolvedValue(p);
+    expect(state.settled).toBe(false);
+    expect(s.statusFetchCount()).toBe(2);
+    expect(s.cancelFetches()).toHaveLength(0);
+
+    s.clock.advance(1);
+    await flush();
+    state = await resolvedValue(p);
+    expect(state.settled).toBe(true);
+    expect(state.value).toEqual({ outcome: "connected", provider: "asana", attempt: tag });
+    expect(s.cancelFetches()).toHaveLength(1);
+    expect((s.cancelFetches()[0]!.body as { attempt: string }).attempt).toBe(tag);
+  });
+
+  it("after blur, close, and focus calls acknowledgeCancel once and resolves cancelled when the settle check still shows not_connected", async () => {
+    const s = createSandbox();
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    await closeDetected(s);
+    s.dispatchFocus();
+    await flush();
+    s.clock.advance(SETTLE_MS - 1);
+    await flush();
+    let state = await resolvedValue(p);
+    expect(state.settled).toBe(false);
+    expect(s.cancelFetches()).toHaveLength(0);
+
+    s.clock.advance(1);
+    await flush();
+    state = await resolvedValue(p);
+    expect(state.settled).toBe(true);
+    expect(state.rejected).toBe(false);
+    expect(state.value).toEqual({ outcome: "cancelled", provider: "asana", attempt: tag });
+    expect(s.cancelFetches()).toHaveLength(1);
+    expect((s.cancelFetches()[0]!.body as { attempt: string }).attempt).toBe(tag);
+
+    const statusBefore = s.statusFetchCount();
+    s.clock.advance(STATUS_POLL_MS * 2);
+    await flush();
+    expect(s.cancelFetches()).toHaveLength(1);
+    expect(s.statusFetchCount()).toBe(statusBefore);
+    expect(s.clock.pendingCount).toBe(0);
+  });
+
+  it("never cancels when focus was never lost, and recovers connected when status arrives", async () => {
+    const s = createSandbox();
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+
+    await closeDetected(s);
+    // A focus event without any prior blur is not "regained focus".
+    s.dispatchFocus();
+    await flush();
+    s.clock.advance(STATUS_POLL_MS);
+    await flush();
+    s.clock.advance(SETTLE_MS);
+    await flush();
+    let state = await resolvedValue(p);
+    expect(state.settled).toBe(false);
+    expect(s.cancelFetches()).toHaveLength(0);
+
+    s.setStatus("connected");
+    s.clock.advance(STATUS_POLL_MS);
+    await flush();
+    state = await resolvedValue(p);
+    expect(state.settled).toBe(true);
+    expect(state.value).toEqual({ outcome: "connected", provider: "asana", attempt: tag });
+    expect(s.cancelFetches()).toHaveLength(1);
+  });
+
+  it("never cancels when focus status is uncertain and exits timeout at the five-minute deadline", async () => {
+    const s = createSandbox();
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+
+    await closeDetected(s);
+    s.clock.advance(CONSENT_ATTEMPT_TTL_SECONDS * 1000 - CLOSE_POLL_MS);
+    await flush();
+    const state = await resolvedValue(p);
+    expect(state.settled).toBe(true);
+    expect(state.value).toEqual({ outcome: "timeout", provider: "asana", attempt: tag });
+    expect(s.cancelFetches()).toHaveLength(0);
+    expect(s.fetches.filter((f) => f.method === "POST")).toHaveLength(0);
+    expect(s.clock.pendingCount).toBe(0);
+  });
+
+  const invalidStatusCases: [string, StatusReply][] = [
+    ["a network rejection", { kind: "network-error" }],
+    ["HTTP 401", { kind: "status", httpStatus: 401, body: { error: "unauthorized" } }],
+    ["HTTP 404", { kind: "status", httpStatus: 404, body: { error: "not_found" } }],
+    ["HTTP 503", { kind: "status", httpStatus: 503, body: { error: "unavailable" } }],
+    ["malformed JSON", { kind: "malformed-json" }],
+    [
+      "status not_available",
+      { kind: "status", httpStatus: 200, body: { status: "not_available" } },
+    ],
+  ];
+
+  async function driveInvalidStatusSequence(
+    s: Sandbox,
+  ): Promise<{ p: Promise<unknown>; tag: string }> {
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+    s.dispatchBlur();
+    await closeDetected(s);
+    s.dispatchFocus();
+    await flush();
+    s.clock.advance(SETTLE_MS);
+    await flush();
+    const state = await resolvedValue(p);
+    expect(state.settled).toBe(false);
+    expect(state.rejected).toBe(false);
+    expect(s.cancelFetches()).toHaveLength(0);
+    expect(s.maxConcurrentStatusFetches()).toBe(1);
+    return { p, tag };
+  }
+
+  it.each(invalidStatusCases)(
+    "stays unsettled on %s, then a later valid not_connected on a regained-focus check cancels once",
+    async (_name, reply) => {
+      const s = createSandbox();
+      s.setStatusDefault(reply);
+      const { p, tag } = await driveInvalidStatusSequence(s);
+
+      s.setStatus("not_connected");
+      s.clock.advance(STATUS_POLL_MS);
+      await flush();
+      const state = await resolvedValue(p);
+      expect(state.settled).toBe(true);
+      expect(state.rejected).toBe(false);
+      expect(state.value).toEqual({ outcome: "cancelled", provider: "asana", attempt: tag });
+      expect(s.cancelFetches()).toHaveLength(1);
+      expect((s.cancelFetches()[0]!.body as { attempt: string }).attempt).toBe(tag);
+      expect(s.maxConcurrentStatusFetches()).toBe(1);
+    },
+  );
+
+  it.each(invalidStatusCases)(
+    "stays unsettled on %s, then a later valid connected recovers to connected",
+    async (_name, reply) => {
+      const s = createSandbox();
+      s.setStatusDefault(reply);
+      const { p, tag } = await driveInvalidStatusSequence(s);
+
+      s.setStatus("connected");
+      s.clock.advance(STATUS_POLL_MS);
+      await flush();
+      const state = await resolvedValue(p);
+      expect(state.settled).toBe(true);
+      expect(state.rejected).toBe(false);
+      expect(state.value).toEqual({ outcome: "connected", provider: "asana", attempt: tag });
+      expect(s.cancelFetches()).toHaveLength(1);
+      expect(s.maxConcurrentStatusFetches()).toBe(1);
+    },
+  );
+
+  it.each(invalidStatusCases)(
+    "exits timeout at the five-minute deadline with zero cancels on persistent %s",
+    async (_name, reply) => {
+      const s = createSandbox();
+      s.setStatusDefault(reply);
+      const { p, tag } = await driveInvalidStatusSequence(s);
+
+      s.clock.advance(CONSENT_ATTEMPT_TTL_SECONDS * 1000 - CLOSE_POLL_MS - SETTLE_MS);
+      await flush();
+      const state = await resolvedValue(p);
+      expect(state.settled).toBe(true);
+      expect(state.value).toEqual({ outcome: "timeout", provider: "asana", attempt: tag });
+      expect(s.cancelFetches()).toHaveLength(0);
+      expect(s.fetches.filter((f) => f.method === "POST")).toHaveLength(0);
+      expect(s.maxConcurrentStatusFetches()).toBe(1);
+      expect(s.clock.pendingCount).toBe(0);
+    },
+  );
+
+  it("serializes an immediate recheck behind an in-flight status fetch instead of overlapping", async () => {
+    const s = createSandbox();
+    s.holdNextStatus();
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    s.popup.closed = true;
+    s.clock.advance(CLOSE_POLL_MS);
+    expect(s.statusFetchCount()).toBe(1);
+    expect(s.heldStatusCount()).toBe(1);
+
+    s.clock.advance(STATUS_POLL_MS);
+    await flush();
+    expect(s.statusFetchCount()).toBe(1); // poll skipped while in flight
+
+    s.dispatchFocus();
+    await flush();
+    expect(s.statusFetchCount()).toBe(1); // immediate recheck queued, not overlapping
+    expect(s.maxConcurrentStatusFetches()).toBe(1);
+
+    s.setStatus("not_connected");
+    s.releaseHeldStatus({ kind: "status", httpStatus: 200, body: { status: "not_connected" } });
+    await flush();
+    expect(s.statusFetchCount()).toBe(2); // queued recheck ran after the in-flight one
+    expect(s.maxConcurrentStatusFetches()).toBe(1);
+    expect(s.cancelFetches()).toHaveLength(0);
+    expect((await resolvedValue(p)).settled).toBe(false);
+
+    s.clock.advance(SETTLE_MS);
+    await flush();
+    const state = await resolvedValue(p);
+    expect(state.settled).toBe(true);
+    expect(state.value).toEqual({ outcome: "cancelled", provider: "asana", attempt: tag });
+    expect(s.maxConcurrentStatusFetches()).toBe(1);
+  });
+
+  it("does not cancel from a pre-settle status response that lands after the settle timer", async () => {
+    const s = createSandbox();
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    await closeDetected(s);
+    s.holdNextStatus();
+    s.dispatchFocus();
+    await flush();
+    expect(s.heldStatusCount()).toBe(1);
+
+    s.clock.advance(SETTLE_MS);
+    await flush();
+    expect(s.statusFetchCount()).toBe(2);
+    expect(s.maxConcurrentStatusFetches()).toBe(1);
+
+    // The focus recheck started before the settle check and now answers after
+    // it: the stale answer must not cancel; the queued settle check runs and
+    // resolves the fresh connected state.
+    s.setStatus("connected");
+    s.releaseHeldStatus({ kind: "status", httpStatus: 200, body: { status: "not_connected" } });
+    await flush();
+    const state = await resolvedValue(p);
+    expect(state.settled).toBe(true);
+    expect(state.value).toEqual({ outcome: "connected", provider: "asana", attempt: tag });
+    expect(s.cancelFetches()).toHaveLength(1);
+    expect(s.maxConcurrentStatusFetches()).toBe(1);
+  });
+
+  it("does not cancel from a status response started in an earlier focus-settle cycle", async () => {
+    const s = createSandbox();
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    await closeDetected(s);
+    s.dispatchFocus();
+    await flush();
+    s.holdNextStatus();
+    s.clock.advance(SETTLE_MS); // first settle check in flight
+    await flush();
+    expect(s.heldStatusCount()).toBe(1);
+
+    // A second blur/focus cycle opens a fresh settle window while the older
+    // check is still unresolved; the stale not_connected must not cancel.
+    s.dispatchBlur();
+    s.dispatchFocus();
+    await flush();
+    s.clock.advance(SETTLE_MS);
+    await flush();
+    expect(s.statusFetchCount()).toBe(3);
+
+    s.setStatus("connected");
+    s.releaseHeldStatus({ kind: "status", httpStatus: 200, body: { status: "not_connected" } });
+    await flush();
+    const state = await resolvedValue(p);
+    expect(state.settled).toBe(true);
+    expect(state.value).toEqual({ outcome: "connected", provider: "asana", attempt: tag });
+    expect(s.cancelFetches()).toHaveLength(1); // connected acknowledgement only
+    expect(s.maxConcurrentStatusFetches()).toBe(1);
+  });
+
+  it.each([
+    { exit: "a verified completion", outcome: "connected" },
+    { exit: "the attempt deadline", outcome: "timeout" },
+  ] as const)("aborts an in-flight status request on $exit", async ({ exit, outcome }) => {
+    const s = createSandbox();
+    s.holdNextStatus();
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+    await closeDetected(s);
+    const status = s.statusFetches()[0]!;
+
+    if (outcome === "connected") {
+      s.dispatchMessage({ source: s.popup, origin: AUTH_ORIGIN, data: message({ attempt: tag }) });
+    } else {
+      s.clock.advance(CONSENT_ATTEMPT_TTL_SECONDS * 1000 - CLOSE_POLL_MS);
+    }
+
+    const state = await resolvedValue(p);
+    expect(state.settled).toBe(true);
+    expect(state.value).toEqual({ outcome, provider: "asana", attempt: tag });
+    expect(status.signal?.aborted, exit).toBe(true);
+
+    s.releaseHeldStatus({ kind: "status", body: { status: "not_connected" } });
+    await flush();
+    expect(s.cancelFetches()).toHaveLength(0);
+  });
+
+  it("ignores a late status response after a verified completion message settled the call", async () => {
+    const s = createSandbox();
+    s.holdNextStatus();
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    s.popup.closed = true;
+    s.clock.advance(CLOSE_POLL_MS);
+    expect(s.heldStatusCount()).toBe(1);
+
+    // The non-COOP path still settles immediately on a verified message.
+    s.dispatchMessage({ source: s.popup, origin: AUTH_ORIGIN, data: message({ attempt: tag }) });
+    let state = await resolvedValue(p);
+    expect(state.settled).toBe(true);
+    expect(state.value).toEqual({ outcome: "connected", provider: "asana", attempt: tag });
+
+    s.releaseHeldStatus({ kind: "status", httpStatus: 200, body: { status: "connected" } });
+    await flush();
+    state = await resolvedValue(p);
+    expect(state.value).toEqual({ outcome: "connected", provider: "asana", attempt: tag });
+    expect(s.statusFetchCount()).toBe(1);
+    expect(s.cancelFetches()).toHaveLength(0);
+    expect(s.clock.pendingCount).toBe(0);
+    for (const type of ["message", "blur", "focus", "visibilitychange"]) {
+      expect(s.listenerCount(type)).toBe(0);
+    }
+  });
+
+  it("runs without a document global and still cancels after the focus settle check", async () => {
+    const s = createSandbox({ withDocument: false });
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    await closeDetected(s);
+    s.dispatchFocus();
+    await flush();
+    s.clock.advance(SETTLE_MS);
+    await flush();
+    const state = await resolvedValue(p);
+    expect(state.settled).toBe(true);
+    expect(state.value).toEqual({ outcome: "cancelled", provider: "asana", attempt: tag });
+    expect(s.listenerCount("visibilitychange")).toBe(0);
+    expect(s.listenerCount("message")).toBe(0);
+    expect(s.listenerCount("blur")).toBe(0);
+    expect(s.listenerCount("focus")).toBe(0);
+    expect(s.clock.pendingCount).toBe(0);
   });
 });
 
@@ -511,7 +1214,7 @@ describe("the connect helper script — timeout", () => {
 
     s.clock.advance(CONSENT_ATTEMPT_TTL_SECONDS * 1000 - 1);
     let state = await resolvedValue(p);
-    expect(state.settled).toBe(false); // a minute early is still waiting
+    expect(state.settled).toBe(false); // one millisecond early is still waiting
 
     s.clock.advance(1);
     state = await resolvedValue(p);
@@ -520,6 +1223,9 @@ describe("the connect helper script — timeout", () => {
     // The attempt expires server-side regardless — no cancel POST.
     expect(s.fetches).toHaveLength(0);
     expect(s.messageListenerCount()).toBe(0);
+    for (const type of ["blur", "focus", "visibilitychange"]) {
+      expect(s.listenerCount(type)).toBe(0);
+    }
     expect(s.clock.pendingCount).toBe(0);
 
     // A completion after the timeout is nobody's outcome: no second resolve,
@@ -529,41 +1235,63 @@ describe("the connect helper script — timeout", () => {
   });
 });
 
-describe("the connect helper script — listener lifetime (the four-exit rule)", () => {
-  it("repeated open/close cycles accumulate no listeners and no timers", async () => {
-    const s = createSandbox();
-    let totalAdded = 0;
-    let totalRemoved = 0;
-    for (let cycle = 0; cycle < 5; cycle++) {
-      const before = s.messageListenerCount();
-      const addedBefore = s.addedTypes.filter((t) => t === "message").length;
-      const removedBefore = s.removedTypes.filter((t) => t === "message").length;
+describe("the connect helper script: listener lifetime (every exit path)", () => {
+  it("releases message, blur, focus, and visibilitychange listeners and every timer across every exit", async () => {
+    const exits = ["postMessage", "coop-connected", "cancelled", "timeout", "blocked"] as const;
+    for (const exit of exits) {
+      const s = createSandbox({ blockPopup: exit === "blocked" });
       const p = s.connect("asana");
-      expect(s.messageListenerCount()).toBe(before + 1); // acquired
-      // Each exit in turn across the cycles: close, message, timeout.
-      if (cycle % 3 === 0) {
-        s.popup.closed = true;
-        s.clock.advance(250);
-      } else if (cycle % 3 === 1) {
-        const tag = new URL(s.opens[cycle]!.url).searchParams.get("attempt")!;
-        s.dispatchMessage({
-          source: s.popup,
-          origin: AUTH_ORIGIN,
-          data: message({ attempt: tag }),
-        });
+
+      if (exit === "blocked") {
+        const state = await resolvedValue(p);
+        expect(state.settled).toBe(true);
+        expect(state.value).toEqual({ outcome: "blocked", provider: "asana" });
       } else {
-        s.clock.advance(CONSENT_ATTEMPT_TTL_SECONDS * 1000);
+        expect(s.messageListenerCount()).toBe(1);
+        expect(s.listenerCount("blur")).toBe(1);
+        expect(s.listenerCount("focus")).toBe(1);
+        expect(s.listenerCount("visibilitychange")).toBe(1);
+        const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+
+        if (exit === "postMessage") {
+          s.dispatchMessage({
+            source: s.popup,
+            origin: AUTH_ORIGIN,
+            data: message({ attempt: tag }),
+          });
+        } else if (exit === "coop-connected") {
+          s.setStatus("connected");
+          await closeDetected(s);
+        } else if (exit === "cancelled") {
+          s.dispatchBlur();
+          await closeDetected(s);
+          s.dispatchFocus();
+          await flush();
+          s.clock.advance(SETTLE_MS);
+          await flush();
+        } else {
+          s.clock.advance(CONSENT_ATTEMPT_TTL_SECONDS * 1000);
+          await flush();
+        }
+
+        const state = await resolvedValue(p);
+        expect(state.settled).toBe(true);
+        expect(state.rejected).toBe(false);
+        expect((state.value as { outcome: string }).outcome).toBe(
+          exit === "cancelled" ? "cancelled" : exit === "timeout" ? "timeout" : "connected",
+        );
       }
-      const { settled } = await resolvedValue(p);
-      expect(settled).toBe(true);
-      expect(s.messageListenerCount()).toBe(before); // released
-      totalAdded += s.addedTypes.filter((t) => t === "message").length - addedBefore;
-      totalRemoved += s.removedTypes.filter((t) => t === "message").length - removedBefore;
-      expect(s.clock.pendingCount).toBe(0); // poll + deadline both gone
+
+      for (const type of ["message", "blur", "focus", "visibilitychange"]) {
+        expect(s.listenerCount(type), `${exit} released ${type}`).toBe(0);
+        const added = s.addedTypes.filter((t) => t === type).length;
+        const removed = s.removedTypes.filter((t) => t === type).length;
+        const expected = exit === "blocked" ? 0 : 1;
+        expect(added, `${exit} acquired ${type}`).toBe(expected);
+        expect(removed, `${exit} removed ${type}`).toBe(expected);
+      }
+      expect(s.clock.pendingCount, `${exit} released timers`).toBe(0);
     }
-    // The acquire/release ledger balances exactly — nothing accumulated.
-    expect(totalAdded).toBe(5);
-    expect(totalRemoved).toBe(5);
   });
 });
 
@@ -608,31 +1336,192 @@ describe("the connect helper script — no replay, no automatic behavior", () =>
 });
 
 describe("the connect helper script — concurrent calls", () => {
-  it("each call gets its own attempt tag, its own popup, and its own outcome", async () => {
+  it("each call gets its own attempt tag, its own popup, its own status checks, and its own outcome", async () => {
     const s = createSandbox();
     const p1 = s.connect("asana");
     const p2 = s.connect("asana");
     expect(s.opens).toHaveLength(2);
+    expect(s.popups).toHaveLength(2);
     const tag1 = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
     const tag2 = new URL(s.opens[1]!.url).searchParams.get("attempt")!;
     expect(tag1).not.toBe(tag2);
 
     // Call 2's popup completes; call 1 keeps waiting on its own popup.
-    s.dispatchMessage({ source: s.popup, origin: AUTH_ORIGIN, data: message({ attempt: tag2 }) });
+    s.dispatchMessage({
+      source: s.popups[1]!,
+      origin: AUTH_ORIGIN,
+      data: message({ attempt: tag2 }),
+    });
     const second = await resolvedValue(p2);
     expect(second.settled).toBe(true);
     expect((second.value as { attempt: string }).attempt).toBe(tag2);
     const firstEarly = await resolvedValue(p1);
     expect(firstEarly.settled).toBe(false);
 
-    // Call 1's popup closes; its acknowledgement carries ITS tag only.
-    s.popup.closed = true;
-    s.clock.advance(250);
+    // Call 1's popup closes and focus settles; only call 1 polls and acknowledges,
+    // and its acknowledgement carries ITS tag only.
+    s.dispatchBlur();
+    await closeDetected(s, s.popups[0]!);
+    expect(s.statusFetchCount()).toBe(1);
+    s.dispatchFocus();
+    await flush();
+    s.clock.advance(SETTLE_MS);
+    await flush();
     const first = await resolvedValue(p1);
     expect(first.settled).toBe(true);
     expect(first.value).toEqual({ outcome: "cancelled", provider: "asana", attempt: tag1 });
-    expect(s.fetches).toHaveLength(1);
-    expect((s.fetches[0]!.body as { attempt: string }).attempt).toBe(tag1);
+    expect(s.statusFetchCount()).toBe(3);
+    const cancels = s.cancelFetches();
+    expect(cancels).toHaveLength(1);
+    expect((cancels[0]!.body as { attempt: string }).attempt).toBe(tag1);
+  });
+
+  it("closing one COOP-severed popup does not cancel another pending connect call", async () => {
+    const s = createSandbox();
+    const first = s.connect("asana");
+    const second = s.connect("asana");
+    const firstTag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+    const secondTag = new URL(s.opens[1]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    // COOP makes both WindowProxies report closed while both popups are still
+    // physically open. Closing one and returning to the opener must not cancel
+    // the other call, whose own attempt is still pending.
+    await closeDetected(s, s.popups[0]!);
+    await closeDetected(s, s.popups[1]!);
+    s.dispatchFocus();
+    await flush();
+    s.clock.advance(SETTLE_MS);
+    await flush();
+
+    expect((await resolvedValue(first)).value).toEqual({
+      outcome: "cancelled",
+      provider: "asana",
+      attempt: firstTag,
+    });
+    expect((await resolvedValue(second)).settled).toBe(false);
+    expect(s.cancelFetches().map((fetch) => fetch.body)).toEqual([
+      { provider: "asana", attempt: firstTag },
+    ]);
+
+    s.setStatus("connected");
+    s.clock.advance(STATUS_POLL_MS);
+    await flush();
+    expect((await resolvedValue(second)).value).toEqual({
+      outcome: "connected",
+      provider: "asana",
+      attempt: secondTag,
+    });
+    for (const type of ["message", "blur", "focus", "visibilitychange"]) {
+      expect(s.listenerCount(type)).toBe(0);
+    }
+    expect(s.clock.pendingCount).toBe(0);
+  });
+
+  it("a later focus generation lets the remaining sibling settle its own cancellation", async () => {
+    const s = createSandbox();
+    const first = s.connect("asana");
+    const second = s.connect("asana");
+    const firstTag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+    const secondTag = new URL(s.opens[1]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    await closeDetected(s, s.popups[0]!);
+    await closeDetected(s, s.popups[1]!);
+    s.dispatchFocus();
+    await flush();
+    s.clock.advance(SETTLE_MS);
+    await flush();
+
+    expect((await resolvedValue(first)).value).toMatchObject({
+      outcome: "cancelled",
+      attempt: firstTag,
+    });
+    expect((await resolvedValue(second)).settled).toBe(false);
+    expect(s.cancelFetches()).toHaveLength(1);
+
+    // Switching away from and back to the opener is a new focus generation.
+    // The first call has released its listeners, so the remaining call can now
+    // claim cancellation instead of waiting for its deadline.
+    s.dispatchBlur();
+    s.dispatchFocus();
+    await flush();
+    s.clock.advance(SETTLE_MS);
+    await flush();
+
+    expect((await resolvedValue(second)).value).toEqual({
+      outcome: "cancelled",
+      provider: "asana",
+      attempt: secondTag,
+    });
+    expect(s.cancelFetches().map((fetch) => fetch.body)).toEqual([
+      { provider: "asana", attempt: firstTag },
+      { provider: "asana", attempt: secondTag },
+    ]);
+    for (const type of ["message", "blur", "focus", "visibilitychange"]) {
+      expect(s.listenerCount(type)).toBe(0);
+    }
+    expect(s.clock.pendingCount).toBe(0);
+  });
+
+  it("settles one eligible popup promptly and the claimed-generation sibling at the timeout after a shared focus return", async () => {
+    const s = createSandbox();
+    const first = s.connect("asana");
+    const second = s.connect("asana");
+    const firstTag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+    const secondTag = new URL(s.opens[1]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    // Both flags represent real user closes, but one focus return can claim at
+    // most one cancellation: the still-open COOP case above is indistinguishable
+    // from this one at the opener, so the second call must not cancel promptly.
+    await closeDetected(s, s.popups[0]!);
+    await closeDetected(s, s.popups[1]!);
+    s.dispatchFocus();
+    await flush();
+    s.clock.advance(SETTLE_MS);
+    await flush();
+
+    const firstState = await resolvedValue(first);
+    expect(firstState.settled).toBe(true);
+    expect(firstState.value).toEqual({
+      outcome: "cancelled",
+      provider: "asana",
+      attempt: firstTag,
+    });
+    const secondEarly = await resolvedValue(second);
+    expect(secondEarly.settled).toBe(false);
+    expect(s.cancelFetches().map((fetch) => fetch.body)).toEqual([
+      { provider: "asana", attempt: firstTag },
+    ]);
+    // Only the first call has released its listeners and timers.
+    for (const type of ["message", "blur", "focus", "visibilitychange"]) {
+      expect(s.listenerCount(type)).toBe(1);
+    }
+    expect(s.clock.pendingCount).toBe(2);
+
+    // The sibling remains eligible but its focus generation was already claimed,
+    // so it settles as cancelled with its own acknowledgement at the attempt
+    // timeout instead of risking a premature destructive cancel of a COOP peer.
+    s.clock.advance(CONSENT_ATTEMPT_TTL_SECONDS * 1000 - (2 * CLOSE_POLL_MS + SETTLE_MS));
+    await flush();
+
+    const secondState = await resolvedValue(second);
+    expect(secondState.settled).toBe(true);
+    expect(secondState.rejected).toBe(false);
+    expect(secondState.value).toEqual({
+      outcome: "cancelled",
+      provider: "asana",
+      attempt: secondTag,
+    });
+    expect(s.cancelFetches().map((fetch) => fetch.body)).toEqual([
+      { provider: "asana", attempt: firstTag },
+      { provider: "asana", attempt: secondTag },
+    ]);
+    for (const type of ["message", "blur", "focus", "visibilitychange"]) {
+      expect(s.listenerCount(type)).toBe(0);
+    }
+    expect(s.clock.pendingCount).toBe(0);
   });
 });
 
@@ -689,8 +1578,9 @@ describe("helper injection is gated by the manifest's shim.connect grant (advers
     expect(res.body).toContain(AUTH_ORIGIN);
     // No foreign origin is ever baked.
     expect(res.body).not.toContain(VENDOR_ORIGIN);
-    // The cancel route the helper acknowledges to.
+    // The cancel route the helper acknowledges to and the status route it polls.
     expect(res.body).toContain(ROUTE_CONSENT_CANCEL);
+    expect(res.body).toContain(ROUTE_CONSENT_STATUS);
     // Injected bytes ≠ blob etag.
     expect(res.etag).toBeUndefined();
   });

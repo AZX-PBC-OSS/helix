@@ -47,16 +47,22 @@ container's post-create pre-caches it).
 | Denial (distinct outcome; keyboard-completable popup, managed focus)       | 25, 51 | `journeys.spec.ts`                             |
 | Cancellation (popup closed mid-journey → cancel ack)                       | 25, 29 | `journeys.spec.ts`                             |
 | Timeout (already-expired attempt, arranged via the row's expiry)           | 25     | `failures.spec.ts`                             |
-| Lost completion signaling (message dropped after the save)                 | 29     | `failures.spec.ts`                             |
+| Lost completion signaling (message dropped after save → status recovery)   | 29     | `failures.spec.ts`                             |
 | Forged success from the app's own window / the vendor's page               | 28     | `failures.spec.ts`                             |
+| COOP-hop consent success (severed opener, status-polling recovery)         | COOP   | `coopHop.spec.ts`                              |
+| COOP-hop manual close (focus-aware cancel acknowledgment)                  | COOP   | `coopHop.spec.ts`                              |
+| COOP-hop denial (severed vendor denial collapses to `cancelled`)           | COOP   | `coopHop.spec.ts`                              |
+| Cross-user status isolation (separate contexts, distinct principals)       | COOP   | `crossUser.spec.ts`                            |
 | No automatic replay + the app's explicit retry after success               | 31, 53 | `journeys.spec.ts` (network-level observation) |
 | Disconnection through the real My Connections page → `connection_required` | 43     | `my-connections.spec.ts`                       |
 
-Determinism: every wait is Playwright's polling (`expect.poll`), the fixture
-vendor's modes are per-instance knobs, and the timeout leg backdates the
-attempt's `expiresAt` through the row itself (arrange state) rather than
-waiting the five-minute wall clock — the five-minute **value** is asserted in
-the shared contract's own suite (`packages/shared/src/consent.test.ts`,
+Determinism: waits are bounded condition polls, explicit popup interactions,
+or event barriers (Playwright's `expect.poll` and the lane's own bounded
+helpers), never arbitrary wall-clock sleeps. The fixture vendor's modes are
+per-instance knobs, and the timeout leg backdates the attempt's `expiresAt`
+through the row itself (arrange state) rather than waiting the five-minute wall
+clock. The five-minute **value** is asserted in the shared contract's own
+suite (`packages/shared/src/consent.test.ts`,
 `CONSENT_ATTEMPT_TTL_SECONDS === 300`).
 
 ## What is arrange and what is act
@@ -64,10 +70,12 @@ the shared contract's own suite (`packages/shared/src/consent.test.ts`,
 Arranged (setup, through real surfaces): the app, its live version, the
 provider row (credentials sealed by the portal's own create path), the manifest
 binding + approval, the app page in Blob (the edge really serves it and really
-injects the helper under `shim.connect`), and the app user's session row. The
-browser's token for the My Connections leg comes from a real OIDC login through
-the dev IdP; the edge session's `oid` is the fixture user's `oid`, so both
-planes agree on the principal without any row being supplied.
+injects the helper under `shim.connect`), and the app user's session row (the
+cross-user journey adds a second dev-IdP fixture principal's session row for
+its separate browser context). The browser's token for the My Connections leg
+comes from a real OIDC login through the dev IdP; the edge session's `oid` is
+the fixture user's `oid`, so both planes agree on the principal without any row
+being supplied.
 
 Act (never arranged): every step of the consent journey, the delegated calls,
 the disconnection.

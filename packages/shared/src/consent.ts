@@ -219,13 +219,14 @@ export type ConnectionStatusResponse = z.infer<typeof ConnectionStatusResponseSc
 
 /**
  * The app-facing body of `POST /_api/connections/attempt/cancel` —
- * the helper's cancellation acknowledgement after it observes the popup closed
- * without a completion message. The caller is the app's own page (the session
- * cookie authorizes it; the route re-checks origin), and it knows only what it
- * chose itself: the provider ref and the attempt correlation tag it put on the
- * start URL. The edge maps the tag to the attempt's OAuth `state`
- * (CancelRequestSchema above) — the one lookup key the control plane's cancel
- * arbitrates over. Strict, same fail-closed discipline as every boundary here.
+ * the helper's acknowledgement after its popup-close recovery either proves a
+ * live connection or accepts a settled not-connected close. The caller is the
+ * app's own page (the session cookie authorizes it; the route re-checks
+ * origin), and it knows only what it chose itself: the provider ref and the
+ * attempt correlation tag it put on the start URL. The edge maps the tag to
+ * the attempt's OAuth `state` (CancelRequestSchema above), the one lookup key
+ * the control plane's cancel arbitrates over. Strict, same fail-closed
+ * discipline as every boundary here.
  */
 export const AttemptCancelRequestSchema = z.strictObject({
   provider: ProviderRefSchema,

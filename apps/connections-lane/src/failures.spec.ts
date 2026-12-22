@@ -66,7 +66,7 @@ test("timeout — completion at/after expiry cannot establish a connection, and 
   expect(net.requested("/_api/fetch/")).toHaveLength(0);
 });
 
-test("lost completion signaling — the completion response lost in flight: no fabricated success, and the saved connection serves the next call", async ({
+test("lost completion signaling: the completion response lost in flight, server-verified connected recovery, and the saved connection serves the next call", async ({
   page,
   fx,
   world,
@@ -109,14 +109,19 @@ test("lost completion signaling — the completion response lost in flight: no f
   await expect(popup.getByRole("heading", { name: "Connected" })).toBeVisible();
   expect(await page.getByTestId("results").textContent()).not.toContain("RESULT:");
 
-  // The user closes the un-closing popup: the helper's wait ends (well inside
-  // its five-minute bound) with `cancelled` — never a fabricated success.
+  // The user closes the un-closing popup: the helper sees the closure without
+  // a completion message, checks the session-gated status route, and recovers
+  // to `connected` from the server's saved live row, never a fabricated success.
   await popup.close();
   const line = await waitForResult(page, "RESULT:");
-  expect(resultOf(line).outcome).toBe("cancelled");
+  const result = resultOf(line);
+  expect(result).toMatchObject({ outcome: "connected", provider: fx.ref });
+  expect(result.attempt).toMatch(/^[0-9a-f]{32}$/);
+  expect(net.requested("/_api/connections/").some((r) => r.includes(`/${fx.ref}/status`))).toBe(
+    true,
+  );
 
-  // And the saved connection WORKS: the next explicit call rides it (the
-  // saved-connection property the cancellation leg must not destroy).
+  // And the saved connection WORKS: the next explicit call rides it.
   await page.getByTestId("call").click();
   const call = await waitForResult(page, "CALL:");
   expect(call.startsWith("CALL:200:")).toBe(true);

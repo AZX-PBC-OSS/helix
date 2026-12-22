@@ -7,7 +7,11 @@ import {
   PROVIDER_REF_MAX,
   PROVIDER_REF_PATTERN,
 } from "@azx-pbc/shared";
-import { ROUTE_CONSENT_CANCEL, ROUTE_CONSENT_START } from "@azx-pbc/shared/telemetry";
+import {
+  ROUTE_CONSENT_CANCEL,
+  ROUTE_CONSENT_START,
+  ROUTE_CONSENT_STATUS,
+} from "@azx-pbc/shared/telemetry";
 import { jsonInline } from "./shim.js";
 
 /**
@@ -39,23 +43,48 @@ import { jsonInline } from "./shim.js";
  *    auth host for completion pages), the producer is Helix's message contract,
  *    and the attempt tag matches when the message carries one. Anything else —
  *    a sibling window, the vendor's page, any other origin — is discarded.
- * 3. Watch the popup for a close without a verified message: acknowledge the
- *    cancellation to `POST /_api/connections/attempt/cancel` (session-gated,
+ * 3. Watch the popup and the opener. An identity provider hop can send
+ *    `Cross-Origin-Opener-Policy: same-origin`, which severs `window.opener`
+ *    and flips `popup.closed` true while the popup is still open, so a closed
+ *    popup alone never cancels the attempt. The helper tracks opener focus
+ *    (`blur`/`focus`) and visibility and, starting when the opener loses focus
+ *    or the popup reports closed, queries the session-gated
+ *    `GET /_api/connections/:ref/status` route (same-origin, no-store) about
+ *    every 1.5 s within the five-minute attempt TTL, rechecking immediately
+ *    when focus returns or the document becomes visible. `connected` proves a
+ *    server-saved connection, so it acknowledges this call's own attempt
+ *    (best-effort, fire-once) and resolves `connected`. Only after the opener
+ *    lost and regained focus, the popup reports closed, and a short settle
+ *    check still reports `not_connected` does it acknowledge the cancellation
+ *    to `POST /_api/connections/attempt/cancel` (session-gated,
  *    own-attempts-only — the platform marks the attempt cancelled so a late
  *    vendor completion cannot claim it; a connection saved before the close is
- *    a connection row, out of cancel's reach) and resolve
- *    `cancelled`. The acknowledgement is fire-once, best-effort, never
- *    retried — the attempt's five-minute expiry bounds it regardless.
- * 4. Give up after five minutes with the popup open (`timeout` — the attempt
- *    is expired server-side regardless).
+ *    a connection row, out of cancel's reach) and resolve `cancelled`. Opener
+ *    focus is shared by every pending call, so under a COOP-severed close at
+ *    most one settled cancellation is attributed per blur/focus cycle; sibling
+ *    calls stay pending and recover, complete, or time out independently. A
+ *    later blur/focus cycle can attribute one additional cancellation. Without
+ *    one, a sibling still close/focus/settle-eligible after another call
+ *    claimed the focus generation waits for the five-minute deadline and then
+ *    settles `cancelled` with its own acknowledgement. On a severed path a
+ *    vendor denial or error has no message channel and so collapses to
+ *    `cancelled`. When focus state is uncertain the helper never cancels
+ *    prematurely; it waits for status recovery or the deadline.
+ * 4. Give up after five minutes (`timeout`; the attempt is expired
+ *    server-side regardless; an already eligible claimed-generation sibling
+ *    settles `cancelled` at that bound).
  *
- * Listeners and timers are released on every exit (message, close, timeout,
- * blocked) — repeated open/close cycles accumulate nothing.
+ * Listeners and timers are released and any in-flight status request is aborted
+ * on every exit (message, close recovery, timeout, blocked), repeated
+ * open/close cycles accumulate nothing.
  */
 
-/** How often the helper polls the popup's `closed` flag. The cancelled exit's
- * detection latency, not a correctness bound (the platform holds the state). */
+/** How often the helper polls the popup's `closed` flag. */
 const POLL_CLOSE_MS = 250;
+/** How often the COOP fallback polls the connection-status route. */
+const STATUS_POLL_MS = 1500;
+/** Grace period after focus returns before treating `not_connected` as a cancel. */
+const SETTLE_MS = 300;
 
 export function buildConnectScript(opts: { platformOrigins: readonly string[] }): string {
   // Baked per app: the origins a message may arrive from are this app's own
@@ -67,6 +96,7 @@ export function buildConnectScript(opts: { platformOrigins: readonly string[] })
   window.__helixConnect = true;
   var START_TEMPLATE = ${jsonInline(ROUTE_CONSENT_START)};
   var CANCEL_PATH = ${jsonInline(ROUTE_CONSENT_CANCEL)};
+  var STATUS_TEMPLATE = ${jsonInline(ROUTE_CONSENT_STATUS)};
   var MESSAGE_SOURCE = ${jsonInline(HELIX_CONNECT_MESSAGE_SOURCE)};
   var MESSAGE_VERSION = ${jsonInline(CONNECT_MESSAGE_VERSION)};
   var OUTCOMES = ${jsonInline([...CONSENT_MESSAGE_OUTCOMES])};
@@ -74,9 +104,19 @@ export function buildConnectScript(opts: { platformOrigins: readonly string[] })
   var PLATFORM_ORIGINS = ${jsonInline([...opts.platformOrigins])};
   var TIMEOUT_MS = ${jsonInline(CONSENT_ATTEMPT_TTL_SECONDS * 1000)};
   var POLL_MS = ${jsonInline(POLL_CLOSE_MS)};
+  var STATUS_POLL_MS = ${jsonInline(STATUS_POLL_MS)};
+  var SETTLE_MS = ${jsonInline(SETTLE_MS)};
   var REF_TEST = ${jsonInline(PROVIDER_REF_PATTERN.source)};
   var REF_MAX = ${jsonInline(PROVIDER_REF_MAX)};
   var POPUP_FEATURES = ${jsonInline("popup=yes,width=520,height=680,resizable=yes,scrollbars=yes")};
+
+  // Opener focus is shared by every pending call, while COOP makes a closed
+  // popup indistinguishable from an open one. One focus return can therefore
+  // account for at most one prompt cancellation; other pending calls stay
+  // unsettled and recover, complete, or time out. A sibling already eligible
+  // for cancellation when the generation was claimed settles at the deadline.
+  var openerBlurGeneration = 0;
+  var claimedCancelGeneration = -1;
 
   function inList(list, value) {
     for (var i = 0; i < list.length; i++) if (list[i] === value) return true;
@@ -142,14 +182,53 @@ export function buildConnectScript(opts: { platformOrigins: readonly string[] })
         }
 
         var settled = false;
-        var pollTimer = null;
+        var closePollTimer = null;
+        var statusPollTimer = null;
+        var settleTimer = null;
         var deadlineTimer = null;
+        var popupClosed = false;
+        var focusLost = false;
+        var focusRegained = false;
+        var settleReady = false;
+        var settleNotConnected = false;
+        var settleEpoch = 0;
+        var statusInFlight = false;
+        var statusQueued = false;
+        var statusAbort = null;
+        var doc = null;
+        try {
+          if (typeof document !== "undefined" && document) doc = document;
+        } catch (e) {
+          // A minimal environment without a document skips visibility tracking.
+        }
+        var statusUrl =
+          window.location.origin +
+          STATUS_TEMPLATE.replace(":ref", encodeURIComponent(providerRef));
 
         function release() {
-          if (window.removeEventListener) window.removeEventListener("message", onMessage);
-          if (pollTimer !== null) {
-            clearInterval(pollTimer);
-            pollTimer = null;
+          if (window.removeEventListener) {
+            window.removeEventListener("message", onMessage);
+            window.removeEventListener("blur", onBlur);
+            window.removeEventListener("focus", onFocus);
+          }
+          if (doc && doc.removeEventListener) {
+            doc.removeEventListener("visibilitychange", onVisibility);
+          }
+          if (statusAbort !== null) {
+            statusAbort.abort();
+            statusAbort = null;
+          }
+          if (closePollTimer !== null) {
+            clearInterval(closePollTimer);
+            closePollTimer = null;
+          }
+          if (statusPollTimer !== null) {
+            clearInterval(statusPollTimer);
+            statusPollTimer = null;
+          }
+          if (settleTimer !== null) {
+            clearTimeout(settleTimer);
+            settleTimer = null;
           }
           if (deadlineTimer !== null) {
             clearTimeout(deadlineTimer);
@@ -162,6 +241,195 @@ export function buildConnectScript(opts: { platformOrigins: readonly string[] })
           settled = true;
           release();
           resolve(result);
+        }
+
+        function statusPoll() {
+          if (settled) return;
+          requestStatus(false);
+        }
+
+        function ensureStatusPolling() {
+          if (settled || statusPollTimer !== null) return;
+          statusPollTimer = setInterval(statusPoll, STATUS_POLL_MS);
+        }
+
+        function requestStatus(immediate) {
+          if (settled) return;
+          if (statusInFlight) {
+            if (immediate) statusQueued = true;
+            return;
+          }
+          if (immediate && statusPollTimer !== null) {
+            // Re-anchor the periodic cadence to the immediate check.
+            clearInterval(statusPollTimer);
+            statusPollTimer = setInterval(statusPoll, STATUS_POLL_MS);
+          }
+          statusInFlight = true;
+          var controller =
+            typeof AbortController !== "undefined" ? new AbortController() : null;
+          statusAbort = controller;
+          // Only an answer requested in the current settle cycle may cancel.
+          var cancelEligible = settleReady;
+          var cancelEpoch = settleEpoch;
+          var completed = false;
+          function done() {
+            if (completed) return;
+            completed = true;
+            if (statusAbort === controller) statusAbort = null;
+            statusInFlight = false;
+            if (settled) return;
+            if (statusQueued) {
+              statusQueued = false;
+              requestStatus(true);
+            }
+          }
+
+          function handleBody(body) {
+            if (settled) return;
+            if (body === null || typeof body !== "object" || Array.isArray(body)) return;
+            var status = body.status;
+            if (status === "connected") {
+              // A server-saved connection is the only proof of success: this
+              // call's own pending attempt is retired best-effort.
+              acknowledgeCancel(providerRef, attempt);
+              finish(resultOf("connected", providerRef, attempt));
+              return;
+            }
+            if (status === "not_connected") {
+              if (
+                cancelEligible &&
+                cancelEpoch === settleEpoch &&
+                popupClosed &&
+                focusLost &&
+                focusRegained &&
+                settleReady
+              ) {
+                settleNotConnected = true;
+                if (claimedCancelGeneration !== openerBlurGeneration) {
+                  claimedCancelGeneration = openerBlurGeneration;
+                  acknowledgeCancel(providerRef, attempt);
+                  finish(resultOf("cancelled", providerRef, attempt));
+                }
+              }
+            }
+            // "not_available" and unknown answers are non-decisive: stay
+            // unsettled and keep polling within the attempt deadline.
+          }
+
+          try {
+            var request = window.fetch(statusUrl, {
+              method: "GET",
+              credentials: "same-origin",
+              cache: "no-store",
+              signal: controller === null ? undefined : controller.signal
+            });
+            request.then(
+              function (response) {
+                if (settled || !response || response.status !== 200) {
+                  done();
+                  return;
+                }
+                var parsed;
+                try {
+                  parsed = response.json();
+                } catch (e) {
+                  done();
+                  return;
+                }
+                try {
+                  parsed.then(
+                    function (body) {
+                      try {
+                        handleBody(body);
+                      } catch (e) {
+                        // A malformed status answer is non-decisive.
+                      }
+                      done();
+                    },
+                    function () {
+                      done();
+                    }
+                  );
+                } catch (e) {
+                  done();
+                }
+              },
+              function () {
+                done();
+              }
+            );
+          } catch (e) {
+            done();
+          }
+        }
+
+        function scheduleSettle() {
+          if (settled) return;
+          if (!popupClosed || !focusLost || !focusRegained || settleReady || settleTimer !== null) {
+            return;
+          }
+          settleTimer = setTimeout(function () {
+            settleTimer = null;
+            if (settled) return;
+            if (!popupClosed || !focusLost || !focusRegained) return;
+            settleReady = true;
+            requestStatus(true);
+          }, SETTLE_MS);
+        }
+
+        function checkClosed() {
+          if (settled) return;
+          try {
+            if (!popup.closed || popupClosed) return;
+            popupClosed = true;
+            if (closePollTimer !== null) {
+              clearInterval(closePollTimer);
+              closePollTimer = null;
+            }
+            ensureStatusPolling();
+            requestStatus(true);
+            scheduleSettle();
+          } catch (e) {
+            // Reading the closed flag cannot fail for a window we opened; stay quiet.
+          }
+        }
+
+        function onBlur() {
+          if (settled) return;
+          openerBlurGeneration += 1;
+          settleEpoch += 1;
+          focusLost = true;
+          focusRegained = false;
+          settleReady = false;
+          settleNotConnected = false;
+          if (settleTimer !== null) {
+            clearTimeout(settleTimer);
+            settleTimer = null;
+          }
+          ensureStatusPolling();
+        }
+
+        function onFocus() {
+          if (settled) return;
+          if (focusLost) {
+            settleEpoch += 1;
+            focusRegained = true;
+            settleReady = false;
+            settleNotConnected = false;
+            if (settleTimer !== null) {
+              clearTimeout(settleTimer);
+              settleTimer = null;
+            }
+            scheduleSettle();
+          }
+          requestStatus(true);
+        }
+
+        function onVisibility() {
+          if (settled) return;
+          if (doc && doc.visibilityState === "visible") {
+            requestStatus(true);
+          }
         }
 
         function onMessage(event) {
@@ -204,23 +472,30 @@ export function buildConnectScript(opts: { platformOrigins: readonly string[] })
           }
         }
 
-        if (window.addEventListener) window.addEventListener("message", onMessage);
+        if (window.addEventListener) {
+          window.addEventListener("message", onMessage);
+          window.addEventListener("blur", onBlur);
+          window.addEventListener("focus", onFocus);
+        }
+        if (doc && doc.addEventListener) {
+          doc.addEventListener("visibilitychange", onVisibility);
+        }
 
-        pollTimer = setInterval(function () {
-          if (settled) return;
-          try {
-            if (popup.closed) {
-              // Closed without a completion message: acknowledge the
-              // cancellation, then resolve it.
-              acknowledgeCancel(providerRef, attempt);
-              finish(resultOf("cancelled", providerRef, attempt));
-            }
-          } catch (e) {
-            // Reading the closed flag cannot fail for a window we opened; stay quiet.
-          }
-        }, POLL_MS);
-
+        closePollTimer = setInterval(checkClosed, POLL_MS);
         deadlineTimer = setTimeout(function () {
+          if (
+            !settled &&
+            popupClosed &&
+            focusLost &&
+            focusRegained &&
+            settleReady &&
+            settleNotConnected &&
+            claimedCancelGeneration === openerBlurGeneration
+          ) {
+            acknowledgeCancel(providerRef, attempt);
+            finish(resultOf("cancelled", providerRef, attempt));
+            return;
+          }
           finish(resultOf("timeout", providerRef, attempt));
         }, TIMEOUT_MS);
       } catch (e) {

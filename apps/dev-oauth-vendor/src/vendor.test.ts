@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as oidc from "openid-client";
 import {
   startDevOAuthVendor,
@@ -14,7 +14,14 @@ import {
   s256CodeChallenge,
   type TokenEndpointResult,
 } from "./testing.js";
-import { DEFAULT_CLIENT_ID, DEFAULT_CLIENT_SECRET, JOURNEYS, TOKEN_MODES } from "./modes.js";
+import {
+  COOP_HOP_MODES,
+  DEFAULT_CLIENT_ID,
+  DEFAULT_CLIENT_SECRET,
+  JOURNEYS,
+  TOKEN_MODES,
+  VendorModesSchema,
+} from "./modes.js";
 
 const REDIRECT_URI = "http://localhost:4919/connections/callback";
 
@@ -30,13 +37,40 @@ async function withVendor<T>(
   }
 }
 
+/** Raw authorize URL for tests that drive the COOP hop themselves. */
+function authorizeUrl(
+  vendor: RunningDevOAuthVendor,
+  opts: { verifier: string; state?: string; scope?: string },
+): string {
+  const params = new URLSearchParams({
+    client_id: DEFAULT_CLIENT_ID,
+    response_type: "code",
+    redirect_uri: REDIRECT_URI,
+    code_challenge: s256CodeChallenge(opts.verifier),
+    code_challenge_method: "S256",
+  });
+  if (opts.state !== undefined) params.set("state", opts.state);
+  if (opts.scope !== undefined) params.set("scope", opts.scope);
+  return `${vendor.issuer}/authorize?${params}`;
+}
+
+/** The continuation target the COOP-hop document exposes. */
+function continuationPathFrom(html: string): string {
+  const match = /href="(\/authorize\/continue\?hop=[^"]+)"/.exec(html);
+  if (match?.[1] === undefined) throw new Error("COOP hop document has no continuation link");
+  return match[1];
+}
+
 /** Authorize + exchange in one hop — the tokens a connected user would hold. */
-async function fullFlowTokens(vendor: RunningDevOAuthVendor): Promise<TokenEndpointResult> {
+async function fullFlowTokens(
+  vendor: RunningDevOAuthVendor,
+  scope = "tasks.read",
+): Promise<TokenEndpointResult> {
   const verifier = newCodeVerifier();
   const grant = await requestAuthorizationCode(vendor, {
     redirectUri: REDIRECT_URI,
     challenge: s256CodeChallenge(verifier),
-    scope: "tasks.read",
+    scope,
   });
   if (grant.code === undefined) throw new Error(`authorize did not approve: ${grant.error}`);
   return exchangeAuthorizationCode(vendor, grant.code, { verifier, redirectUri: REDIRECT_URI });
@@ -350,7 +384,14 @@ describe("in-process starter", () => {
     try {
       expect(vendor.port).toBeGreaterThan(0);
       expect(vendor.issuer).toBe(`http://localhost:${vendor.port}`);
-      expect(vendor.modes()).toEqual({ tokenMode: "rotating", authorizeMode: "approve" });
+      expect(vendor.modes()).toEqual({
+        tokenMode: "rotating",
+        authorizeMode: "approve",
+        coopHop: "none",
+        requireClientSecretBasic: false,
+        narrowedScopes: null,
+        omitRefreshScope: false,
+      });
 
       const verifier = newCodeVerifier();
       const grant = await requestAuthorizationCode(vendor, {
@@ -394,7 +435,13 @@ describe("in-process starter", () => {
 describe("per-instance mode isolation", () => {
   it("does not leak between two concurrently running instances", async () => {
     const rotating = await startDevOAuthVendor({ tokenMode: "rotating" });
-    const nonRotating = await startDevOAuthVendor({ tokenMode: "non-rotating" });
+    let nonRotating: RunningDevOAuthVendor;
+    try {
+      nonRotating = await startDevOAuthVendor({ tokenMode: "non-rotating" });
+    } catch (error) {
+      await rotating.close();
+      throw error;
+    }
     try {
       const [a, b] = await Promise.all([fullFlowTokens(rotating), fullFlowTokens(nonRotating)]);
       const rtA = a.body.refresh_token as string;
@@ -416,7 +463,14 @@ describe("per-instance mode isolation", () => {
       const approvedB = await requestAuthorizationCode(nonRotating, { redirectUri: REDIRECT_URI });
       expect(deniedA.error).toBe("access_denied");
       expect(approvedB.code).toBeDefined();
-      expect(nonRotating.modes()).toEqual({ tokenMode: "non-rotating", authorizeMode: "approve" });
+      expect(nonRotating.modes()).toEqual({
+        tokenMode: "non-rotating",
+        authorizeMode: "approve",
+        coopHop: "none",
+        requireClientSecretBasic: false,
+        narrowedScopes: null,
+        omitRefreshScope: false,
+      });
     } finally {
       await Promise.all([rotating.close(), nonRotating.close()]);
     }
@@ -509,9 +563,336 @@ describe("openid-client contract (the client the egress uses)", () => {
   });
 });
 
+describe("COOP: same-origin intermediate hop", () => {
+  it.each(["approve", "deny"] as const)(
+    "serves a no-store COOP document before the %s redirect",
+    async (authorizeMode) => {
+      await withVendor({ authorizeMode, coopHop: "interactive" }, async (vendor) => {
+        const verifier = newCodeVerifier();
+        const hop = await fetch(
+          authorizeUrl(vendor, { verifier, state: "hop-state", scope: "tasks.read" }),
+          { redirect: "manual" },
+        );
+        expect(hop.status).toBe(200);
+        expect(hop.headers.get("content-type")).toContain("text/html");
+        expect(hop.headers.get("cross-origin-opener-policy")).toBe("same-origin");
+        expect(hop.headers.get("cache-control")).toContain("no-store");
+
+        const continuePath = continuationPathFrom(await hop.text());
+        const next = await fetch(new URL(continuePath, vendor.issuer), { redirect: "manual" });
+        await next.body?.cancel();
+        expect(next.status).toBe(302);
+        const target = new URL(next.headers.get("location") as string);
+        expect(target.origin + target.pathname).toBe(REDIRECT_URI);
+        expect(target.searchParams.get("state")).toBe("hop-state");
+
+        if (authorizeMode === "approve") {
+          const code = target.searchParams.get("code") as string;
+          expect(code).toEqual(expect.any(String));
+          const exchanged = await exchangeAuthorizationCode(vendor, code, {
+            verifier,
+            redirectUri: REDIRECT_URI,
+          });
+          expect(exchanged.status).toBe(200);
+        } else {
+          expect(target.searchParams.get("error")).toBe("access_denied");
+          expect(target.searchParams.get("code")).toBeNull();
+        }
+
+        // The hop itself is single-use: replaying its continuation cannot mint
+        // another authorization response.
+        const replay = await fetch(new URL(continuePath, vendor.issuer), { redirect: "manual" });
+        expect(replay.status).toBe(400);
+        const replayBody = (await replay.json()) as { error: string };
+        expect(replayBody.error).toBe("invalid_request");
+      });
+    },
+  );
+
+  it("validates PKCE before serving the hop", async () => {
+    await withVendor({ coopHop: "interactive" }, async (vendor) => {
+      const params = new URLSearchParams({
+        client_id: DEFAULT_CLIENT_ID,
+        response_type: "code",
+        redirect_uri: REDIRECT_URI,
+        state: "invalid-pkce",
+      });
+      const res = await fetch(`${vendor.issuer}/authorize?${params}`, { redirect: "manual" });
+      await res.body?.cancel();
+      expect(res.status).toBe(302);
+      const target = new URL(res.headers.get("location") as string);
+      expect(target.searchParams.get("error")).toBe("invalid_request");
+      expect(target.searchParams.get("state")).toBe("invalid-pkce");
+    });
+  });
+
+  it("rejects a continuation after the pending hop expires", async () => {
+    await withVendor({ coopHop: "interactive", grantCodeTtlSeconds: 1 }, async (vendor) => {
+      const hop = await fetch(authorizeUrl(vendor, { verifier: newCodeVerifier() }), {
+        redirect: "manual",
+      });
+      const continuePath = continuationPathFrom(await hop.text());
+      const now = Date.now();
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(now + 1_000);
+        const expired = await fetch(new URL(continuePath, vendor.issuer), { redirect: "manual" });
+        expect(expired.status).toBe(400);
+        expect(await expired.json()).toMatchObject({ error: "invalid_request" });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  it("auto mode serves the COOP document with an immediate continuation", async () => {
+    await withVendor({ coopHop: "auto" }, async (vendor) => {
+      const verifier = newCodeVerifier();
+      const hop = await fetch(authorizeUrl(vendor, { verifier, state: "auto-state" }), {
+        redirect: "manual",
+      });
+      expect(hop.status).toBe(200);
+      expect(hop.headers.get("cross-origin-opener-policy")).toBe("same-origin");
+      const html = await hop.text();
+      const refresh = /content="0; url=([^"]+)"/i.exec(html)?.[1];
+      expect(refresh).toBeDefined();
+      const next = await fetch(new URL(refresh as string, vendor.issuer), { redirect: "manual" });
+      await next.body?.cancel();
+      expect(next.status).toBe(302);
+      const target = new URL(next.headers.get("location") as string);
+      expect(target.searchParams.get("state")).toBe("auto-state");
+      expect(target.searchParams.get("code")).toEqual(expect.any(String));
+    });
+  });
+});
+
+describe("strict client_secret_basic mode", () => {
+  it("accepts HTTP Basic and rejects client_secret_post with 401 invalid_client", async () => {
+    await withVendor({ requireClientSecretBasic: true }, async (vendor) => {
+      const verifier = newCodeVerifier();
+      const grant = await requestAuthorizationCode(vendor, {
+        redirectUri: REDIRECT_URI,
+        challenge: s256CodeChallenge(verifier),
+      });
+      const viaBasic = await exchangeAuthorizationCode(vendor, grant.code as string, {
+        verifier,
+        redirectUri: REDIRECT_URI,
+      });
+      expect(viaBasic.status).toBe(200);
+      expect(viaBasic.body.access_token).toEqual(expect.any(String));
+
+      const postVerifier = newCodeVerifier();
+      const postGrant = await requestAuthorizationCode(vendor, {
+        redirectUri: REDIRECT_URI,
+        challenge: s256CodeChallenge(postVerifier),
+      });
+      const post = await fetch(`${vendor.issuer}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: postGrant.code as string,
+          redirect_uri: REDIRECT_URI,
+          code_verifier: postVerifier,
+          client_id: DEFAULT_CLIENT_ID,
+          client_secret: DEFAULT_CLIENT_SECRET,
+        }).toString(),
+      });
+      expect(post.status).toBe(401);
+      const postBody = (await post.json()) as { error: string };
+      expect(postBody.error).toBe("invalid_client");
+    });
+  });
+
+  it("keeps accepting client_secret_post by default", async () => {
+    await withVendor({}, async (vendor) => {
+      const verifier = newCodeVerifier();
+      const grant = await requestAuthorizationCode(vendor, {
+        redirectUri: REDIRECT_URI,
+        challenge: s256CodeChallenge(verifier),
+      });
+      const res = await fetch(`${vendor.issuer}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: grant.code as string,
+          redirect_uri: REDIRECT_URI,
+          code_verifier: verifier,
+          client_id: DEFAULT_CLIENT_ID,
+          client_secret: DEFAULT_CLIENT_SECRET,
+        }).toString(),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body.access_token).toEqual(expect.any(String));
+    });
+  });
+});
+
+describe("narrowed scope mode", () => {
+  it("returns the configured narrowed scopes on issuance and keeps the code single-use", async () => {
+    await withVendor({ narrowedScopes: ["tasks.read"] }, async (vendor) => {
+      const verifier = newCodeVerifier();
+      const grant = await requestAuthorizationCode(vendor, {
+        redirectUri: REDIRECT_URI,
+        challenge: s256CodeChallenge(verifier),
+        scope: "tasks.read tasks.write",
+      });
+      const exchange = await exchangeAuthorizationCode(vendor, grant.code as string, {
+        verifier,
+        redirectUri: REDIRECT_URI,
+      });
+      expect(exchange.status).toBe(200);
+      expect(exchange.body.scope).toBe("tasks.read");
+
+      const replay = await exchangeAuthorizationCode(vendor, grant.code as string, {
+        verifier,
+        redirectUri: REDIRECT_URI,
+      });
+      expect(replay.status).toBe(400);
+      expect(replay.body.error).toBe("invalid_grant");
+
+      const renewed = await refreshAccessToken(vendor, exchange.body.refresh_token as string);
+      expect(renewed.status).toBe(200);
+      expect(renewed.body.scope).toBe("tasks.read");
+    });
+  });
+
+  it("changes only advertised scopes across refreshes when the mode is cleared", async () => {
+    await withVendor({ narrowedScopes: ["tasks.read"] }, async (vendor) => {
+      const first = await fullFlowTokens(vendor, "tasks.read tasks.write");
+      expect(first.body.scope).toBe("tasks.read");
+      const narrowed = await refreshAccessToken(vendor, first.body.refresh_token as string);
+      expect(narrowed.body.scope).toBe("tasks.read");
+
+      vendor.setModes({ narrowedScopes: null });
+      const restored = await refreshAccessToken(vendor, narrowed.body.refresh_token as string);
+      expect(restored.status).toBe(200);
+      expect(restored.body.scope).toBe("tasks.read tasks.write");
+    });
+  });
+});
+
+describe("omitted scope on refresh mode", () => {
+  it.each(["rotating", "non-rotating"] as const)(
+    "%s: keeps scope on code exchange, omits it on refresh, and preserves rotation behavior",
+    async (tokenMode) => {
+      await withVendor({ tokenMode, omitRefreshScope: true }, async (vendor) => {
+        const first = await fullFlowTokens(vendor);
+        expect(first.body.scope).toBe("tasks.read");
+        const presented = first.body.refresh_token as string;
+
+        const renewed = await refreshAccessToken(vendor, presented);
+        expect(renewed.status).toBe(200);
+        expect(renewed.body).not.toHaveProperty("scope");
+        expect(renewed.body.access_token).toEqual(expect.any(String));
+
+        if (tokenMode === "rotating") {
+          expect(renewed.body.refresh_token).toEqual(expect.any(String));
+          expect(renewed.body.refresh_token).not.toBe(presented);
+          const replayed = await refreshAccessToken(vendor, presented);
+          expect(replayed.status).toBe(400);
+        } else {
+          expect(renewed.body).not.toHaveProperty("refresh_token");
+          const again = await refreshAccessToken(vendor, presented);
+          expect(again.status).toBe(200);
+          expect(again.body).not.toHaveProperty("scope");
+        }
+      });
+    },
+  );
+});
+
+describe("per-instance mode combinations", () => {
+  it("keeps new mode knobs isolated across concurrently running instances", async () => {
+    const strictNarrowHop = await startDevOAuthVendor({
+      requireClientSecretBasic: true,
+      narrowedScopes: ["tasks.read"],
+      coopHop: "interactive",
+    });
+    let omitRefresh: RunningDevOAuthVendor;
+    try {
+      omitRefresh = await startDevOAuthVendor({ omitRefreshScope: true });
+    } catch (error) {
+      await strictNarrowHop.close();
+      throw error;
+    }
+    try {
+      const strictVerifier = newCodeVerifier();
+      const [strictHop, permissiveAuthorize] = await Promise.all([
+        fetch(
+          authorizeUrl(strictNarrowHop, {
+            verifier: strictVerifier,
+            scope: "tasks.read tasks.write",
+          }),
+          {
+            redirect: "manual",
+          },
+        ),
+        fetch(authorizeUrl(omitRefresh, { verifier: newCodeVerifier() }), { redirect: "manual" }),
+      ]);
+      expect(strictHop.status).toBe(200);
+      expect(strictHop.headers.get("cross-origin-opener-policy")).toBe("same-origin");
+      expect(permissiveAuthorize.status).toBe(302);
+      await permissiveAuthorize.body?.cancel();
+
+      const continuePath = continuationPathFrom(await strictHop.text());
+      const continued = await fetch(new URL(continuePath, strictNarrowHop.issuer), {
+        redirect: "manual",
+      });
+      await continued.body?.cancel();
+      const strictTarget = new URL(continued.headers.get("location") as string);
+      const strictCode = strictTarget.searchParams.get("code") as string;
+      const [strictExchange, permissiveTokens] = await Promise.all([
+        exchangeAuthorizationCode(strictNarrowHop, strictCode, {
+          verifier: strictVerifier,
+          redirectUri: REDIRECT_URI,
+        }),
+        fullFlowTokens(omitRefresh, "tasks.read tasks.write"),
+      ]);
+      expect(strictExchange.status).toBe(200);
+      expect(strictExchange.body.scope).toBe("tasks.read");
+      expect(permissiveTokens.body.scope).toBe("tasks.read tasks.write");
+
+      const strictPost = await fetch(`${strictNarrowHop.issuer}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: strictExchange.body.refresh_token as string,
+          client_id: DEFAULT_CLIENT_ID,
+          client_secret: DEFAULT_CLIENT_SECRET,
+        }).toString(),
+      });
+      expect(strictPost.status).toBe(401);
+      await strictPost.body?.cancel();
+
+      const narrowed = await refreshAccessToken(
+        omitRefresh,
+        permissiveTokens.body.refresh_token as string,
+      );
+      expect(narrowed.status).toBe(200);
+      expect(narrowed.body).not.toHaveProperty("scope");
+
+      // Flipping one instance's new modes leaves the other untouched, and a
+      // partial patch preserves the modes it did not name.
+      strictNarrowHop.setModes({ coopHop: "none", narrowedScopes: null });
+      expect(strictNarrowHop.modes()).toEqual({
+        ...VendorModesSchema.parse({}),
+        requireClientSecretBasic: true,
+      });
+      expect(omitRefresh.modes()).toEqual(VendorModesSchema.parse({ omitRefreshScope: true }));
+    } finally {
+      await Promise.all([strictNarrowHop.close(), omitRefresh.close()]);
+    }
+  });
+});
+
 describe("exported vocabulary", () => {
-  it("carries the four token modes and the journey list the consumer suites import", () => {
+  it("carries the token mode vocabulary, COOP hop modes, and the journey list the consumer suites import", () => {
     expect(TOKEN_MODES).toEqual(["rotating", "non-rotating", "hang", "consumed-then-drop"]);
+    expect(COOP_HOP_MODES).toEqual(["none", "interactive", "auto"]);
     expect(JOURNEYS).toContain("popup-consent-success");
     expect(JOURNEYS).toContain("safe-completion-notification");
   });

@@ -13,15 +13,18 @@ export {
 } from "./start.js";
 export {
   AUTHORIZE_MODES,
+  COOP_HOP_MODES,
   DEFAULT_API_TOKEN_HEADER,
   DEFAULT_CLIENT_ID,
   DEFAULT_CLIENT_SECRET,
   JOURNEYS,
   TOKEN_MODES,
   AuthorizeModeSchema,
+  CoopHopModeSchema,
   TokenModeSchema,
   VendorModesSchema,
   type AuthorizeMode,
+  type CoopHopMode,
   type Journey,
   type TokenMode,
   type VendorModes,

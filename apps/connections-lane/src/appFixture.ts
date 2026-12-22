@@ -38,6 +38,18 @@ export function appPageHtml(opts: { ref: string; vendorIssuer: string }): string
   var REF = ${ref};
   var VENDOR = ${vendor};
 
+  // Keep the real WindowProxy handles the helper opened so specs can observe
+  // the opener-side closed transition the browser performs (for example
+  // under COOP severance) without altering window.open behavior.
+  var openedPopups = [];
+  window.__lanePopups = openedPopups;
+  var nativeOpen = window.open;
+  window.open = function () {
+    var popup = nativeOpen.apply(window, arguments);
+    if (popup) openedPopups.push(popup);
+    return popup;
+  };
+
   function out(line) {
     var pre = document.getElementById("results");
     pre.textContent += line + "\\n";

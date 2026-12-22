@@ -271,6 +271,31 @@ describe("makeValidatingConnector — dial the validated addresses in order", ()
     }
   });
 
+  it("dials an https IP literal without setting SNI to the IP", async () => {
+    const net = await import("node:net");
+    const gate = net.createServer();
+    await new Promise<void>((resolve) => gate.listen(0, "127.0.0.1", () => resolve()));
+    const deadPort = (gate.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => gate.close(() => resolve()));
+    const connector = makeValidatingConnector(true, 5_000);
+    const err = await new Promise<Error | null>((resolve) => {
+      connector(
+        {
+          hostname: "127.0.0.1",
+          servername: undefined,
+          port: String(deadPort),
+          protocol: "https:",
+        } as Parameters<ReturnType<typeof makeValidatingConnector>>[0],
+        (dialErr, socket) => {
+          socket?.destroy();
+          resolve(dialErr instanceof Error ? dialErr : null);
+        },
+      );
+    });
+    expect(err).toBeInstanceOf(Error);
+    expect(err?.name).not.toBe("TypeError");
+  }, 30_000);
+
   it("reports the last dial error when every validated address refuses", async () => {
     // A port with no listener on either family: the OS assigns nobody.
     const net = await import("node:net");

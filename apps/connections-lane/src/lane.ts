@@ -128,5 +128,24 @@ export async function openAppAndConnect(
   return popupPromise;
 }
 
+/**
+ * Wait for the vendor's COOP-hop document and assert the engine really
+ * severed the opener: inside the still-open popup `window.opener` is null, and
+ * on the opener side the WindowProxy the helper opened reports `closed ===
+ * true`. Consent has not completed at this point.
+ */
+export async function expectCoopSevered(popup: Page, opener: Page): Promise<void> {
+  await expect(popup.getByRole("link", { name: "Continue" })).toBeVisible();
+  await expect.poll(() => popup.evaluate(() => window.opener === null)).toBe(true);
+  await expect
+    .poll(() =>
+      opener.evaluate(() => {
+        const popups = (window as unknown as { __lanePopups?: Window[] }).__lanePopups;
+        return popups !== undefined && popups.length > 0 && popups[0]?.closed === true;
+      }),
+    )
+    .toBe(true);
+}
+
 export { expect };
 export type { RunningDevOAuthVendor };

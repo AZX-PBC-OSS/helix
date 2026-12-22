@@ -16,7 +16,12 @@ import {
   type RunningDevOAuthVendor,
   type DevOAuthVendorOptions,
 } from "@azx-pbc/dev-oauth-vendor";
-import { startDevIdp, type RunningDevIdp, findFixtureUser } from "@azx-pbc/dev-idp";
+import {
+  startDevIdp,
+  type RunningDevIdp,
+  type FixtureUser,
+  findFixtureUser,
+} from "@azx-pbc/dev-idp";
 import { buildApp as buildEgressApp } from "@azx-pbc/egress/app";
 import { CredentialRetirementSweep } from "@azx-pbc/egress/retire";
 import { LiveProviders } from "@azx-pbc/egress/providerListener";
@@ -809,8 +814,9 @@ export class LaneWorld {
     };
   }
 
-  /** A real session row for the app user — the real store, on helix_edge. */
-  async seedSession(appId: string): Promise<string> {
+  /** A real session row for an app user (the dev-IdP fixture identity by
+   * default), the real store, on helix_edge. */
+  async seedSession(appId: string, user: FixtureUser = USER): Promise<string> {
     if (!this.#sessionStore) throw new Error("lane world not started");
     const token = randomBytes(32).toString("base64url");
     await this.#sessionStore.createActive(
@@ -818,12 +824,12 @@ export class LaneWorld {
         id: newSessionId(),
         appId,
         user: {
-          oid: this.userOid,
-          displayName: USER.name ?? USER.email,
-          name: USER.name ?? USER.email,
-          email: USER.email,
+          oid: user.oid,
+          displayName: user.name ?? user.email,
+          name: user.name ?? user.email,
+          email: user.email,
           kind: "user",
-          groups: [],
+          groups: user.groups,
         },
         refreshDueAt: new Date(Date.now() + 3_600_000),
         expiresAt: new Date(Date.now() + 8 * 3_600_000),
