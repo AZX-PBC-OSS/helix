@@ -824,7 +824,9 @@ the request body the app sends and the response body the target returns. One
 value feeds both hops. The template converts it to bytes and sets it as
 `EDGE_FETCH_MAX_BODY_BYTES` on the edge and the dev gateway, and as
 `EGRESS_MAX_BODY_BYTES` on egress. Each hop enforces it on its own, so a hop
-left at the 10 MiB code default still answers 413 above that.
+left at the 10 MiB code default still rejects an oversized request body with a 413. An oversized response gets a 502 `upstream_error` when its declared
+`content-length` is over the cap and is truncated when it crosses the cap while
+streaming.
 
 Bodies are streamed through a byte counter, not buffered, so raising the cap
 does not raise per-request memory. It does let each call move more bytes and

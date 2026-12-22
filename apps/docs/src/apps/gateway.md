@@ -478,12 +478,15 @@ both need a manifest grant:
   makes it retry a call. Choosing whether to retry is yours, apart from the
   bounded service-account authentication recovery described below.
 
-- **`externalOrigins`** adds an origin to the page's CSP so the browser calls it
-  directly. Use it only for public, keyless APIs that allow cross-origin
-  requests. WebSocket and `EventSource` are not rewritten by the fetch shim,
-  so they need this route. Server-sent events consumed with `fetch` do go
-  through the proxy. Image, form, and font loads are outside the shim and
-  follow their own CSP rules.
+- **`externalOrigins`** adds an origin to the page's `connect-src` and
+  `img-src` CSP directives so the browser calls it directly. Use it only for
+  public, keyless APIs that allow cross-origin requests. WebSocket and direct
+  `EventSource` URLs are not rewritten by the fetch shim, so they need this
+  route. Server-sent events consumed with `fetch` do go through the proxy;
+  `EventSource` is not a supported way to consume them through it, because
+  reconnect `Last-Event-ID` is not forwarded. Image, form, and font loads are
+  outside the shim; `img-src` takes this grant, `form-action` stays `'self'`,
+  and `font-src` keeps its fixed list.
 
 ### The fetch shim
 

@@ -94,9 +94,9 @@ plaintext secrets or the public internet:
    app's decision, apart from the bounded service-account authentication
    recovery described in `secrets-and-connections.md` (Recovery and replay
    limits). The forwarded set is `REQUEST_HEADER_SAFELIST` in
-   `packages/shared/src/fetch.ts`, the single lowercase list both hops match
-   against case-insensitively; the route contracts describe it from that
-   constant, so this page does not duplicate the names.
+   `packages/shared/src/fetch.ts`, the single lowercase list both hops look up
+   against Node's lowercased request header names; the route contracts describe
+   it from that constant, so this page does not duplicate the names.
 5. **Stream** the upstream response straight back through the edge to the
    browser; never buffered.
 
@@ -206,7 +206,7 @@ propagates the disconnect to the upstream request through egress, so an
 upstream stops producing events for a caller that has gone. A stream that stays
 idle for 120 seconds hits the default fetch and egress inactivity timeouts, so
 have the upstream send a periodic event or comment to keep the connection
-active. The timeout defaults are unchanged.
+active.
 
 ## Transparent shim (zero-edit adoption)
 

@@ -749,7 +749,7 @@ describe("egress /proxy — the caller hanging up", () => {
 });
 
 describe("egress /proxy: streaming text/event-stream", () => {
-  it("streams chunks incrementally with no-store, then closes the upstream when the caller disconnects mid-stream", async () => {
+  it("streams chunks incrementally and forwards the upstream cache header, then closes the upstream when the caller disconnects mid-stream", async () => {
     let releaseSecond: (() => void) | null = null;
     let upstreamClosedFlag = false;
     let upstreamClosed: () => void = () => {};
@@ -763,7 +763,7 @@ describe("egress /proxy: streaming text/event-stream", () => {
       }
       res.writeHead(200, {
         "content-type": "text/event-stream",
-        "cache-control": "no-store",
+        "cache-control": "public, max-age=600",
         "x-accel-buffering": "no",
       });
       res.write("data: first\n\n");
@@ -811,7 +811,8 @@ describe("egress /proxy: streaming text/event-stream", () => {
       );
       expect(response.status).toBe(200);
       expect(response.headers.get("content-type")).toBe("text/event-stream");
-      expect(response.headers.get("cache-control")).toBe("no-store");
+      // Egress forwards upstream cache headers unchanged; the edge forces no-store.
+      expect(response.headers.get("cache-control")).toBe("public, max-age=600");
 
       reader = response.body!.getReader();
       const decoder = new TextDecoder();

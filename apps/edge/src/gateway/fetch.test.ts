@@ -257,6 +257,7 @@ async function readUntil(res: IncomingMessage, marker: string): Promise<void> {
   res.on("data", onData);
   res.once("error", onError);
   res.once("end", onEnd);
+  res.resume();
   try {
     await until(
       () => seen.includes(marker) || failure !== null,
@@ -267,6 +268,9 @@ async function readUntil(res: IncomingMessage, marker: string): Promise<void> {
     res.off("data", onData);
     res.off("error", onError);
     res.off("end", onEnd);
+    // Removing the last data listener leaves the response flowing, so pause
+    // it until the next readUntil attaches a listener.
+    res.pause();
   }
 }
 
