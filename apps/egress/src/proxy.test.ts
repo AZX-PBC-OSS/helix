@@ -65,6 +65,7 @@ beforeAll(async () => {
           host: req.headers["host"] ?? null,
           cookie: req.headers["cookie"] ?? null,
           xDate: req.headers["x-date"] ?? null,
+          idempotencyKey: req.headers["idempotency-key"] ?? null,
           // Echo the received body so tests can assert it transited intact.
           received: Buffer.concat(chunks).toString("utf8"),
         }),
@@ -276,6 +277,40 @@ describe("egress /proxy", () => {
     expect(body.authorization).toBeNull(); // keyless: nothing injected
     await app.close();
   });
+
+  it.each(["idempotency-key", "Idempotency-Key"])(
+    "forwards the app's %s header to the upstream and keeps credential headers out",
+    async (headerName) => {
+      // Fastify and Node lowercase header names, and the shared safelist matches
+      // the lowercased key, so either spelling reaches the upstream unchanged.
+      const app = makeApp(true);
+      try {
+        const token = await mint({ origin, path: "/echo", method: "POST" });
+        const res = await app.inject({
+          method: "POST",
+          url: "/proxy",
+          headers: {
+            [INSTRUCTION_HEADER]: token,
+            [TARGET_HEADER]: `${origin}/echo`,
+            [METHOD_HEADER]: "POST",
+            [headerName]: "retry-1",
+            "content-type": "application/json",
+            cookie: "__Host-session=live-session",
+            authorization: "Bearer app-supplied",
+          },
+          payload: JSON.stringify({ create: true }),
+        });
+        expect(res.statusCode).toBe(200);
+        expect(res.headers[OUTCOME_HEADER]).toBe("ok");
+        const body = res.json();
+        expect(body.idempotencyKey).toBe("retry-1");
+        expect(body.cookie).toBeNull();
+        expect(body.authorization).toBeNull();
+      } finally {
+        await app.close();
+      }
+    },
+  );
 
   it("labels a proxied upstream 429 as upstream_throttled and forwards retry-after", async () => {
     const app = makeApp(true);

@@ -447,7 +447,9 @@ both need a manifest grant:
   const r = await fetch("/_api/fetch/https://api.github.com/repos/vercel/next.js");
   ```
 
-  The method, headers, and body pass through. The platform:
+  The method, safelisted request headers, and body pass through. The
+  [generated API reference](./api-reference) lists the forwarded headers. The
+  platform:
   - injects the origin's stored `connection` credential, or the signed-in
     user's own token for a provider-bound origin (see
     [Connected accounts](./connected-accounts));
@@ -461,6 +463,13 @@ both need a manifest grant:
   are always audited and metered. The [daily request cap](./manifest#daily-limits)
   (`fetch.requestsPerDay`) is optional. If you omit it, the proxy has no daily
   request cap.
+
+  One header is worth calling out: `Idempotency-Key` is forwarded unchanged,
+  including on `POST`. For an upstream that supports it, reuse the same key for
+  retries of one logical create or update so the upstream can deduplicate them.
+  The platform never generates, stores, or replays a key, and the header never
+  makes it retry a call. Choosing whether to retry is yours, apart from the
+  bounded service-account authentication recovery described below.
 
 - **`externalOrigins`** adds an origin to the page's CSP so the browser calls it
   directly. Use it only for public, keyless APIs that allow cross-origin

@@ -72,10 +72,12 @@ plaintext secrets or the public internet:
 4. **Header controls** — a **request-header safelist** (the app's
    `cookie`/`authorization` never go upstream: no session leak, no overriding the
    injected credential) plus a **response-header blocklist** (`set-cookie` and
-   friends stripped off the response). The response blocklist has tracked gaps
-   today — it omits `authorization`/`www-authenticate` (#7), the body caps read
-   only `content-length` (#8), and the injection path still accepts cleartext
-   `http://` (#11). (ADR-0005.) On the browser route the edge also strips
+   friends stripped off the response). `authorization` and every header the
+   injection recipe writes are stripped; `www-authenticate` remains so an
+   upstream challenge survives. Request and response bodies are capped while
+   streaming as well as by a declared `content-length`. Secret-backed and
+   delegated calls require `https` outside the explicit dev/test cleartext seam.
+   (ADR-0005.) On the browser route the edge also strips
    every upstream header that could let a cache store the response —
    `cache-control`, `expires`, `surrogate-control`, `cdn-cache-control` and
    `cloudflare-cdn-cache-control` (`RESPONSE_CACHE_HEADERS` in
@@ -83,6 +85,18 @@ plaintext secrets or the public internet:
    `cache-control: no-store` after copying the rest, so the response to a call
    that may have carried an injected credential is never cached. The jobs
    callback (`/internal/jobs/v1/fetch`) copies no upstream headers at all.
+
+   One safelisted header deserves a note: `idempotency-key` is forwarded
+   unchanged on any method, `POST` included. It is the standard IETF header a
+   REST API can use to deduplicate client retries of non-idempotent writes.
+   The platform does not generate, validate, store, or replay a key, and the
+   header never triggers a platform retry. Choosing whether to retry is the
+   app's decision, apart from the bounded service-account authentication
+   recovery described in `secrets-and-connections.md` (Recovery and replay
+   limits). The forwarded set is `REQUEST_HEADER_SAFELIST` in
+   `packages/shared/src/fetch.ts`, the single lowercase list both hops match
+   against case-insensitively; the route contracts describe it from that
+   constant, so this page does not duplicate the names.
 5. **Stream** the upstream response straight back through the edge to the
    browser; never buffered.
 

@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { FETCH_ERROR_CODES, FetchErrorCodeSchema, FetchProxyErrorSchema } from "./fetch.js";
+import {
+  FETCH_ERROR_CODES,
+  FetchErrorCodeSchema,
+  FetchProxyErrorSchema,
+  REQUEST_HEADER_SAFELIST,
+} from "./fetch.js";
 
 /** The pre-delegation vocabulary, in order — the widening may not disturb it. */
 const LEGACY_CODES = [
@@ -17,6 +22,24 @@ const DELEGATED_CODES = [
   "provider_unavailable",
   "provider_misconfigured",
 ] as const;
+
+describe("REQUEST_HEADER_SAFELIST", () => {
+  it("forwards the standard IETF idempotency header", () => {
+    expect(REQUEST_HEADER_SAFELIST).toContain("idempotency-key");
+  });
+
+  it("stays canonical lowercase with no duplicates, so lookup by Node's lowercased header keys is unambiguous", () => {
+    expect(new Set(REQUEST_HEADER_SAFELIST).size).toBe(REQUEST_HEADER_SAFELIST.length);
+    for (const header of REQUEST_HEADER_SAFELIST) {
+      expect(header, `${header} must be lowercase`).toBe(header.toLowerCase());
+    }
+  });
+
+  it("never forwards credential headers", () => {
+    expect(REQUEST_HEADER_SAFELIST).not.toContain("cookie");
+    expect(REQUEST_HEADER_SAFELIST).not.toContain("authorization");
+  });
+});
 
 describe("FETCH_ERROR_CODES", () => {
   it("keeps existing codes in order and adds bounded service-account failures", () => {

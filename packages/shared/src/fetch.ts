@@ -81,7 +81,14 @@ export const OUTCOME_HEADER = "x-helix-egress-outcome";
  * Request headers the proxy forwards upstream. Everything else is dropped —
  * notably `cookie` and `authorization` (the app must not smuggle the session
  * cookie outbound nor override the injected credential) and hop-by-hop headers
- * (§6). Lowercase for case-insensitive comparison.
+ * (§6). Lowercase for case-insensitive comparison: Node lowercases parsed
+ * header names, so both hops match incoming keys against this list directly.
+ *
+ * `idempotency-key` is the standard IETF idempotency header
+ * (draft-ietf-httpapi-idempotency-key-header): a REST API can use it to
+ * deduplicate client retries of non-idempotent writes. The app supplies it and
+ * the platform forwards it verbatim: it never generates, validates, stores,
+ * or replays one, and the header never triggers a retry.
  *
  * `anthropic-version` is here for the `llm` capability: the edge sets it as a
  * constant on the vendor call it routes through egress. It is a benign API
@@ -92,6 +99,7 @@ export const REQUEST_HEADER_SAFELIST: readonly string[] = [
   "accept-language",
   "anthropic-version",
   "content-type",
+  "idempotency-key",
   "if-modified-since",
   "if-none-match",
   "user-agent",

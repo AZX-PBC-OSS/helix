@@ -906,6 +906,42 @@ describe("/_api/fetch — what crosses each hop", () => {
     await app.close();
   });
 
+  it("forwards Idempotency-Key as lowercase idempotency-key with the value unchanged", async () => {
+    // The standard IETF retry header, mixed-case as a browser would send it.
+    // Node lowercases header names, and the safelist is lowercase, so the
+    // egress hop sees `idempotency-key` with the app's exact value.
+    const { app, egress } = buildFetchEdge();
+    try {
+      const res = await app.inject({
+        method: "POST",
+        url: "/_api/fetch/https://api.github.com/repos/octocat/issues",
+        headers: {
+          ...HOST,
+          origin: ORIGIN,
+          "Idempotency-Key": "retry-1",
+          "content-type": "application/json",
+          "user-agent": "demo-app/1.0",
+          cookie: "__Host-session=live-session",
+          authorization: "Bearer app-supplied",
+          "x-api-key": "app-supplied",
+          "proxy-authorization": "Basic Zm9vOmJhcg==",
+        },
+        payload: JSON.stringify({ title: "new issue" }),
+      });
+      expect(res.statusCode).toBe(200);
+      expect(egress.calls[0]?.headers["idempotency-key"]).toBe("retry-1");
+      // No mixed-case duplicate: what egress receives is exactly the safelist
+      // match, not a second spelling of the same header.
+      expect(egress.calls[0]?.headers).toEqual({
+        "content-type": "application/json",
+        "idempotency-key": "retry-1",
+        "user-agent": "demo-app/1.0",
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
   it("strips blocklisted, platform and framing headers from the upstream response", async () => {
     const { app, egress } = buildFetchEdge();
     egress.responseHeaders = {
