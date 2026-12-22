@@ -217,7 +217,7 @@ These landed after M5 and are deployed on both production installs unless noted:
 
 ### Proposed, not started
 
-- **App-authored jobs** in a QuickJS/WebAssembly sandbox (ADR [0053](adr/0053-app-authored-jobs.md)).
+- **Durable server functions** in a QuickJS/WebAssembly sandbox (ADR [0053](adr/0053-app-authored-jobs.md)).
 - **Warden as an optional inference backend** (ADR [0049](adr/0049-warden-optional-inference-backend.md)).
 
 The rest of v1.x and beyond (MCP-as-REST, Git-connect builds) stay in the architecture doc §12; don't plan them yet. Open follow-up work, including the gaps the production installs have surfaced, is in `TODO.md`.

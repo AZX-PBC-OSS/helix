@@ -1,8 +1,12 @@
 # ADR-0053 panel reviews — December 2026
 
 Three panels of model reviewers reviewed [ADR-0053](../adr/0053-app-authored-jobs.md)
-(custom jobs) and, from the second panel on, its design doc
-[`docs/design/custom-jobs.md`](../design/custom-jobs.md). After each panel, the
+and, from the second panel on, its design doc, now
+[`docs/design/durable-server-functions.md`](../design/durable-server-functions.md).
+The feature was called custom jobs during these reviews and was renamed durable
+server functions on 2026-12-21; the findings below keep the names the panels
+used (modules, the module service, jobs-only prefixes), which are now functions,
+the functions service and server-only prefixes. After each panel, the
 findings were walked through one at a time, decided, and the ADR revised. This
 record is the snapshot of what the panels found and which findings changed the
 design; the ADR is the current statement.
@@ -69,10 +73,10 @@ Panel numbers show where each finding was raised.
 | One user could fill an app's 20 unfinished slots with sleeping runs | 3 | A per-owner cap on unfinished custom runs | Decision 3 |
 | Pruning `gateway_calls` contradicted ADR-0021's append-only ledger | 3 | Dropped; ledger growth noted and left to ADR-0021's deferred retention item | Consequences |
 | Any signed-in user could start a module with any input, and author-written schemas could stall the shared edge | 1, 2 | Per-module `startableBy`; a restricted schema language checked at deploy and a Helix-owned linear validator at the edge | Decision 2 |
-| Adding a module needed no admin, and removing protections was classed as baseline | 1, 2 | Adding a module, widening `startableBy`, loosening a schema, removing `jobsOnly` and raising a background budget are elevated | Decision 2 |
+| Adding a module needed no admin, and removing protections was classed as baseline | 1, 2 | Adding a module, widening `startableBy`, loosening a schema, removing a `serverOnly` prefix and raising a background budget are elevated | Decision 2 |
 | Private results moved to shared storage would be visible to everyone, and browsers could forge job output | 1 | Large private results stored by the module service; app-level jobs-only prefixes | Decisions 2, 8 |
 | Owner routes would refuse module runs, and would hide outcomes once a module was removed | 3 | Owner reads depend on ownership, app access and retention only | Decision 3, design §5 |
-| The browser tab driver could not perform jobs-only writes, and was a second path with different authority | 2 | The tab driver was dropped; debugging is `helix jobs replay` | Decision 1, Alternatives |
+| The browser tab driver could not perform jobs-only writes, and was a second path with different authority | 2 | The tab driver was dropped; debugging is `helix functions replay` | Decision 1, Alternatives |
 | Testing in the dev tier ran the live module | 3 | Dev-tier submissions carry their own module source | Decision 3, design §5 |
 | Authors had no logs, history or consistent answer shape | 1 | Owner routes and CLI for logs and history; one answer shape; stated retry rules | Decision 8, design §2–§5 |
 

@@ -58,9 +58,10 @@ candidate evidence. The [TaskQ review](design/background-jobs-taskq-refresh.md)
 is historical source evidence; the earlier background-jobs memo covers the
 deferred LLM pipeline.
 
-[Custom jobs](design/custom-jobs.md) specifies the interfaces behind
-[ADR-0053](adr/0053-app-authored-jobs.md): app-written job code run in a sandboxed
-QuickJS engine as a second job service.
+[Durable server functions](design/durable-server-functions.md) specifies the
+interfaces behind [ADR-0053](adr/0053-app-authored-jobs.md): app-written server
+functions run in a sandboxed QuickJS engine as durable jobs on a second job
+service.
 
 [Published app contracts](design/published-app-contracts.md) describes the
 independent types package established by [ADR-0056](adr/0056-published-app-contracts.md).
