@@ -216,6 +216,27 @@ Retired material is destroyed by the egress sweep within the recovery bound
 retirement metric and in a warn log, and is retried without manual
 intervention. Cleanup never touches a current connection's material.
 
+## Consent popups across cross-origin boundaries
+
+A consent popup can cross an identity provider that sends
+`Cross-Origin-Opener-Policy: same-origin`. That policy severs `window.opener`
+and makes `popup.closed` read `true` while the popup is still open, so a
+closed-popup signal alone is not evidence the user cancelled. The
+`window.helix.connect()` helper therefore checks the session-gated
+`GET /_api/connections/:ref/status` route on close and then about every 1.5 s
+while recovery stays unsettled within the existing five-minute attempt TTL,
+rechecking immediately when focus returns or the document becomes visible. Only
+a server-reported live connection resolves `connected` and retires this call's
+own attempt; a verified completion message still settles immediately.
+
+The helper reports `cancelled` only after the opener lost and regained focus
+and a ~300 ms settle check still reports `not_connected`, and if focus state is
+uncertain it waits for recovery or the timeout rather than cancelling. On that
+severed path a vendor denial or error cannot deliver a completion message and
+is reported as `cancelled`; that collapse is the accepted v1 trade-off, so
+treat `cancelled` as "not connected". The status route's own contract is in
+[fetch-proxy.md](./fetch-proxy.md#the-connection-status-check).
+
 ## My Connections
 
 `/connections` — a Workspace nav item, available to every signed-in principal,

@@ -195,7 +195,17 @@ test("cancellation — closing the popup mid-journey acknowledges the cancel and
   const popup = await openAppAndConnect(page, fx);
   await fx.front.heldRequest();
 
+  // Playwright enables focus emulation on every page, so the popup opening and
+  // closing never emits the window blur/focus pair a desktop window manager
+  // delivers. Deliver the same events the helper's focus-aware close recovery
+  // watches: the opener lost focus to the popup, then regained it on close.
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("blur"));
+  });
   await popup.close();
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("focus"));
+  });
   fx.front.releaseHold();
 
   const line = await waitForResult(page, "RESULT:");

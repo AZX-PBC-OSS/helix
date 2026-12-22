@@ -66,11 +66,24 @@ connectButton.addEventListener("click", async () => {
 | `connected` | The user approved, and the connection is saved |
 | `already_connected` | A working connection already existed; nothing was sent to the vendor |
 | `denied` | The user declined at the vendor |
-| `cancelled` | The popup was closed before finishing. If it had in fact completed just before closing, your next call succeeds |
-| `timeout` | The popup stayed open for five minutes |
+| `cancelled` | The popup was closed before finishing. If a connection was already saved before the close, the helper recovers it as `connected`; on a COOP-severed popup a denial or error also arrives as `cancelled` (see below) |
+| `timeout` | Five minutes passed without a decisive outcome, including when focus state stayed uncertain after a close |
 | `blocked` | The browser blocked the popup. Offer Connect again; the platform never navigates your tab or retries |
 | `signin_required` | There is no app session. Sign in, then Connect again |
 | `error` | A platform-side problem. `reason` is one of `conflict`, `provider_unavailable`, `provider_misconfigured`, `provider_incompatible`, `service_unavailable` |
+
+If an identity provider's page sends `Cross-Origin-Opener-Policy: same-origin`,
+the browser severs `window.opener` and `popup.closed` can read `true` while the
+popup is still open. The helper handles that by checking
+`GET /_api/connections/:ref/status` after the popup closes and then
+periodically, rechecking immediately when focus returns or the tab becomes
+visible. It resolves `connected` only when the server reports a live
+connection. If the popup closes without one, it waits for your page to lose and
+regain focus plus a short settle check before acknowledging cancellation and
+resolving `cancelled`. A COOP-severed popup cannot post a completion message, so a
+denial or error on that path also collapses to `cancelled`. Treat `cancelled`
+as "not connected", not "no attempt happened". A message from the popup still
+settles the call immediately when there is no such boundary.
 
 ### Without the helper
 
@@ -98,6 +111,10 @@ nothing. **Check every message before acting on it:**
 7. If the message carries an `attempt`, it matches the tag you sent.
 
 Ignore anything that fails these checks.
+
+On a COOP-severed path no completion message can reach your page. If you use
+the raw flow, check `GET /_api/connections/:ref/status` after the popup closes
+and only treat a `connected` answer as success.
 
 ## When a call fails
 

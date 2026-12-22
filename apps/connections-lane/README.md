@@ -47,7 +47,7 @@ container's post-create pre-caches it).
 | Denial (distinct outcome; keyboard-completable popup, managed focus)       | 25, 51 | `journeys.spec.ts`                             |
 | Cancellation (popup closed mid-journey → cancel ack)                       | 25, 29 | `journeys.spec.ts`                             |
 | Timeout (already-expired attempt, arranged via the row's expiry)           | 25     | `failures.spec.ts`                             |
-| Lost completion signaling (message dropped after the save)                 | 29     | `failures.spec.ts`                             |
+| Lost completion signaling (message dropped after save → status recovery)   | 29     | `failures.spec.ts`                             |
 | Forged success from the app's own window / the vendor's page               | 28     | `failures.spec.ts`                             |
 | No automatic replay + the app's explicit retry after success               | 31, 53 | `journeys.spec.ts` (network-level observation) |
 | Disconnection through the real My Connections page → `connection_required` | 43     | `my-connections.spec.ts`                       |
