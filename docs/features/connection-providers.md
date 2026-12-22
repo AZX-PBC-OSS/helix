@@ -222,18 +222,28 @@ A consent popup can cross an identity provider that sends
 `Cross-Origin-Opener-Policy: same-origin`. That policy severs `window.opener`
 and makes `popup.closed` read `true` while the popup is still open, so a
 closed-popup signal alone is not evidence the user cancelled. The
-`window.helix.connect()` helper therefore checks the session-gated
-`GET /_api/connections/:ref/status` route on close and then about every 1.5 s
-while recovery stays unsettled within the existing five-minute attempt TTL,
-rechecking immediately when focus returns or the document becomes visible. Only
-a server-reported live connection resolves `connected` and retires this call's
-own attempt; a verified completion message still settles immediately.
+`window.helix.connect()` helper therefore tracks opener focus and visibility
+and, starting when the opener loses focus or the popup reports closed, checks
+the session-gated `GET /_api/connections/:ref/status` route about every 1.5 s
+within the existing five-minute attempt TTL, rechecking immediately when focus
+returns or the document becomes visible. Only a server-reported live
+connection resolves `connected` and retires this call's own attempt; a verified
+completion message still settles immediately.
 
-The helper reports `cancelled` only after the opener lost and regained focus
-and a ~300 ms settle check still reports `not_connected`, and if focus state is
-uncertain it waits for recovery or the timeout rather than cancelling. On that
-severed path a vendor denial or error cannot deliver a completion message and
-is reported as `cancelled`; that collapse is the accepted v1 trade-off, so
+The helper reports `cancelled` only after the popup reports closed, the opener
+lost and regained focus, and a ~300 ms settle check still reports
+`not_connected`, and if focus state is uncertain it waits for recovery or the
+timeout rather than cancelling. Concurrent connect calls share opener focus
+signals: on a focus return at most one popup cancellation is acknowledged per
+focus generation, so a still-open COOP-severed sibling popup is never cancelled
+prematurely. Additional concurrently closed popups remain pending and can still
+recover to `connected` or receive a completion message. A later focus generation
+can attribute one additional cancellation; without one, if a sibling is still
+close/focus/settle-eligible when the existing five-minute attempt timeout
+arrives, it settles `cancelled` there with its own acknowledgement rather than
+risking a premature destructive cancel of a still-open COOP-severed popup. On
+that severed path a vendor denial or error cannot deliver a completion message
+and is reported as `cancelled`; that collapse is the accepted v1 trade-off, so
 treat `cancelled` as "not connected". The status route's own contract is in
 [fetch-proxy.md](./fetch-proxy.md#the-connection-status-check).
 

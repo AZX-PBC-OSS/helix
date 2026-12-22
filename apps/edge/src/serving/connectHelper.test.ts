@@ -728,6 +728,70 @@ describe("the connect helper script: COOP close recovery", () => {
     expect(s.clock.pendingCount).toBe(0);
   });
 
+  it("while the popup stays open, losing focus starts status polling and resolves connected when saved", async () => {
+    const s = createSandbox();
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    await flush();
+    expect(s.popup.closed).toBe(false);
+    expect(s.statusFetchCount()).toBe(0);
+
+    s.clock.advance(STATUS_POLL_MS - 1);
+    await flush();
+    expect(s.statusFetchCount()).toBe(0);
+
+    s.setStatus("connected");
+    s.clock.advance(1);
+    await flush();
+    const state = await resolvedValue(p);
+    expect(state.settled).toBe(true);
+    expect(state.rejected).toBe(false);
+    expect(state.value).toEqual({ outcome: "connected", provider: "asana", attempt: tag });
+    expect(s.statusFetchCount()).toBe(1);
+    expect(s.cancelFetches()).toHaveLength(1);
+    expect((s.cancelFetches()[0]!.body as { attempt: string }).attempt).toBe(tag);
+    for (const type of ["message", "blur", "focus", "visibilitychange"]) {
+      expect(s.listenerCount(type)).toBe(0);
+    }
+    expect(s.clock.pendingCount).toBe(0);
+  });
+
+  it("focus and visibility recheck status immediately before the popup closes without cancelling", async () => {
+    const s = createSandbox();
+    const p = s.connect("asana");
+    const tag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    await flush();
+    expect(s.statusFetchCount()).toBe(0);
+
+    s.dispatchFocus();
+    await flush();
+    expect(s.statusFetchCount()).toBe(1);
+    expect((await resolvedValue(p)).settled).toBe(false);
+    expect(s.cancelFetches()).toHaveLength(0);
+
+    s.doc.visibilityState = "hidden";
+    s.dispatchVisibility();
+    await flush();
+    expect(s.statusFetchCount()).toBe(1);
+
+    s.doc.visibilityState = "visible";
+    s.setStatus("connected");
+    s.dispatchVisibility();
+    await flush();
+    const state = await resolvedValue(p);
+    expect(state.settled).toBe(true);
+    expect(state.rejected).toBe(false);
+    expect(state.value).toEqual({ outcome: "connected", provider: "asana", attempt: tag });
+    expect(s.statusFetchCount()).toBe(2);
+    expect(s.cancelFetches()).toHaveLength(1);
+    expect(s.popup.closed).toBe(false);
+    expect(s.clock.pendingCount).toBe(0);
+  });
+
   it("returning focus triggers an immediate status recheck and resolves connected when persisted", async () => {
     const s = createSandbox();
     const p = s.connect("asana");
@@ -1310,6 +1374,154 @@ describe("the connect helper script — concurrent calls", () => {
     const cancels = s.cancelFetches();
     expect(cancels).toHaveLength(1);
     expect((cancels[0]!.body as { attempt: string }).attempt).toBe(tag1);
+  });
+
+  it("closing one COOP-severed popup does not cancel another pending connect call", async () => {
+    const s = createSandbox();
+    const first = s.connect("asana");
+    const second = s.connect("asana");
+    const firstTag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+    const secondTag = new URL(s.opens[1]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    // COOP makes both WindowProxies report closed while both popups are still
+    // physically open. Closing one and returning to the opener must not cancel
+    // the other call, whose own attempt is still pending.
+    await closeDetected(s, s.popups[0]!);
+    await closeDetected(s, s.popups[1]!);
+    s.dispatchFocus();
+    await flush();
+    s.clock.advance(SETTLE_MS);
+    await flush();
+
+    expect((await resolvedValue(first)).value).toEqual({
+      outcome: "cancelled",
+      provider: "asana",
+      attempt: firstTag,
+    });
+    expect((await resolvedValue(second)).settled).toBe(false);
+    expect(s.cancelFetches().map((fetch) => fetch.body)).toEqual([
+      { provider: "asana", attempt: firstTag },
+    ]);
+
+    s.setStatus("connected");
+    s.clock.advance(STATUS_POLL_MS);
+    await flush();
+    expect((await resolvedValue(second)).value).toEqual({
+      outcome: "connected",
+      provider: "asana",
+      attempt: secondTag,
+    });
+    for (const type of ["message", "blur", "focus", "visibilitychange"]) {
+      expect(s.listenerCount(type)).toBe(0);
+    }
+    expect(s.clock.pendingCount).toBe(0);
+  });
+
+  it("a later focus generation lets the remaining sibling settle its own cancellation", async () => {
+    const s = createSandbox();
+    const first = s.connect("asana");
+    const second = s.connect("asana");
+    const firstTag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+    const secondTag = new URL(s.opens[1]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    await closeDetected(s, s.popups[0]!);
+    await closeDetected(s, s.popups[1]!);
+    s.dispatchFocus();
+    await flush();
+    s.clock.advance(SETTLE_MS);
+    await flush();
+
+    expect((await resolvedValue(first)).value).toMatchObject({
+      outcome: "cancelled",
+      attempt: firstTag,
+    });
+    expect((await resolvedValue(second)).settled).toBe(false);
+    expect(s.cancelFetches()).toHaveLength(1);
+
+    // Switching away from and back to the opener is a new focus generation.
+    // The first call has released its listeners, so the remaining call can now
+    // claim cancellation instead of waiting for its deadline.
+    s.dispatchBlur();
+    s.dispatchFocus();
+    await flush();
+    s.clock.advance(SETTLE_MS);
+    await flush();
+
+    expect((await resolvedValue(second)).value).toEqual({
+      outcome: "cancelled",
+      provider: "asana",
+      attempt: secondTag,
+    });
+    expect(s.cancelFetches().map((fetch) => fetch.body)).toEqual([
+      { provider: "asana", attempt: firstTag },
+      { provider: "asana", attempt: secondTag },
+    ]);
+    for (const type of ["message", "blur", "focus", "visibilitychange"]) {
+      expect(s.listenerCount(type)).toBe(0);
+    }
+    expect(s.clock.pendingCount).toBe(0);
+  });
+
+  it("settles one eligible popup promptly and the claimed-generation sibling at the timeout after a shared focus return", async () => {
+    const s = createSandbox();
+    const first = s.connect("asana");
+    const second = s.connect("asana");
+    const firstTag = new URL(s.opens[0]!.url).searchParams.get("attempt")!;
+    const secondTag = new URL(s.opens[1]!.url).searchParams.get("attempt")!;
+
+    s.dispatchBlur();
+    // Both flags represent real user closes, but one focus return can claim at
+    // most one cancellation: the still-open COOP case above is indistinguishable
+    // from this one at the opener, so the second call must not cancel promptly.
+    await closeDetected(s, s.popups[0]!);
+    await closeDetected(s, s.popups[1]!);
+    s.dispatchFocus();
+    await flush();
+    s.clock.advance(SETTLE_MS);
+    await flush();
+
+    const firstState = await resolvedValue(first);
+    expect(firstState.settled).toBe(true);
+    expect(firstState.value).toEqual({
+      outcome: "cancelled",
+      provider: "asana",
+      attempt: firstTag,
+    });
+    const secondEarly = await resolvedValue(second);
+    expect(secondEarly.settled).toBe(false);
+    expect(s.cancelFetches().map((fetch) => fetch.body)).toEqual([
+      { provider: "asana", attempt: firstTag },
+    ]);
+    // Only the first call has released its listeners and timers.
+    for (const type of ["message", "blur", "focus", "visibilitychange"]) {
+      expect(s.listenerCount(type)).toBe(1);
+    }
+    expect(s.clock.pendingCount).toBe(2);
+
+    // The sibling remains eligible but its focus generation was already claimed,
+    // so it settles as cancelled with its own acknowledgement at the attempt
+    // timeout instead of risking a premature destructive cancel of a COOP peer.
+    s.clock.advance(CONSENT_ATTEMPT_TTL_SECONDS * 1000 - (2 * CLOSE_POLL_MS + SETTLE_MS));
+    await flush();
+
+    const secondState = await resolvedValue(second);
+    expect(secondState.settled).toBe(true);
+    expect(secondState.rejected).toBe(false);
+    expect(secondState.value).toEqual({
+      outcome: "cancelled",
+      provider: "asana",
+      attempt: secondTag,
+    });
+    expect(s.cancelFetches().map((fetch) => fetch.body)).toEqual([
+      { provider: "asana", attempt: firstTag },
+      { provider: "asana", attempt: secondTag },
+    ]);
+    for (const type of ["message", "blur", "focus", "visibilitychange"]) {
+      expect(s.listenerCount(type)).toBe(0);
+    }
+    expect(s.clock.pendingCount).toBe(0);
   });
 });
 

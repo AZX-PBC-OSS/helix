@@ -243,8 +243,8 @@ is present only with the `error` outcome. The outcomes:
 | `connected` | The user approved at the provider; the connection is saved. |
 | `already_connected` | A working connection already existed — nothing was sent to the vendor. |
 | `denied` | The user declined the provider's consent screen. |
-| `cancelled` | The popup closed without completing, after the opener lost and regained focus and a short settle check still showed no live connection. The helper acknowledges the cancellation so a late vendor completion cannot claim the attempt. If a connection was saved before the close, the status fallback recovers it as `connected`. |
-| `timeout` | Five minutes elapsed without a decisive outcome, including uncertain focus after a close (the attempt expires server-side regardless). |
+| `cancelled` | The popup closed without completing, after the opener lost and regained focus and a short settle check still showed no live connection. The helper acknowledges the cancellation so a late vendor completion cannot claim the attempt. If the server reports a saved connection before cancellation, the status fallback recovers it as `connected`. |
+| `timeout` | Five minutes elapsed without a decisive outcome, including when focus state stays uncertain (the attempt expires server-side regardless). |
 | `blocked` | The browser refused the popup (no user gesture, or a blocker). Control returns immediately; the platform never navigates the current tab and never retries the open. Offer Connect again. |
 | `signin_required` | The caller has no usable app session. Sign in to the app, then Connect again. |
 | `error` | A platform-side failure; `reason` names it: `conflict`, `provider_unavailable`, `provider_misconfigured`, `provider_incompatible`, `service_unavailable`. |
@@ -253,20 +253,27 @@ is present only with the `error` outcome. The outcomes:
 `Cross-Origin-Opener-Policy: same-origin`, which makes the browser sever
 `window.opener` and makes `popup.closed` read `true` while the popup is still
 open. The helper therefore treats a closed popup without a verified completion
-message as a status check rather than an immediate cancellation: it polls the
-same-origin, session-gated `GET /_api/connections/:ref/status` route (`no-store`)
-on close and then at roughly 1.5 s cadence while recovery stays unsettled
-(inside the five-minute attempt window), rechecking immediately when the opener
+message as a status check rather than an immediate cancellation, and tracks
+opener focus and visibility: starting when the opener loses focus or the popup
+reports closed, it polls the same-origin, session-gated
+`GET /_api/connections/:ref/status` route (`no-store`) at roughly 1.5 s cadence
+inside the five-minute attempt window, rechecking immediately when the opener
 regains focus or the document becomes visible. Only a 200 JSON `{"status":
 "connected"}` resolves `connected` (with a best-effort cancel for this call's
 own attempt tag so a late vendor completion cannot claim it). Transient answers (network failures, non-200
 responses, malformed JSON, or `not_available`) neither resolve nor cancel; the
 helper stays unsettled and keeps polling until the deadline (`timeout`). It
-acknowledges cancellation and resolves `cancelled` only after the opener lost
-focus (`blur`), regained focus (`focus`), and a ~300 ms settle check still
-reports `{"status": "not_connected"}`; if focus state is uncertain it waits for
-status recovery or the five-minute timeout instead of cancelling. On a severed
-path a provider denial or error has no completion-message channel and reports
+acknowledges cancellation and resolves `cancelled` only after the popup reported
+closed, the opener lost focus (`blur`), regained focus (`focus`), and a ~300 ms
+settle check still reports `{"status": "not_connected"}`; if focus state is
+uncertain it waits for status recovery or the five-minute timeout instead of
+cancelling. Because opener focus is shared by every pending call, on a focus
+return at most one popup cancellation is acknowledged per focus generation:
+sibling calls stay pending and can recover to `connected` or receive a
+completion message. A later focus generation can attribute one additional
+cancellation; without one, a sibling still close/focus/settle-eligible at the
+five-minute timeout settles `cancelled` there with its own acknowledgement. On a
+severed path a provider denial or error has no completion-message channel and reports
 `cancelled`. Accepted v1 behaviour: treat `cancelled` as "not connected", not
 "no attempt happened". A verified `postMessage` still settles immediately on
 the non-COOP path.
