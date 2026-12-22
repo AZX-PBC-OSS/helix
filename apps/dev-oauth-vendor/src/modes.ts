@@ -92,6 +92,10 @@ export const JOURNEYS = [
   "consent-timeout",
   "lost-completion-signaling",
   "safe-completion-notification",
+  "coop-hop-consent-success",
+  "coop-hop-manual-close",
+  "coop-hop-denial",
+  "cross-user-isolation",
 ] as const;
 export type Journey = (typeof JOURNEYS)[number];
 

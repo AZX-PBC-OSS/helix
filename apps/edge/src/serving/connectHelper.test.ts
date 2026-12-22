@@ -878,6 +878,7 @@ describe("the connect helper script: COOP close recovery", () => {
   const invalidStatusCases: [string, StatusReply][] = [
     ["a network rejection", { kind: "network-error" }],
     ["HTTP 401", { kind: "status", httpStatus: 401, body: { error: "unauthorized" } }],
+    ["HTTP 404", { kind: "status", httpStatus: 404, body: { error: "not_found" } }],
     ["HTTP 503", { kind: "status", httpStatus: 503, body: { error: "unavailable" } }],
     ["malformed JSON", { kind: "malformed-json" }],
     [
