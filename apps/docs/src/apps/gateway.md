@@ -467,7 +467,7 @@ both need a manifest grant:
   Server-sent events work through the proxy as a normal streamed response.
   Consume them with `fetch` and `response.body.getReader()`. Cancelling the
   fetch with `AbortController` or cancelling the reader closes the stream and
-  propagates the disconnect upstream. The body cap and the 120 second
+  propagates the disconnect upstream. The body cap and the default 120 second
   inactivity timeout still apply. `EventSource` is not rewritten by the fetch
   shim and remains outside it.
 
@@ -480,9 +480,10 @@ both need a manifest grant:
 
 - **`externalOrigins`** adds an origin to the page's CSP so the browser calls it
   directly. Use it only for public, keyless APIs that allow cross-origin
-  requests. WebSocket, `EventSource`, and `<img>`, `<form>`, and font loads
-  are not rewritten by the fetch shim, so they need this route. Server-sent
-  events consumed with `fetch` do go through the proxy.
+  requests. WebSocket and `EventSource` are not rewritten by the fetch shim,
+  so they need this route. Server-sent events consumed with `fetch` do go
+  through the proxy. Image, form, and font loads are outside the shim and
+  follow their own CSP rules.
 
 ### The fetch shim
 
