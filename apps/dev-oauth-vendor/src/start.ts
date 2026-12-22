@@ -1,13 +1,6 @@
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
-import {
-  AuthorizeModeSchema,
-  TokenModeSchema,
-  VendorModesSchema,
-  type AuthorizeMode,
-  type TokenMode,
-  type VendorModes,
-} from "./modes.js";
+import { VendorModesPatchSchema, VendorModesSchema, type VendorModes } from "./modes.js";
 import {
   buildVendor,
   VendorOptionsSchema,
@@ -32,7 +25,7 @@ export interface RunningDevOAuthVendor {
    * (connect normally, then hang the renewal) flip it here — the state lives
    * per instance, so concurrent suites never see each other's modes.
    */
-  setModes(modes: { tokenMode?: TokenMode; authorizeMode?: AuthorizeMode }): void;
+  setModes(modes: Partial<VendorModes>): void;
   /**
    * The token endpoint's call log, oldest first: grant types and
    * whether a refresh token was presented — never token values. The
@@ -65,10 +58,7 @@ export async function startDevOAuthVendor(
   const bindHost = opts.host ?? "::";
   const issuerHost = opts.host ?? "localhost";
   const parsed = VendorOptionsSchema.parse(opts ?? {});
-  const modes: VendorModes = VendorModesSchema.parse({
-    tokenMode: parsed.tokenMode,
-    authorizeMode: parsed.authorizeMode,
-  });
+  const modes: VendorModes = VendorModesSchema.parse(parsed);
 
   const app = buildVendor(modes, opts);
   await app.listen({ port: opts.port ?? 0, host: bindHost });
@@ -79,13 +69,22 @@ export async function startDevOAuthVendor(
   return {
     issuer,
     port,
-    modes: () => ({ ...modes }),
+    modes: () => ({
+      ...modes,
+      narrowedScopes: modes.narrowedScopes === null ? null : [...modes.narrowedScopes],
+    }),
     setModes(partial) {
-      if (partial.tokenMode !== undefined)
-        modes.tokenMode = TokenModeSchema.parse(partial.tokenMode);
-      if (partial.authorizeMode !== undefined) {
-        modes.authorizeMode = AuthorizeModeSchema.parse(partial.authorizeMode);
-      }
+      const parsedPartial = VendorModesPatchSchema.parse(partial);
+      if (parsedPartial.tokenMode !== undefined) modes.tokenMode = parsedPartial.tokenMode;
+      if (parsedPartial.authorizeMode !== undefined)
+        modes.authorizeMode = parsedPartial.authorizeMode;
+      if (parsedPartial.coopHop !== undefined) modes.coopHop = parsedPartial.coopHop;
+      if (parsedPartial.requireClientSecretBasic !== undefined)
+        modes.requireClientSecretBasic = parsedPartial.requireClientSecretBasic;
+      if (parsedPartial.narrowedScopes !== undefined)
+        modes.narrowedScopes = parsedPartial.narrowedScopes;
+      if (parsedPartial.omitRefreshScope !== undefined)
+        modes.omitRefreshScope = parsedPartial.omitRefreshScope;
     },
     tokenCalls: () => [...app.tokenLog],
     resetTokenCalls: () => {
@@ -99,8 +98,7 @@ export async function startDevOAuthVendor(
       // waits on in-flight requests — destroy the sockets first so shutdown
       // is clean even mid-hang.
       app.server.closeAllConnections();
-      await app.close().catch(() => {});
-      await serverClosed;
+      await Promise.all([app.close(), serverClosed]);
     },
   };
 }

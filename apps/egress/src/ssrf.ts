@@ -121,23 +121,28 @@ export function makeValidatingConnector(
           // hostname. undici leaves `servername` unset for the connector, so it
           // must be pinned here exactly as the old per-request `connect.servername`
           // did — otherwise the default connector would derive SNI from the IP.
-          base(
-            { ...opts, hostname: target.address, servername: opts.servername ?? opts.hostname },
-            (err, socket) => {
-              // undici's failure path calls back with the error and NO socket —
-              // sometimes one-arg (socket undefined), which is why the guard is
-              // loose rather than `socket === null`.
-              if (err !== null && err !== undefined) {
-                attempt(err instanceof Error ? err : new Error(String(err)));
-                return;
-              }
-              if (socket === null || socket === undefined) {
-                attempt(new Error(`${target.address}: dial returned no socket`));
-                return;
-              }
-              callback(null, socket);
-            },
-          );
+          // An IP literal target has no DNS name to carry in SNI, and Node
+          // rejects an IP in `servername`, so leave it unset for those.
+          const requestedName = opts.servername ?? opts.hostname;
+          const bareName =
+            requestedName.startsWith("[") && requestedName.endsWith("]")
+              ? requestedName.slice(1, -1)
+              : requestedName;
+          const servername = isIP(bareName) === 0 ? requestedName : undefined;
+          base({ ...opts, hostname: target.address, servername }, (err, socket) => {
+            // undici's failure path calls back with the error and NO socket,
+            // sometimes one-arg (socket undefined), which is why the guard is
+            // loose rather than `socket === null`.
+            if (err !== null && err !== undefined) {
+              attempt(err instanceof Error ? err : new Error(String(err)));
+              return;
+            }
+            if (socket === null || socket === undefined) {
+              attempt(new Error(`${target.address}: dial returned no socket`));
+              return;
+            }
+            callback(null, socket);
+          });
         };
         attempt(new Error(`${opts.hostname}: no validated address connected`));
       },

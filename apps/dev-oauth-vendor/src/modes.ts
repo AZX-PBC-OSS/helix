@@ -7,8 +7,8 @@ import { z } from "zod";
  *
  * These are test knobs, not claims about any real vendor's behavior. Nothing
  * here may be read as "vendors rotate refresh tokens" or "vendors use this
- * scope convention" — real-vendor facts belong to the Asana acceptance
- * exercise, which no fixture substitutes for.
+ * scope convention". Real-vendor behavior belongs to live acceptance testing,
+ * which no fixture substitutes for.
  */
 
 /**
@@ -36,10 +36,46 @@ export const AUTHORIZE_MODES = ["approve", "deny"] as const;
 export const AuthorizeModeSchema = z.enum(AUTHORIZE_MODES);
 export type AuthorizeMode = (typeof AUTHORIZE_MODES)[number];
 
-/** Per-instance mode state, read at request time. */
-export const VendorModesSchema = z.object({
+/**
+ * Authorize-endpoint progression:
+ *
+ * - `none`: validate and redirect straight to `redirect_uri` (the default).
+ * - `interactive`: after validation serve an HTML document carrying
+ *   `Cross-Origin-Opener-Policy: same-origin` with a Continue link to the
+ *   continuation endpoint, so a real browser commits the document across a
+ *   COOP boundary before the final redirect.
+ * - `auto`: serve the same document with an immediate meta-refresh
+ *   continuation.
+ */
+export const COOP_HOP_MODES = ["none", "interactive", "auto"] as const;
+export const CoopHopModeSchema = z.enum(COOP_HOP_MODES);
+export type CoopHopMode = (typeof COOP_HOP_MODES)[number];
+
+const NarrowedScopesSchema = z.array(z.string().min(1)).min(1);
+
+const VendorModeFields = {
   tokenMode: TokenModeSchema,
   authorizeMode: AuthorizeModeSchema,
+  coopHop: CoopHopModeSchema,
+  /** Require HTTP Basic on POST /token and reject form-body client secrets. */
+  requireClientSecretBasic: z.boolean(),
+  /** Token responses advertise exactly these scopes instead of the granted set. */
+  narrowedScopes: NarrowedScopesSchema.nullable(),
+  /** Omit `scope` from refresh_token responses (RFC 6749 section 6). */
+  omitRefreshScope: z.boolean(),
+} as const;
+
+/** A partial mode patch for `setModes`; absent keys keep their current value. */
+export const VendorModesPatchSchema = z.object(VendorModeFields).partial();
+
+/** Per-instance mode state, read at request time. */
+export const VendorModesSchema = z.object({
+  tokenMode: VendorModeFields.tokenMode.default("rotating"),
+  authorizeMode: VendorModeFields.authorizeMode.default("approve"),
+  coopHop: VendorModeFields.coopHop.default("none"),
+  requireClientSecretBasic: VendorModeFields.requireClientSecretBasic.default(false),
+  narrowedScopes: VendorModeFields.narrowedScopes.default(null),
+  omitRefreshScope: VendorModeFields.omitRefreshScope.default(false),
 });
 export type VendorModes = z.infer<typeof VendorModesSchema>;
 

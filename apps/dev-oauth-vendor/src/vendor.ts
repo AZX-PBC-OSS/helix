@@ -1,12 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
-import fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
+import fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
-  AuthorizeModeSchema,
   DEFAULT_API_TOKEN_HEADER,
   DEFAULT_CLIENT_ID,
   DEFAULT_CLIENT_SECRET,
-  TokenModeSchema,
+  VendorModesSchema,
+  type CoopHopMode,
   type VendorModes,
 } from "./modes.js";
 
@@ -17,9 +17,7 @@ declare module "fastify" {
   }
 }
 
-export const VendorOptionsSchema = z.object({
-  tokenMode: TokenModeSchema.default("rotating"),
-  authorizeMode: AuthorizeModeSchema.default("approve"),
+export const VendorOptionsSchema = VendorModesSchema.extend({
   clientId: z.string().min(1).default(DEFAULT_CLIENT_ID),
   /** `null` means a public client: token requests authenticate by `client_id` in the form only. */
   clientSecret: z.string().min(1).nullable().default(DEFAULT_CLIENT_SECRET),
@@ -74,8 +72,58 @@ interface StoredRefresh {
   scope: string;
 }
 
+interface PendingAuthorization {
+  redirectUri: string;
+  state: string | undefined;
+  outcome:
+    | { kind: "deny"; errorDescription: string }
+    | { kind: "approve"; scope: string; codeChallenge: string };
+  expiresAt: number;
+}
+
 function s256(verifier: string): string {
   return createHash("sha256").update(verifier, "ascii").digest("base64url");
+}
+
+/** A request's mode snapshot, so a concurrent setModes cannot mix behaviours mid-request. */
+function snapshotModes(modes: VendorModes): VendorModes {
+  return {
+    ...modes,
+    narrowedScopes: modes.narrowedScopes === null ? null : [...modes.narrowedScopes],
+  };
+}
+
+function redirectTo(
+  reply: FastifyReply,
+  redirectUri: string,
+  state: string | undefined,
+  params: Record<string, string>,
+) {
+  const target = new URL(redirectUri);
+  for (const [name, value] of Object.entries(params)) target.searchParams.set(name, value);
+  // RFC 6749 section 4.1.2.1: state is echoed on error responses when sent.
+  if (state !== undefined) target.searchParams.set("state", state);
+  return reply.redirect(target.toString());
+}
+
+function coopHopDocument(hopId: string, mode: Exclude<CoopHopMode, "none">): string {
+  const next = `/authorize/continue?hop=${encodeURIComponent(hopId)}`;
+  const auto = mode === "auto" ? `<meta http-equiv="refresh" content="0; url=${next}">` : "";
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Continue sign-in</title>
+${auto}
+</head>
+<body>
+<main>
+<h1>Continue sign-in</h1>
+<p>Continue this authorization request in this window.</p>
+<a id="continue" href="${next}">Continue</a>
+</main>
+</body>
+</html>`;
 }
 
 /** RFC 6749 §2.3.1: Basic credentials are form-encoded inside the base64 pair. */
@@ -134,6 +182,28 @@ export function buildVendor(
   // observable even when the presentation hung or was consumed-then-dropped.
   const tokenLog: TokenEndpointCall[] = [];
 
+  // Pending COOP-hop requests. Continuation consumes its entry whether valid
+  // or expired, and starting a new hop prunes entries that have expired.
+  const pendingHops = new Map<string, PendingAuthorization>();
+
+  const completePending = (reply: FastifyReply, pending: PendingAuthorization) => {
+    if (pending.outcome.kind === "deny") {
+      return redirectTo(reply, pending.redirectUri, pending.state, {
+        error: "access_denied",
+        error_description: pending.outcome.errorDescription,
+      });
+    }
+    const code = randomBytes(32).toString("base64url");
+    grants.set(code, {
+      clientId: opts.clientId,
+      redirectUri: pending.redirectUri,
+      scope: pending.outcome.scope,
+      codeChallenge: pending.outcome.codeChallenge,
+      expiresAt: Date.now() + opts.grantCodeTtlSeconds * 1000,
+    });
+    return redirectTo(reply, pending.redirectUri, pending.state ?? "", { code });
+  };
+
   const app = fastify({ logger: false });
   // Exposed for in-process consumers; `startDevOAuthVendor` surfaces it on the
   // running handle suites actually drive.
@@ -152,6 +222,7 @@ export function buildVendor(
   );
 
   app.get("/authorize", async (req, reply) => {
+    const requestModes = snapshotModes(modes);
     const query = req.query as Record<string, string | undefined>;
     const redirectUri = query.redirect_uri;
     if (query.client_id !== opts.clientId) {
@@ -163,49 +234,67 @@ export function buildVendor(
       redirectUri === undefined ||
       (opts.redirectUris.length > 0 && !opts.redirectUris.includes(redirectUri))
     ) {
-      // RFC 6749 §4.1.2.1: a redirect_uri that fails validation must NOT be
+      // RFC 6749 section 4.1.2.1: a redirect_uri that fails validation must NOT be
       // redirected to — the error goes to the caller as a bare 400.
       return reply
         .code(400)
         .send({ error: "invalid_request", error_description: "unregistered redirect_uri" });
     }
-    const redirect = (params: Record<string, string>) => {
-      const target = new URL(redirectUri);
-      for (const [name, value] of Object.entries(params)) target.searchParams.set(name, value);
-      // RFC 6749 §4.1.2.1: state is echoed on error responses when sent.
-      if (query.state !== undefined) target.searchParams.set("state", query.state);
-      return reply.redirect(target.toString());
-    };
     if (query.response_type !== "code") {
-      return redirect({
+      return redirectTo(reply, redirectUri, query.state, {
         error: "unsupported_response_type",
         error_description: "only response_type=code",
       });
     }
-    if (query.code_challenge === undefined || query.code_challenge_method !== "S256") {
-      return redirect({
+    const codeChallenge = query.code_challenge;
+    if (codeChallenge === undefined || query.code_challenge_method !== "S256") {
+      return redirectTo(reply, redirectUri, query.state, {
         error: "invalid_request",
         error_description: "code_challenge with S256 is required",
       });
     }
-    if (modes.authorizeMode === "deny") {
-      return redirect({
-        error: "access_denied",
-        error_description: "the fixture is set to deny this test's consent",
+    const pending: PendingAuthorization = {
+      redirectUri,
+      state: query.state,
+      outcome:
+        requestModes.authorizeMode === "deny"
+          ? {
+              kind: "deny",
+              errorDescription: "the fixture is set to deny this test's consent",
+            }
+          : { kind: "approve", scope: query.scope ?? "", codeChallenge },
+      expiresAt: Date.now() + opts.grantCodeTtlSeconds * 1000,
+    };
+    if (requestModes.coopHop === "none") return completePending(reply, pending);
+
+    const now = Date.now();
+    for (const [id, hop] of pendingHops) {
+      if (hop.expiresAt <= now) pendingHops.delete(id);
+    }
+    const hopId = randomBytes(24).toString("base64url");
+    pendingHops.set(hopId, pending);
+    reply.header("cache-control", "no-store");
+    reply.header("cross-origin-opener-policy", "same-origin");
+    reply.type("text/html; charset=utf-8");
+    return reply.send(coopHopDocument(hopId, requestModes.coopHop));
+  });
+  app.get("/authorize/continue", async (req, reply) => {
+    const query = req.query as Record<string, string | undefined>;
+    const hopId = query.hop;
+    const pending = hopId !== undefined ? pendingHops.get(hopId) : undefined;
+    if (hopId !== undefined) pendingHops.delete(hopId);
+    if (pending === undefined || pending.expiresAt <= Date.now()) {
+      return reply.code(400).send({
+        error: "invalid_request",
+        error_description: "the authorization hop is invalid, expired, or already used",
       });
     }
-    const code = randomBytes(32).toString("base64url");
-    grants.set(code, {
-      clientId: opts.clientId,
-      redirectUri,
-      scope: query.scope ?? "",
-      codeChallenge: query.code_challenge,
-      expiresAt: Date.now() + opts.grantCodeTtlSeconds * 1000,
-    });
-    return redirect({ code, state: query.state ?? "" });
+    reply.header("cache-control", "no-store");
+    return completePending(reply, pending);
   });
   app.post("/token", async (req, reply) => {
-    // RFC 6749 §5.1 applies to token responses of every shape.
+    const requestModes = snapshotModes(modes);
+    // RFC 6749 section 5.1 applies to token responses of every shape.
     reply.header("cache-control", "no-store");
     reply.header("pragma", "no-cache");
 
@@ -219,15 +308,28 @@ export function buildVendor(
       req.headers.authorization !== undefined
         ? basicClientCredentials(req.headers.authorization)
         : undefined;
-    const presentedId = basic?.id ?? form.get("client_id");
-    const presentedSecret = basic?.secret ?? form.get("client_secret") ?? null;
-    const authenticated =
-      (presentedId === opts.clientId ||
-        (opts.serviceAccounts &&
-          opts.clientSecret === null &&
-          presentedId === null &&
-          ["password", "refresh_token"].includes(form.get("grant_type") ?? ""))) &&
-      (opts.clientSecret === null || presentedSecret === opts.clientSecret);
+    const formSecret = form.get("client_secret");
+    let authenticated: boolean;
+    if (requestModes.requireClientSecretBasic) {
+      // RFC 6749 section 2.3: confidential clients using Basic present no
+      // form-body secret; a form client_secret is rejected outright.
+      authenticated =
+        basic !== undefined &&
+        formSecret === null &&
+        opts.clientSecret !== null &&
+        basic.id === opts.clientId &&
+        basic.secret === opts.clientSecret;
+    } else {
+      const presentedId = basic?.id ?? form.get("client_id");
+      const presentedSecret = basic?.secret ?? formSecret ?? null;
+      authenticated =
+        (presentedId === opts.clientId ||
+          (opts.serviceAccounts &&
+            opts.clientSecret === null &&
+            presentedId === null &&
+            ["password", "refresh_token"].includes(form.get("grant_type") ?? ""))) &&
+        (opts.clientSecret === null || presentedSecret === opts.clientSecret);
+    }
     if (!authenticated) {
       return reply.code(401).send({
         error: "invalid_client",
@@ -235,14 +337,16 @@ export function buildVendor(
       });
     }
     const clientId = opts.clientId;
+    const resolveScope = (requested: string): string =>
+      requestModes.narrowedScopes !== null ? requestModes.narrowedScopes.join(" ") : requested;
 
-    const issue = (scope: string, refreshToken?: string) => {
+    const issue = (scope: string, refreshToken?: string, includeScope = true) => {
       const body: Record<string, unknown> = {
         access_token: randomBytes(32).toString("base64url"),
         token_type: "Bearer",
         expires_in: opts.accessTokenTtlSeconds,
       };
-      if (scope !== "") body.scope = scope;
+      if (includeScope && scope !== "") body.scope = scope;
       if (refreshToken !== undefined) body.refresh_token = refreshToken;
       return body;
     };
@@ -250,7 +354,7 @@ export function buildVendor(
     // Fault modes apply to valid client presentations; the error paths above
     // stay standard in every mode (the contract must survive wherever the
     // client validates it).
-    if (modes.tokenMode === "hang") {
+    if (requestModes.tokenMode === "hang") {
       // Stall until the caller's side of the socket closes — a caller timeout
       // aborts the request, and shutdown destroys sockets, both of which end
       // the wait without ever answering while the client is listening.
@@ -260,7 +364,7 @@ export function buildVendor(
       });
       if (req.raw.destroyed) return reply.hijack();
     }
-    if (modes.tokenMode === "consumed-then-drop") {
+    if (requestModes.tokenMode === "consumed-then-drop") {
       const code = form.get("code");
       if (code !== null) grants.delete(code);
       const refreshToken = form.get("refresh_token");
@@ -280,10 +384,11 @@ export function buildVendor(
       ) {
         return reply.code(400).send({ error: "invalid_grant" });
       }
-      const scope = form.get("scope") ?? "";
+      const grantedScope = form.get("scope") ?? "";
+      const scope = resolveScope(grantedScope);
       const refreshToken =
         grantType === "password" ? randomBytes(32).toString("base64url") : undefined;
-      if (refreshToken) refreshTokens.set(refreshToken, { clientId, scope });
+      if (refreshToken) refreshTokens.set(refreshToken, { clientId, scope: grantedScope });
       return reply.send(issue(scope, refreshToken));
     }
     if (grantType === "authorization_code") {
@@ -308,9 +413,10 @@ export function buildVendor(
           .code(400)
           .send({ error: "invalid_grant", error_description: "PKCE verification failed" });
       }
+      const scope = resolveScope(grant.scope);
       const refreshToken = randomBytes(32).toString("base64url");
       refreshTokens.set(refreshToken, { clientId, scope: grant.scope });
-      return reply.send(issue(grant.scope, refreshToken));
+      return reply.send(issue(scope, refreshToken));
     }
 
     if (grantType === "refresh_token") {
@@ -322,20 +428,22 @@ export function buildVendor(
       }
       const record = refreshTokens.get(presented) ?? undefined;
       if (record === undefined || record.clientId !== clientId) {
-        // RFC 6749 §10.5: deny and revoke on a client mismatch.
+        // RFC 6749 section 10.5: deny and revoke on a client mismatch.
         refreshTokens.delete(presented);
         return reply
           .code(400)
           .send({ error: "invalid_grant", error_description: "invalid refresh token" });
       }
-      if (modes.tokenMode === "non-rotating") {
+      const scope = resolveScope(record.scope);
+      const includeScope = !requestModes.omitRefreshScope;
+      if (requestModes.tokenMode === "non-rotating") {
         // No refresh_token in the response; the presented one stays valid.
-        return reply.send(issue(record.scope));
+        return reply.send(issue(scope, undefined, includeScope));
       }
       refreshTokens.delete(presented);
       const replacement = randomBytes(32).toString("base64url");
       refreshTokens.set(replacement, { clientId, scope: record.scope });
-      return reply.send(issue(record.scope, replacement));
+      return reply.send(issue(scope, replacement, includeScope));
     }
 
     return reply.code(400).send({

@@ -22,6 +22,7 @@ import {
   requestAuthorizationCode,
   newCodeVerifier,
   s256CodeChallenge,
+  VendorModesSchema,
   type RunningDevOAuthVendor,
 } from "@azx-pbc/dev-oauth-vendor";
 import { createSecretStore, type SecretStore } from "@azx-pbc/secret-store";
@@ -68,7 +69,7 @@ beforeAll(async () => {
 afterEach(() => {
   recording.reset();
   delegated.resetSeals();
-  vendor.setModes({ tokenMode: "rotating", authorizeMode: "approve" });
+  vendor.setModes(VendorModesSchema.parse({}));
 });
 
 afterAll(async () => {
@@ -323,6 +324,48 @@ describe("POST /exchange — the happy path", () => {
     if (body.outcome !== "exchanged") return;
     expect(body.grantedScopes).toEqual(["email", "profile"]);
     await app.close();
+  });
+});
+
+describe("POST /exchange: real fixture vendor modes", () => {
+  it("exchanges a code against a strict client_secret_basic vendor", async () => {
+    vendor.setModes({ requireClientSecretBasic: true });
+    await setProvider({
+      clientAuthentication: "client_secret_basic",
+      requestedScopes: ["email", "profile"],
+    });
+    const app = makeApp();
+    try {
+      const verifier = newCodeVerifier();
+      const code = await driveCode({ verifier, scope: "email profile" });
+
+      const res = await postExchange(app, exchangeBody(code, verifier));
+      const body = ExchangeResponseSchema.parse(res.json());
+      expect(body.outcome).toBe("exchanged");
+      if (body.outcome !== "exchanged") return;
+      expect(body.grantedScopes).toEqual(["email", "profile"]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("rejects a narrowed-scope exchange with missing_permissions and seals nothing", async () => {
+    vendor.setModes({ narrowedScopes: ["email"] });
+    await setProvider({ requestedScopes: ["email", "profile"] });
+    const app = makeApp();
+    try {
+      const verifier = newCodeVerifier();
+      const code = await driveCode({ verifier, scope: "email profile" });
+
+      const res = await postExchange(app, exchangeBody(code, verifier));
+      expect(ExchangeResponseSchema.parse(res.json())).toEqual({
+        outcome: "rejected",
+        reason: "missing_permissions",
+      });
+      expect(delegated.seals).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
   });
 });
 

@@ -19,6 +19,7 @@ import {
   newCodeVerifier,
   s256CodeChallenge,
   refreshAccessToken,
+  VendorModesSchema,
   type RunningDevOAuthVendor,
 } from "@azx-pbc/dev-oauth-vendor";
 import { createSecretStore, type SecretStore } from "@azx-pbc/secret-store";
@@ -122,7 +123,7 @@ afterEach(() => {
     );
   }
   recording.reset();
-  vendor.setModes({ tokenMode: "rotating", authorizeMode: "approve" });
+  vendor.setModes(VendorModesSchema.parse({}));
   vendor.resetTokenCalls();
 });
 
@@ -453,6 +454,67 @@ describe("renewal — the happy path, both rotation modes", () => {
       expect(fresh.refresh).toBe(old.refresh);
       // No ledger entry appears — the retained token is still in use.
       expect(after?.pendingRetire).toBeNull();
+      expect(refreshPresentations()).toBe(1);
+    } finally {
+      await a.pool.end();
+    }
+  });
+});
+
+describe("renewal: real fixture vendor modes", () => {
+  it("renews against a strict client_secret_basic vendor", async () => {
+    if (!ok) return; // role not provisioned, skip
+    vendor.setModes({ requireClientSecretBasic: true });
+    const provider = await makeProvider({
+      clientAuthentication: "client_secret_basic",
+      requestedScopes: ["email"],
+    });
+    const a = makeRenewer(provider);
+    try {
+      const seeded = await seedConnection({
+        providerId: provider.id,
+        tokens: await driveGrant(vendor, "email"),
+        grantedScopes: ["email"],
+      });
+
+      const result = await a.renewer.renew({
+        userOid: seeded.userOid,
+        providerId: provider.id,
+        env: "prod",
+      });
+      expect(result.outcome).toBe("refreshed");
+      expect(result.accessToken).toEqual(expect.any(String));
+      const after = await readRow(seeded.userOid, provider.id, "prod");
+      expect(after?.status).toBe("live");
+      expect(after?.lastRenewedAt).not.toBeNull();
+      expect(refreshPresentations()).toBe(1);
+    } finally {
+      await a.pool.end();
+    }
+  });
+
+  it("succeeds when the refresh response omits scope and preserves grantedScopes", async () => {
+    if (!ok) return; // role not provisioned, skip
+    vendor.setModes({ omitRefreshScope: true });
+    const provider = await makeProvider({ requestedScopes: ["email", "profile"] });
+    const a = makeRenewer(provider);
+    try {
+      const seeded = await seedConnection({
+        providerId: provider.id,
+        tokens: await driveGrant(vendor, "email profile read"),
+        grantedScopes: ["email", "profile", "read"],
+      });
+
+      const result = await a.renewer.renew({
+        userOid: seeded.userOid,
+        providerId: provider.id,
+        env: "prod",
+      });
+      expect(result.outcome).toBe("refreshed");
+      const after = await readRow(seeded.userOid, provider.id, "prod");
+      expect(after?.status).toBe("live");
+      expect(after?.grantedScopes).toEqual(["email", "profile", "read"]);
+      expect(after?.lastRenewedAt).not.toBeNull();
       expect(refreshPresentations()).toBe(1);
     } finally {
       await a.pool.end();
