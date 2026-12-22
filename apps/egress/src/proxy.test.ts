@@ -170,6 +170,19 @@ async function mint(claims: {
   return jwt.sign(key);
 }
 
+/** Reject into the test's teardown path instead of relying on Vitest's timeout. */
+async function within<T>(work: Promise<T>, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), 2_000);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 describe("egress error logs", () => {
   it("keeps credential fragments out of the unhandled-error response and log", async () => {
     const logs: string[] = [];
@@ -732,6 +745,114 @@ describe("egress /proxy — the caller hanging up", () => {
 
     await app.close();
     await new Promise<void>((resolve) => hung.close(() => resolve()));
+  });
+});
+
+describe("egress /proxy: streaming text/event-stream", () => {
+  it("streams chunks incrementally with no-store, then closes the upstream when the caller disconnects mid-stream", async () => {
+    let releaseSecond: (() => void) | null = null;
+    let upstreamClosedFlag = false;
+    let upstreamClosed: () => void = () => {};
+    const closed = new Promise<void>((resolve) => {
+      upstreamClosed = resolve;
+    });
+    const server = createServer((req, res) => {
+      if (req.url !== "/events") {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-store",
+        "x-accel-buffering": "no",
+      });
+      res.write("data: first\n\n");
+      releaseSecond = () => res.write("data: second\n\n");
+      res.once("close", () => {
+        upstreamClosedFlag = true;
+        upstreamClosed();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const eventsOrigin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const caller = new AbortController();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let app: ReturnType<typeof buildApp> | null = null;
+    try {
+      // A long dispatcher timeout so only the caller's mid-stream disconnect
+      // can close the upstream inside this test's bound.
+      app = buildApp({
+        config: {
+          limits: { maxBodyBytes: 1024 * 1024, timeoutMs: 120_000 },
+          allowPrivate: true,
+          allowInsecureConnection: true,
+        } as EgressConfig,
+        resolver: fakeResolver,
+        instructionKey: key,
+        burnStore: null,
+      });
+      const address = await app.listen({ port: 0, host: "127.0.0.1" });
+      const response = await within(
+        fetch(`${address}/proxy`, {
+          method: "POST",
+          headers: {
+            [INSTRUCTION_HEADER]: await mint({
+              origin: eventsOrigin,
+              path: "/events",
+              method: "GET",
+            }),
+            [TARGET_HEADER]: `${eventsOrigin}/events`,
+            [METHOD_HEADER]: "GET",
+          },
+          signal: caller.signal,
+        }),
+        "the proxy response headers",
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toBe("text/event-stream");
+      expect(response.headers.get("cache-control")).toBe("no-store");
+
+      reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let seen = "";
+      const readUntil = async (marker: string): Promise<void> => {
+        while (!seen.includes(marker)) {
+          const { done, value } = await within(
+            reader!.read(),
+            `the response chunk containing ${marker}`,
+          );
+          if (done) throw new Error(`response stream ended before ${marker}`);
+          seen += decoder.decode(value, { stream: true });
+        }
+      };
+
+      await readUntil("data: first");
+      expect(releaseSecond).not.toBeNull();
+      releaseSecond!();
+      await readUntil("data: second");
+      // Both events arrived while the upstream response is still open.
+      expect(upstreamClosedFlag).toBe(false);
+
+      // The app-author API documented for Fetch Streams: cancelling the
+      // reader must disconnect the caller just like aborting the fetch.
+      await within(reader.cancel(), "the reader to cancel");
+      await within(closed, "the upstream response to close after the caller hung up");
+    } finally {
+      if (reader) {
+        await within(reader.cancel(), "reader cancellation during teardown").catch(() => undefined);
+      }
+      caller.abort();
+      app?.server.closeAllConnections();
+      // The egress dispatcher also waits for active upstream responses on
+      // close. Disconnect both ends before awaiting either graceful close.
+      server.closeAllConnections();
+      try {
+        if (app) await app.close();
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
   });
 });
 

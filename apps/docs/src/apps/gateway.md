@@ -455,14 +455,21 @@ both need a manifest grant:
     [Connected accounts](./connected-accounts));
   - blocks private, loopback, and cloud-metadata addresses;
   - refuses redirects;
-  - streams the response back with `Cache-Control: no-store`, dropping the
-    upstream's own cache headers (`Cache-Control`, `Expires`, and the
-    CDN-targeted ones).
+  - streams the response back incrementally without buffering, with
+    `Cache-Control: no-store`, dropping the upstream's own cache headers
+    (`Cache-Control`, `Expires`, and the CDN-targeted ones).
 
   The app's own `cookie` and `authorization` headers are never forwarded. Calls
   are always audited and metered. The [daily request cap](./manifest#daily-limits)
   (`fetch.requestsPerDay`) is optional. If you omit it, the proxy has no daily
   request cap.
+
+  Server-sent events work through the proxy as a normal streamed response.
+  Consume them with `fetch` and `response.body.getReader()`. Cancelling the
+  fetch with `AbortController` or cancelling the reader closes the stream and
+  propagates the disconnect upstream. The body cap and the 120 second
+  inactivity timeout still apply. `EventSource` is not rewritten by the fetch
+  shim and remains outside it.
 
   One header is worth calling out: `Idempotency-Key` is forwarded unchanged,
   including on `POST`. For an upstream that supports it, reuse the same key for
@@ -474,7 +481,8 @@ both need a manifest grant:
 - **`externalOrigins`** adds an origin to the page's CSP so the browser calls it
   directly. Use it only for public, keyless APIs that allow cross-origin
   requests. WebSocket, `EventSource`, and `<img>`, `<form>`, and font loads
-  can't go through the proxy, so they need this route.
+  are not rewritten by the fetch shim, so they need this route. Server-sent
+  events consumed with `fetch` do go through the proxy.
 
 ### The fetch shim
 

@@ -1,10 +1,20 @@
 import { randomBytes } from "node:crypto";
-import { Readable } from "node:stream";
+import {
+  type ClientRequest,
+  type IncomingHttpHeaders,
+  type IncomingMessage,
+  type Server,
+  createServer,
+  request as httpRequest,
+} from "node:http";
+import type { AddressInfo } from "node:net";
+import { PassThrough, Readable } from "node:stream";
 import { request as undiciRequest } from "undici";
 import { afterEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { type JWTPayload, jwtVerify } from "jose";
 import { INSTRUCTION_AUDIENCE, INSTRUCTION_JWT_TYP, OUTCOME_HEADER } from "@azx-pbc/shared";
+import { buildApp as buildEgressApp } from "@azx-pbc/egress/app";
 import { buildApp } from "../app.js";
 import type { ProxiedOriginCredential } from "../registry/projection.js";
 import { testAuthConfig, testEdgeConfig } from "../test/config.js";
@@ -22,6 +32,7 @@ import { deriveInstructionKey } from "./instruction.js";
 import { MODEL_MAX, PATH_MAX } from "./usage.js";
 import {
   EgressProviderError,
+  HttpEgressProvider,
   type EgressProvider,
   type EgressRequest,
   type EgressResponse,
@@ -70,6 +81,13 @@ class FakeEgress implements EgressProvider {
   delayMs = 0;
   /** Set when the edge's signal fired while this call was still in flight. */
   abortedDuringCall = false;
+  /**
+   * Set when the edge's signal fires at any point, including after this fake
+   * already returned the response. A client disconnecting mid-stream aborts
+   * the signal while `proxy()` has long since resolved, so `abortedDuringCall`
+   * cannot observe it.
+   */
+  signalAborted = false;
   /** Extra response headers egress "returns", on top of the content type. */
   responseHeaders: Record<string, string | string[]> = {};
   /** When set, the forward rejects with it after recording the call. */
@@ -81,18 +99,14 @@ class FakeEgress implements EgressProvider {
     // a client that hangs up mid-upload aborts while we are still draining, and
     // that has to be observable too.
     let settled = false;
-    if (req.signal.aborted) this.abortedDuringCall = true;
-    else {
-      req.signal.addEventListener(
-        "abort",
-        () => {
-          // Only while in flight: once we have answered, the edge tearing the
-          // request down is ordinary completion, not a cancelled call.
-          if (!settled) this.abortedDuringCall = true;
-        },
-        { once: true },
-      );
-    }
+    const onAbort = (): void => {
+      this.signalAborted = true;
+      // Only while in flight: once we have answered, the edge tearing the
+      // request down is ordinary completion, not a cancelled call.
+      if (!settled) this.abortedDuringCall = true;
+    };
+    if (req.signal.aborted) onAbort();
+    else req.signal.addEventListener("abort", onAbort, { once: true });
     if (this.drainRequest && req.body && typeof req.body !== "string") {
       for await (const chunk of req.body as Readable) this.drainedBytes += (chunk as Buffer).length;
     }
@@ -140,18 +154,19 @@ interface FetchEdge {
   usage: FakeUsageStore;
 }
 
-function buildFetchEdge(
-  opts: {
-    connections?: Map<string, ProxiedOriginCredential>;
-    requestsPerDay?: number | null;
-    withEgress?: boolean;
-    maxBodyBytes?: number;
-    usage?: FakeUsageStore;
-    /** Overrides the derived instruction key (a broken key makes the mint throw). */
-    instructionKey?: Buffer;
-  } = {},
-): FetchEdge {
-  const egress = new FakeEgress();
+interface BuildFetchEdgeOptions {
+  connections?: Map<string, ProxiedOriginCredential>;
+  requestsPerDay?: number | null;
+  maxBodyBytes?: number;
+  usage?: FakeUsageStore;
+  /** Overrides the derived instruction key (a broken key makes the mint throw). */
+  instructionKey?: Buffer;
+}
+
+function buildFetchEdgeWithEgress(
+  opts: BuildFetchEdgeOptions,
+  egress: EgressProvider | null,
+): { app: FastifyInstance; usage: FakeUsageStore } {
   const usage = opts.usage ?? new FakeUsageStore();
   const connections =
     opts.connections ??
@@ -183,16 +198,76 @@ function buildFetchEdge(
     sessions: new FakeSessionStore(),
     oidc: new FakeOidcClient(),
     usage,
-    egress: opts.withEgress === false ? null : egress,
-    instructionKey: opts.withEgress === false ? null : (opts.instructionKey ?? key),
+    egress,
+    instructionKey: egress === null ? null : (opts.instructionKey ?? key),
   });
   recordConformance(app);
+  return { app, usage };
+}
+
+function buildFetchEdge(opts: BuildFetchEdgeOptions & { withEgress?: boolean } = {}): FetchEdge {
+  const egress = new FakeEgress();
+  const { withEgress = true, ...rest } = opts;
+  const { app, usage } = buildFetchEdgeWithEgress(rest, withEgress ? egress : null);
   return { app, egress, usage };
 }
 
 async function decode(token: string): Promise<JWTPayload> {
   const { payload } = await jwtVerify(token, key, { typ: INSTRUCTION_JWT_TYP });
   return payload;
+}
+
+/** Open a real-socket GET and resolve once response headers arrive. */
+function openStream(
+  url: string,
+  headers: Record<string, string>,
+): { req: ClientRequest; response: Promise<IncomingMessage> } {
+  const req = httpRequest(url, { method: "GET", headers });
+  const response = new Promise<IncomingMessage>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      req.destroy();
+      reject(new Error("timed out waiting for response headers"));
+    }, 2_000);
+    req.once("response", (res) => {
+      clearTimeout(timer);
+      resolve(res);
+    });
+    req.once("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+  req.end();
+  return { req, response };
+}
+
+/** Read a response body until `marker` arrives, with the stream still open. */
+async function readUntil(res: IncomingMessage, marker: string): Promise<void> {
+  let seen = "";
+  let failure: Error | null = null;
+  const onData = (chunk: Buffer): void => {
+    seen += chunk.toString("utf8");
+  };
+  const onError = (err: Error): void => {
+    failure = err;
+  };
+  const onEnd = (): void => {
+    failure = new Error(`response stream ended before ${marker}`);
+  };
+  res.on("data", onData);
+  res.once("error", onError);
+  res.once("end", onEnd);
+  try {
+    await until(
+      () => seen.includes(marker) || failure !== null,
+      `the response chunk containing ${marker}`,
+    );
+    if (failure) throw failure;
+  } finally {
+    res.off("data", onData);
+    res.off("error", onError);
+    res.off("end", onEnd);
+  }
 }
 
 describe("/_api/fetch", () => {
@@ -1202,6 +1277,46 @@ describe("/_api/fetch over a real socket", () => {
     expect(egress.abortedDuringCall).toBe(false);
   });
 
+  it("streams text/event-stream chunks before stream end, forces no-store, and aborts egress on mid-stream disconnect", async () => {
+    const { app, egress } = buildFetchEdge();
+    const body = new PassThrough();
+    egress.responseBody = body;
+    egress.responseHeaders = {
+      "content-type": "text/event-stream",
+      "cache-control": "public, max-age=600",
+    };
+    try {
+      body.write("data: first\n\n");
+      await withServer(app, async (base) => {
+        const { req, response } = openStream(`${base}${URL_PATH}`, {
+          ...HOST,
+          origin: ORIGIN,
+        });
+        const res = await response;
+        expect(res.statusCode).toBe(200);
+        expect(res.headers["content-type"]).toContain("text/event-stream");
+        expect(res.headers["cache-control"]).toBe("no-store");
+
+        await readUntil(res, "data: first");
+        expect(body.writableEnded).toBe(false);
+        body.write("data: second\n\n");
+        await readUntil(res, "data: second");
+        expect(body.writableEnded).toBe(false);
+
+        res.on("error", () => {
+          // expected: the client socket is destroyed mid-response below
+        });
+        req.destroy();
+        await until(() => egress.signalAborted, "the egress signal to abort mid-stream");
+        // The response had already been returned; only the post-response
+        // observer sees the disconnect, not the in-flight one.
+        expect(egress.abortedDuringCall).toBe(false);
+      });
+    } finally {
+      if (!body.destroyed) body.destroy();
+    }
+  });
+
   it("aborts the egress call when the client hangs up mid-upload", async () => {
     // The reason the signal exists. `req.raw` is still mid-body here, so this
     // is the case a `req.aborted`-based guard would also catch.
@@ -1323,5 +1438,134 @@ describe("/_api/fetch over a real socket", () => {
     expect(usage.records).toContainEqual(
       expect.objectContaining({ capability: "fetch", outcome: "error", statusCode: null }),
     );
+  });
+});
+
+interface EventsUpstream {
+  origin: string;
+  receivedHeaders: () => IncomingHttpHeaders;
+  writeSecond: () => void;
+  responseClosed: () => boolean;
+  dropConnections: () => void;
+  close: () => Promise<void>;
+}
+
+/** A local HTTP upstream whose `/events` response stays open until the test
+ * writes its second event, and records the headers the request carried. */
+async function startEventsUpstream(): Promise<EventsUpstream> {
+  let headers: IncomingHttpHeaders = {};
+  let releaseSecond: (() => void) | null = null;
+  let closed = false;
+  const server: Server = createServer((req, res) => {
+    if (req.url !== "/events") {
+      res.writeHead(404).end();
+      return;
+    }
+    headers = req.headers;
+    res.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "public, max-age=600",
+    });
+    res.write("data: first\n\n");
+    releaseSecond = () => res.write("data: second\n\n");
+    res.once("close", () => {
+      closed = true;
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return {
+    origin,
+    receivedHeaders: () => headers,
+    writeSecond: () => {
+      if (!releaseSecond) throw new Error("the upstream never received /events");
+      releaseSecond();
+    },
+    responseClosed: () => closed,
+    dropConnections: () => server.closeAllConnections(),
+    close: async () => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+describe("/_api/fetch assembled across real edge -> HttpEgressProvider -> egress -> upstream", () => {
+  it("forwards Idempotency-Key, streams SSE chunks with no-store, and propagates a mid-stream disconnect to the upstream", async () => {
+    const upstream = await startEventsUpstream();
+    try {
+      const egressApp = buildEgressApp({
+        config: {
+          port: 0,
+          host: "127.0.0.1",
+          databaseUrl: "postgresql://unused",
+          statementTimeoutMs: 5_000,
+          providersReconcileIntervalMs: 60_000,
+          retireSweepIntervalMs: 60_000,
+          instructionSecret: secret,
+          exchangeSecret: Buffer.alloc(32),
+          limits: { maxBodyBytes: 1024 * 1024, timeoutMs: 120_000 },
+          llmDestinations: [],
+          managedIdentityConnections: [],
+          allowPrivate: true,
+          allowInsecureConnection: true,
+        },
+        resolver: null,
+        instructionKey: key,
+        burnStore: null,
+      });
+      await withServer(egressApp, async (egressBase) => {
+        const provider = new HttpEgressProvider(egressBase, { timeoutMs: 120_000 });
+        try {
+          const { app } = buildFetchEdgeWithEgress(
+            {
+              connections: new Map<string, ProxiedOriginCredential>([
+                [upstream.origin, { kind: "keyless" }],
+              ]),
+            },
+            provider,
+          );
+          await withServer(app, async (base) => {
+            const { req, response } = openStream(`${base}/_api/fetch/${upstream.origin}/events`, {
+              ...HOST,
+              origin: ORIGIN,
+              "Idempotency-Key": "retry-1",
+              cookie: "__Host-session=live-session",
+              authorization: "Bearer app-supplied",
+            });
+            const res = await response;
+            expect(res.statusCode).toBe(200);
+            expect(res.headers["content-type"]).toContain("text/event-stream");
+            expect(res.headers["cache-control"]).toBe("no-store");
+
+            const headers = upstream.receivedHeaders();
+            expect(headers["idempotency-key"]).toBe("retry-1");
+            expect(headers.cookie).toBeUndefined();
+            expect(headers.authorization).toBeUndefined();
+
+            await readUntil(res, "data: first");
+            upstream.writeSecond();
+            await readUntil(res, "data: second");
+            expect(upstream.responseClosed()).toBe(false);
+
+            res.on("error", () => {
+              // expected: the client socket is destroyed mid-response below
+            });
+            req.destroy();
+            await until(
+              () => upstream.responseClosed(),
+              "the upstream response to close after the client disconnected",
+            );
+          });
+        } finally {
+          // Agent.close() waits for active responses. Drop the upstream first
+          // so a broken abort path cannot deadlock the test's own teardown.
+          upstream.dropConnections();
+          await provider.close();
+        }
+      });
+    } finally {
+      await upstream.close();
+    }
   });
 });
