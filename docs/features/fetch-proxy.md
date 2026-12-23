@@ -72,10 +72,12 @@ plaintext secrets or the public internet:
 4. **Header controls** — a **request-header safelist** (the app's
    `cookie`/`authorization` never go upstream: no session leak, no overriding the
    injected credential) plus a **response-header blocklist** (`set-cookie` and
-   friends stripped off the response). The response blocklist has tracked gaps
-   today — it omits `authorization`/`www-authenticate` (#7), the body caps read
-   only `content-length` (#8), and the injection path still accepts cleartext
-   `http://` (#11). (ADR-0005.) On the browser route the edge also strips
+   friends stripped off the response). `authorization` and every header the
+   injection recipe writes are stripped; `www-authenticate` remains so an
+   upstream challenge survives. Request and response bodies are capped while
+   streaming as well as by a declared `content-length`. Secret-backed and
+   delegated calls require `https` outside the explicit dev/test cleartext seam.
+   (ADR-0005.) On the browser route the edge also strips
    every upstream header that could let a cache store the response —
    `cache-control`, `expires`, `surrogate-control`, `cdn-cache-control` and
    `cloudflare-cdn-cache-control` (`RESPONSE_CACHE_HEADERS` in
@@ -83,6 +85,18 @@ plaintext secrets or the public internet:
    `cache-control: no-store` after copying the rest, so the response to a call
    that may have carried an injected credential is never cached. The jobs
    callback (`/internal/jobs/v1/fetch`) copies no upstream headers at all.
+
+   One safelisted header deserves a note: `idempotency-key` is forwarded
+   unchanged on any method, `POST` included. It is the standard IETF header a
+   REST API can use to deduplicate client retries of non-idempotent writes.
+   The platform does not generate, validate, store, or replay a key, and the
+   header never triggers a platform retry. Choosing whether to retry is the
+   app's decision, apart from the bounded service-account authentication
+   recovery described in `secrets-and-connections.md` (Recovery and replay
+   limits). The forwarded set is `REQUEST_HEADER_SAFELIST` in
+   `packages/shared/src/fetch.ts`, the single lowercase list both hops look up
+   against Node's lowercased request header names; the route contracts describe
+   it from that constant, so this page does not duplicate the names.
 5. **Stream** the upstream response straight back through the edge to the
    browser; never buffered.
 
@@ -153,6 +167,46 @@ secret), approve it, then from the app:
 const r = await fetch("/_api/fetch/https://api.github.com/users/octocat");
 const user = await r.json(); // proxied, audited; no CSP exception needed
 ```
+
+## Streaming responses (Server-Sent Events)
+
+Responses stream back through egress and the edge without buffering, so a
+`text/event-stream` response from a proxied origin arrives incrementally as the
+upstream writes it. The edge sends `cache-control: no-store` on every proxied
+response and strips the upstream cache headers, including on a streamed
+response. The existing request and response body caps still apply while a body
+streams, so a response cannot stream past the cap.
+
+Consume server-sent events through `fetch` and the response body reader. The
+transparent shim patches `fetch` and `XMLHttpRequest` only. `EventSource` is
+not patched and its subscriptions are outside the shim, so use `fetch` with a
+reader for a streamed response through the proxy. This example logs transport
+chunks to show incremental delivery. Feed them to an SSE parser in a real app;
+network chunks are not event boundaries.
+
+```js
+const controller = new AbortController();
+const res = await fetch("/_api/fetch/https://api.example/events", {
+  headers: { accept: "text/event-stream" },
+  signal: controller.signal,
+});
+const reader = res.body.getReader();
+const decoder = new TextDecoder();
+for (;;) {
+  const { done, value } = await reader.read();
+  if (done) break;
+  console.log(decoder.decode(value, { stream: true }));
+}
+const tail = decoder.decode();
+if (tail) console.log(tail);
+```
+
+Calling `controller.abort()` or cancelling the reader closes the response and
+propagates the disconnect to the upstream request through egress, so an
+upstream stops producing events for a caller that has gone. A stream that stays
+idle for 120 seconds hits the default fetch and egress inactivity timeouts, so
+have the upstream send a periodic event or comment to keep the connection
+active.
 
 ## Transparent shim (zero-edit adoption)
 
@@ -511,8 +565,10 @@ build well:
   string prefix that is codemod-able (a POST-envelope design was rejected because
   it forces a full rewrite); (2) the opt-in shim above; (3) CSP-origin grants and
   the fetch proxy as "one knob, two settings" (`mode: direct|proxy`). Shim scope
-  is **HTTP request/response only** — out of scope by design: WebSocket,
-  EventSource/SSE, and `<img>`/`<form>`/font loads.
+  is **HTTP request/response only**. Out of scope by design: WebSocket,
+  `EventSource` (its subscriptions are not rewritten by the shim), and
+  `<img>`/`<form>`/font loads. Server-sent events consumed through `fetch` are
+  an ordinary streamed response and pass through `/_api/fetch`.
 - **SSRF gotchas.** `undici.request` (v7) follows a redirect only if a `redirect`
   interceptor is composed onto the dispatcher; egress composes none, so a `302` to
   IMDS is returned as data, never chased — and `Location` is stripped from the

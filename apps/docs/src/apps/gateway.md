@@ -447,25 +447,46 @@ both need a manifest grant:
   const r = await fetch("/_api/fetch/https://api.github.com/repos/vercel/next.js");
   ```
 
-  The method, headers, and body pass through. The platform:
+  The method, safelisted request headers, and body pass through. The
+  [generated API reference](./api-reference) lists the forwarded headers. The
+  platform:
   - injects the origin's stored `connection` credential, or the signed-in
     user's own token for a provider-bound origin (see
     [Connected accounts](./connected-accounts));
   - blocks private, loopback, and cloud-metadata addresses;
   - refuses redirects;
-  - streams the response back with `Cache-Control: no-store`, dropping the
-    upstream's own cache headers (`Cache-Control`, `Expires`, and the
-    CDN-targeted ones).
+  - streams the response back incrementally without buffering, with
+    `Cache-Control: no-store`, dropping the upstream's own cache headers
+    (`Cache-Control`, `Expires`, and the CDN-targeted ones).
 
   The app's own `cookie` and `authorization` headers are never forwarded. Calls
   are always audited and metered. The [daily request cap](./manifest#daily-limits)
   (`fetch.requestsPerDay`) is optional. If you omit it, the proxy has no daily
   request cap.
 
-- **`externalOrigins`** adds an origin to the page's CSP so the browser calls it
-  directly. Use it only for public, keyless APIs that allow cross-origin
-  requests. WebSocket, `EventSource`, and `<img>`, `<form>`, and font loads
-  can't go through the proxy, so they need this route.
+  Server-sent events work through the proxy as a normal streamed response.
+  Consume them with `fetch` and `response.body.getReader()`. Cancelling the
+  fetch with `AbortController` or cancelling the reader closes the stream and
+  propagates the disconnect upstream. The body cap and the default 120 second
+  inactivity timeout still apply. `EventSource` is not rewritten by the fetch
+  shim and remains outside it.
+
+  One header is worth calling out: `Idempotency-Key` is forwarded unchanged,
+  including on `POST`. For an upstream that supports it, reuse the same key for
+  retries of one logical create or update so the upstream can deduplicate them.
+  The platform never generates, stores, or replays a key, and the header never
+  makes it retry a call. Choosing whether to retry is yours, apart from the
+  bounded service-account authentication recovery described below.
+
+- **`externalOrigins`** adds an origin to the page's `connect-src` and
+  `img-src` CSP directives so the browser calls it directly. Use it only for
+  public, keyless APIs that allow cross-origin requests. WebSocket and direct
+  `EventSource` URLs are not rewritten by the fetch shim, so they need this
+  route. Server-sent events consumed with `fetch` do go through the proxy;
+  `EventSource` is not a supported way to consume them through it, because
+  reconnect `Last-Event-ID` is not forwarded. Image, form, and font loads are
+  outside the shim; `img-src` takes this grant, `form-action` stays `'self'`,
+  and `font-src` keeps its fixed list.
 
 ### The fetch shim
 

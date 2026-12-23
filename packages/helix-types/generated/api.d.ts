@@ -330,7 +330,7 @@ export interface paths {
      * Proxy a GET request to an external origin
      * @description Calls an external origin the app's manifest grants, through the platform. Put the whole target URL after the prefix, either raw or percent-encoded: `fetch('/_api/fetch/https://api.example.com/v1/items?q=1')`. The call is same-origin, so it needs no CSP change. When the grant has a connection secret or a delegated user connection, the platform adds the credential; the app never sees it.
      *
-     *     The method, the body and these request headers are forwarded: `accept`, `accept-language`, `anthropic-version`, `content-type`, `if-modified-since`, `if-none-match`, `user-agent`. Every other header, `Cookie` and `Authorization` included, is dropped. The edge also reads `Origin` (it must be the app's own, a CSRF check), the session cookie, and `Content-Length` (a declared body over the size cap is refused before the call).
+     *     The method, the body and these request headers are forwarded: `accept`, `accept-language`, `anthropic-version`, `content-type`, `idempotency-key`, `if-modified-since`, `if-none-match`, `user-agent`. Every other header, `Cookie` and `Authorization` included, is dropped. The edge also reads `Origin` (it must be the app's own, a CSRF check), the session cookie, and `Content-Length` (a declared body over the size cap is refused before the call).
      *
      *     The upstream's response comes back with its own status, headers and body, streamed. The platform removes `Set-Cookie`, `Location`, credential and hop-by-hop headers, and caching headers, and answers `Cache-Control: no-store`. Upstream redirects are not followed. A body over the size cap is truncated, because the status is already sent.
      *
@@ -343,7 +343,7 @@ export interface paths {
      * Proxy a PUT request to an external origin
      * @description Calls an external origin the app's manifest grants, through the platform. Put the whole target URL after the prefix, either raw or percent-encoded: `fetch('/_api/fetch/https://api.example.com/v1/items?q=1')`. The call is same-origin, so it needs no CSP change. When the grant has a connection secret or a delegated user connection, the platform adds the credential; the app never sees it.
      *
-     *     The method, the body and these request headers are forwarded: `accept`, `accept-language`, `anthropic-version`, `content-type`, `if-modified-since`, `if-none-match`, `user-agent`. Every other header, `Cookie` and `Authorization` included, is dropped. The edge also reads `Origin` (it must be the app's own, a CSRF check), the session cookie, and `Content-Length` (a declared body over the size cap is refused before the call).
+     *     The method, the body and these request headers are forwarded: `accept`, `accept-language`, `anthropic-version`, `content-type`, `idempotency-key`, `if-modified-since`, `if-none-match`, `user-agent`. Every other header, `Cookie` and `Authorization` included, is dropped. The edge also reads `Origin` (it must be the app's own, a CSRF check), the session cookie, and `Content-Length` (a declared body over the size cap is refused before the call).
      *
      *     The upstream's response comes back with its own status, headers and body, streamed. The platform removes `Set-Cookie`, `Location`, credential and hop-by-hop headers, and caching headers, and answers `Cache-Control: no-store`. Upstream redirects are not followed. A body over the size cap is truncated, because the status is already sent.
      *
@@ -356,7 +356,7 @@ export interface paths {
      * Proxy a POST request to an external origin
      * @description Calls an external origin the app's manifest grants, through the platform. Put the whole target URL after the prefix, either raw or percent-encoded: `fetch('/_api/fetch/https://api.example.com/v1/items?q=1')`. The call is same-origin, so it needs no CSP change. When the grant has a connection secret or a delegated user connection, the platform adds the credential; the app never sees it.
      *
-     *     The method, the body and these request headers are forwarded: `accept`, `accept-language`, `anthropic-version`, `content-type`, `if-modified-since`, `if-none-match`, `user-agent`. Every other header, `Cookie` and `Authorization` included, is dropped. The edge also reads `Origin` (it must be the app's own, a CSRF check), the session cookie, and `Content-Length` (a declared body over the size cap is refused before the call).
+     *     The method, the body and these request headers are forwarded: `accept`, `accept-language`, `anthropic-version`, `content-type`, `idempotency-key`, `if-modified-since`, `if-none-match`, `user-agent`. Every other header, `Cookie` and `Authorization` included, is dropped. The edge also reads `Origin` (it must be the app's own, a CSRF check), the session cookie, and `Content-Length` (a declared body over the size cap is refused before the call).
      *
      *     The upstream's response comes back with its own status, headers and body, streamed. The platform removes `Set-Cookie`, `Location`, credential and hop-by-hop headers, and caching headers, and answers `Cache-Control: no-store`. Upstream redirects are not followed. A body over the size cap is truncated, because the status is already sent.
      *
@@ -369,7 +369,7 @@ export interface paths {
      * Proxy a DELETE request to an external origin
      * @description Calls an external origin the app's manifest grants, through the platform. Put the whole target URL after the prefix, either raw or percent-encoded: `fetch('/_api/fetch/https://api.example.com/v1/items?q=1')`. The call is same-origin, so it needs no CSP change. When the grant has a connection secret or a delegated user connection, the platform adds the credential; the app never sees it.
      *
-     *     The method, the body and these request headers are forwarded: `accept`, `accept-language`, `anthropic-version`, `content-type`, `if-modified-since`, `if-none-match`, `user-agent`. Every other header, `Cookie` and `Authorization` included, is dropped. The edge also reads `Origin` (it must be the app's own, a CSRF check), the session cookie, and `Content-Length` (a declared body over the size cap is refused before the call).
+     *     The method, the body and these request headers are forwarded: `accept`, `accept-language`, `anthropic-version`, `content-type`, `idempotency-key`, `if-modified-since`, `if-none-match`, `user-agent`. Every other header, `Cookie` and `Authorization` included, is dropped. The edge also reads `Origin` (it must be the app's own, a CSRF check), the session cookie, and `Content-Length` (a declared body over the size cap is refused before the call).
      *
      *     The upstream's response comes back with its own status, headers and body, streamed. The platform removes `Set-Cookie`, `Location`, credential and hop-by-hop headers, and caching headers, and answers `Cache-Control: no-store`. Upstream redirects are not followed. A body over the size cap is truncated, because the status is already sent.
      *
@@ -382,7 +382,7 @@ export interface paths {
      * Proxy a OPTIONS request to an external origin
      * @description Calls an external origin the app's manifest grants, through the platform. Put the whole target URL after the prefix, either raw or percent-encoded: `fetch('/_api/fetch/https://api.example.com/v1/items?q=1')`. The call is same-origin, so it needs no CSP change. When the grant has a connection secret or a delegated user connection, the platform adds the credential; the app never sees it.
      *
-     *     The method, the body and these request headers are forwarded: `accept`, `accept-language`, `anthropic-version`, `content-type`, `if-modified-since`, `if-none-match`, `user-agent`. Every other header, `Cookie` and `Authorization` included, is dropped. The edge also reads `Origin` (it must be the app's own, a CSRF check), the session cookie, and `Content-Length` (a declared body over the size cap is refused before the call).
+     *     The method, the body and these request headers are forwarded: `accept`, `accept-language`, `anthropic-version`, `content-type`, `idempotency-key`, `if-modified-since`, `if-none-match`, `user-agent`. Every other header, `Cookie` and `Authorization` included, is dropped. The edge also reads `Origin` (it must be the app's own, a CSRF check), the session cookie, and `Content-Length` (a declared body over the size cap is refused before the call).
      *
      *     The upstream's response comes back with its own status, headers and body, streamed. The platform removes `Set-Cookie`, `Location`, credential and hop-by-hop headers, and caching headers, and answers `Cache-Control: no-store`. Upstream redirects are not followed. A body over the size cap is truncated, because the status is already sent.
      *
@@ -396,7 +396,7 @@ export interface paths {
      * Proxy a PATCH request to an external origin
      * @description Calls an external origin the app's manifest grants, through the platform. Put the whole target URL after the prefix, either raw or percent-encoded: `fetch('/_api/fetch/https://api.example.com/v1/items?q=1')`. The call is same-origin, so it needs no CSP change. When the grant has a connection secret or a delegated user connection, the platform adds the credential; the app never sees it.
      *
-     *     The method, the body and these request headers are forwarded: `accept`, `accept-language`, `anthropic-version`, `content-type`, `if-modified-since`, `if-none-match`, `user-agent`. Every other header, `Cookie` and `Authorization` included, is dropped. The edge also reads `Origin` (it must be the app's own, a CSRF check), the session cookie, and `Content-Length` (a declared body over the size cap is refused before the call).
+     *     The method, the body and these request headers are forwarded: `accept`, `accept-language`, `anthropic-version`, `content-type`, `idempotency-key`, `if-modified-since`, `if-none-match`, `user-agent`. Every other header, `Cookie` and `Authorization` included, is dropped. The edge also reads `Origin` (it must be the app's own, a CSRF check), the session cookie, and `Content-Length` (a declared body over the size cap is refused before the call).
      *
      *     The upstream's response comes back with its own status, headers and body, streamed. The platform removes `Set-Cookie`, `Location`, credential and hop-by-hop headers, and caching headers, and answers `Cache-Control: no-store`. Upstream redirects are not followed. A body over the size cap is truncated, because the status is already sent.
      *

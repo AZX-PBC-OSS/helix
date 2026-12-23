@@ -186,7 +186,9 @@ same-origin `/_api/fetch/…` path. No app code changes.
 
 It is **ergonomics, not a boundary**: delete or bypass it and you gain nothing — a direct call
 to a non-granted origin still dies on `connect-src 'self'`. It fails safe. Out of scope (it is an
-HTTP request/response proxy): WebSocket, EventSource/SSE, `<img>`/`<form>`/font loads.
+HTTP request/response proxy): WebSocket, `EventSource` (the shim does not rewrite its
+subscriptions), and `<img>`/`<form>`/font loads. Server-sent events consumed through `fetch` are
+a normal streamed response through `/_api/fetch`.
 
 ### 404 / 410 semantics
 
