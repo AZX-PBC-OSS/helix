@@ -39,7 +39,7 @@ describe("pricing", () => {
   });
 
   it("prices a model's cache reads at its own multiplier, not the platform default", () => {
-    // Fable 5.1 bills reads at 0.025x base input; every other model is 0.1x. A
+    // Fable 5.1 bills reads at 0.025x base input compared with Fable 5 at 0.1x. A
     // single global constant silently over-charged this model by 4x.
     const fable51 = costUsd({
       model: "claude-fable-5-1",
@@ -68,6 +68,29 @@ describe("pricing", () => {
         cacheCreationInputTokens: 1_000_000,
       }),
     ).toBeCloseTo(10 * CACHE_WRITE_MULTIPLIER, 9); // $12.50
+  });
+
+  it.each([
+    // Model, input, output and cache read in USD per million tokens.
+    ["claude-fable-5-2", 8, 40, 0.2],
+    ["claude-opus-5-6", 4, 20, 0.2],
+    ["claude-opus-5-5", 4, 20, 0.2],
+    ["claude-sonnet-5-6", 2, 10, 0.1],
+    ["claude-sonnet-5-5", 2, 10, 0.1],
+    ["claude-haiku-5-5", 0.1, 0.5, 0.01],
+    ["gpt-6.3-astra", 8, 40, 0.4],
+    ["gpt-6.2-astra", 8, 40, 0.4],
+    ["gpt-6.2-sol", 2, 10, 0.1],
+    ["gpt-6.1-sol", 2, 10, 0.1],
+    ["gpt-6-sol", 2, 10, 0.2],
+    ["gpt-6.1-terra", 1, 5, 0.05],
+    ["gpt-6-luna", 0.1, 0.5, 0.01],
+    ["gpt-5.6-sol", 5, 30, 0.5],
+  ] as const)("uses the standard rates for %s", (model, inputPerMTok, outputPerMTok, read) => {
+    expect(priceForModel(model)).toMatchObject({ inputPerMTok, outputPerMTok });
+    expect(
+      costUsd({ model, inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 100_000 }),
+    ).toBeCloseTo(read / 10, 9);
   });
 
   it("treats absent cache counts as zero (no double-counting)", () => {

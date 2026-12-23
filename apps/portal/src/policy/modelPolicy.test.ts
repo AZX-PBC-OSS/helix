@@ -73,7 +73,7 @@ describe("servableLlmModels", () => {
   it("subtracts the blocklist from the heuristic result", () => {
     const p = modelPolicy({ PORTAL_LLM_MODEL_BLOCKLIST: "claude-fable-5, claude-fable-5-1" });
     const out = servableLlmModels(p, new Set(["anthropic", "openai"]));
-    expect(out).toEqual(CATALOG.filter((m) => !m.startsWith("claude-fable-5")));
+    expect(out).toEqual(CATALOG.filter((m) => m !== "claude-fable-5" && m !== "claude-fable-5-1"));
   });
 
   it("subtracts the blocklist from an explicit allowlist", () => {

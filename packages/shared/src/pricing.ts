@@ -7,11 +7,8 @@
  * price change is a map edit + redeploy — and historical figures move to the
  * current rate (an "estimated spend at today's rates" model, not frozen billing).
  *
- * **Cache-aware:** Anthropic bills the three input-token classes at different
- * rates — uncached input at 1x, a cache *write* at 1.25x (5-minute TTL), a cache
- * *read* at 0.1x (0.025x on Fable 5.1). Collapsing them into one number makes spend wrong for
- * cache-heavy apps, so `costUsd` prices each class separately. (Cache counts are
- * 0 until prompt caching is enabled — see apps/edge/src/gateway/provider.ts.)
+ * Cache reads use the model's multiplier. Five-minute Anthropic cache
+ * writes cost 1.25x the base input rate.
  */
 
 /**
@@ -29,13 +26,7 @@ export interface ModelPrice {
   outputPerMTok: number;
   /** Upstream that serves this model (routing + pricing share this fact). */
   provider: ModelProvider;
-  /**
-   * Cache-**read** rate as a multiple of `inputPerMTok`. Absent ⇒
-   * {@link CACHE_READ_MULTIPLIER} (0.1x), which is every model's rate except
-   * Claude Fable 5.1's 0.025x. It lives here rather than in a platform-wide
-   * constant because a vendor can reprice one model's cache tier alone — as
-   * Anthropic did — and a global constant would silently mis-price it.
-   */
+  /** Fraction of the input price billed for cache reads. Defaults to 0.1. */
   cacheReadMultiplier?: number;
   /**
    * OpenAI reasoning models — the o-series and everything from GPT-5 on: they take
@@ -63,6 +54,14 @@ export interface ModelPrice {
   structuredOutputs?: boolean;
 }
 
+const claude5 = { provider: "anthropic", structuredOutputs: true } as const;
+const gpt6 = {
+  provider: "openai",
+  reasoning: true,
+  minCompletionTokens: 25_000,
+  structuredOutputs: true,
+} as const;
+
 /**
  * Current catalog rates (USD / 1M tokens). Update here on a pricing change and
  * redeploy. Keys are the exact model ids apps request.
@@ -77,23 +76,33 @@ export interface ModelPrice {
  * overlap between the `claude-*` and `gpt-*`/`o*` families, so a flat table is
  * unambiguous.
  *
- * Rates last verified against both vendors' published pricing pages on
- * **2026-09-14**. Both reprice without notice, so re-verify rather than trusting
- * this line's age. The `costUsd` cache classes are Anthropic cache semantics; the
- * OpenAI path reports 0 cache tokens today (`mapOpenAiStream` does not map
- * OpenAI's `cached_tokens`), so the cache multipliers don't apply to `gpt-*`/`o*`
- * — note that OpenAI's own cached-input discount is *not* a flat 0.1x either
- * (gpt-4o is 0.5x, gpt-4.1 0.25x, the current generation 0.1x), so mapping those
- * counts later means pricing them per model, not reusing the constant.
+ * Standard short-prompt rates checked 2026-12-23. The gateway uses flat
+ * per-token estimates and does not split OpenAI cache counts.
+ * https://platform.claude.com/docs/en/about-claude/pricing
+ * https://developers.openai.com/api/docs/pricing.md
  */
 export const MODEL_PRICING: Record<string, ModelPrice> = {
-  // Anthropic. NB `structuredOutputs` is deliberately absent on 4-7/4-6/sonnet-4-6:
-  // structured outputs are supported on the Fable 5 line, Opus 5, Sonnet 5, Opus 4.8
-  // and Haiku 4.5 but not on those three, so the flag is opt-in per model rather
-  // than per provider.
-  // Fable 5.1 sits above Fable 5 at the same per-token rate, but its cache *reads*
-  // bill at 0.025x base input rather than the 0.1x every other model uses — the
-  // one reason `cacheReadMultiplier` exists.
+  "claude-fable-5-2": {
+    ...claude5,
+    inputPerMTok: 8,
+    outputPerMTok: 40,
+    cacheReadMultiplier: 0.025,
+  },
+  "claude-opus-5-6": { ...claude5, inputPerMTok: 4, outputPerMTok: 20, cacheReadMultiplier: 0.05 },
+  "claude-sonnet-5-6": {
+    ...claude5,
+    inputPerMTok: 2,
+    outputPerMTok: 10,
+    cacheReadMultiplier: 0.05,
+  },
+  "claude-haiku-5-5": { ...claude5, inputPerMTok: 0.1, outputPerMTok: 0.5 },
+  "claude-opus-5-5": { ...claude5, inputPerMTok: 4, outputPerMTok: 20, cacheReadMultiplier: 0.05 },
+  "claude-sonnet-5-5": {
+    ...claude5,
+    inputPerMTok: 2,
+    outputPerMTok: 10,
+    cacheReadMultiplier: 0.05,
+  },
   "claude-fable-5-1": {
     inputPerMTok: 10,
     outputPerMTok: 50,
@@ -131,9 +140,6 @@ export const MODEL_PRICING: Record<string, ModelPrice> = {
   "claude-opus-4-7": { inputPerMTok: 5, outputPerMTok: 25, provider: "anthropic" },
   "claude-opus-4-6": { inputPerMTok: 5, outputPerMTok: 25, provider: "anthropic" },
   "claude-sonnet-4-6": { inputPerMTok: 3, outputPerMTok: 15, provider: "anthropic" },
-  // Near-term churn: haiku-4-5's only two Foundry versions both stop serving
-  // 2026-10-19 (measured eastus2 2026-09-16). Not a cut — first-party serving
-  // is unaffected — but expect the Foundry deployments to need a successor.
   "claude-haiku-4-5": {
     inputPerMTok: 1,
     outputPerMTok: 5,
@@ -149,6 +155,13 @@ export const MODEL_PRICING: Record<string, ModelPrice> = {
   // one thing here: send `max_completion_tokens`, not `max_tokens`. OpenAI has
   // deprecated `max_tokens` outright and reasoning models reject it, so the flag is
   // the forward-compatible setting even where a model would still accept both.
+  "gpt-6.3-astra": { ...gpt6, inputPerMTok: 8, outputPerMTok: 40, cacheReadMultiplier: 0.05 },
+  "gpt-6.2-sol": { ...gpt6, inputPerMTok: 2, outputPerMTok: 10, cacheReadMultiplier: 0.05 },
+  "gpt-6.1-terra": { ...gpt6, inputPerMTok: 1, outputPerMTok: 5, cacheReadMultiplier: 0.05 },
+  "gpt-6-luna": { ...gpt6, inputPerMTok: 0.1, outputPerMTok: 0.5, toolsRequireNoReasoning: true },
+  "gpt-6.2-astra": { ...gpt6, inputPerMTok: 8, outputPerMTok: 40, cacheReadMultiplier: 0.05 },
+  "gpt-6.1-sol": { ...gpt6, inputPerMTok: 2, outputPerMTok: 10, cacheReadMultiplier: 0.05 },
+  "gpt-6-sol": { ...gpt6, inputPerMTok: 2, outputPerMTok: 10, toolsRequireNoReasoning: true },
   "gpt-6-astra": {
     inputPerMTok: 10,
     outputPerMTok: 50,
@@ -158,8 +171,8 @@ export const MODEL_PRICING: Record<string, ModelPrice> = {
     structuredOutputs: true,
   },
   "gpt-5.6-sol": {
-    inputPerMTok: 4,
-    outputPerMTok: 20,
+    inputPerMTok: 5,
+    outputPerMTok: 30,
     provider: "openai",
     reasoning: true,
     minCompletionTokens: 25_000,
@@ -208,7 +221,6 @@ export const MODEL_PRICING: Record<string, ModelPrice> = {
     structuredOutputs: true,
   },
   // Previous generations, kept curated so a deployed app's manifest keeps working.
-  // Rates re-verified 2026-09-14 and unchanged.
   //
   // `gpt-4o-mini`, `o3` and `o4-mini` were deliberately cut (2026-09-16) rather
   // than retained on that principle: Azure AI Foundry's RP refuses any model
@@ -232,11 +244,7 @@ export const MODEL_PRICING: Record<string, ModelPrice> = {
   },
 };
 
-/**
- * Default cache-read rate: 0.1x the base input rate. A model that bills reads
- * differently overrides it with `ModelPrice.cacheReadMultiplier` (today only
- * Claude Fable 5.1, at 0.025x).
- */
+/** Models with a different cache-read rate override this in the catalogue. */
 export const CACHE_READ_MULTIPLIER = 0.1;
 /** Cache-write tokens bill at 1.25x the base input rate (5-minute TTL — our default). */
 export const CACHE_WRITE_MULTIPLIER = 1.25;
