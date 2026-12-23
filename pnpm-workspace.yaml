@@ -36,13 +36,15 @@ allowBuilds:
 #   mysql2 — GHSA-3f6p-5ww8-9rcr, a rogue server forces an auth-plugin
 #   downgrade to mysql_clear_password and harvests the password in plaintext
 #   (fixed in 3.22.0), and GHSA-rgwj-5xj2-c3m3, unbounded zlib inflate in the
-#   compressed-protocol handler (fixed in 3.23.1). `prisma` exact-pins 3.15.3
+#   compressed-protocol handler (fixed in 3.23.1). GHSA-f763-mv98-7rv9
+#   affects text queries when MySQL uses NO_BACKSLASH_ESCAPES (SQL injection,
+#   fixed in 3.25.0). `prisma` exact-pins 3.15.3
 #   in 7.9.1 and 7.10.0 alike, so no `pnpm update` reaches it. It is the CLI's
 #   MySQL driver, loaded only for a `mysql://` datasource; the portal builds a
 #   PrismaPg adapter (src/db/client.ts), so no running service ever loads it —
 #   but it does ship, because apps/portal/Dockerfile installs without --prod
 #   (tsx and the prisma CLI run in the image) and copies /app wholesale into
-#   the runtime stage. Drop once prisma's own pin moves past 3.23.1.
+#   the runtime stage. Drop once prisma requires at least 3.25.0.
 #   vite — GHSA-4w7w-66w2-5vf9 (path traversal, optimized-deps .map),
 #   GHSA-fx2h-pf6j-xcff (fs.deny bypass, Windows), GHSA-v6wh-96g9-6wx3
 #   (launch-editor NTLMv2 leak): all dev-server, all patched in 6.4.3+.
@@ -92,7 +94,7 @@ overrides:
   "@prisma/config>effect": 3.22.1
   brace-expansion: ^5.0.12
   deepmerge-ts: ^8.0.1
-  mysql2: ^3.24.3
+  mysql2: ^3.25.0
   "vitepress>vite": ^6.4.6
   "@azure/identity>@azure/msal-node": ^7.1.2
   "minimatch@>=7.0.0 <11.0.8": ^11.0.8
