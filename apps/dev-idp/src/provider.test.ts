@@ -1,3 +1,4 @@
+import { get } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startDevIdp, type RunningDevIdp } from "./start.js";
 import {
@@ -31,6 +32,39 @@ afterAll(async () => {
 });
 
 describe("discovery", () => {
+  // Node's fetch supplies its own Host header. Use http.get to exercise the wire value.
+  function discoveryStatus(...hosts: string[]): Promise<number | undefined> {
+    return new Promise((resolve, reject) => {
+      const url = new URL("/.well-known/openid-configuration", idp.issuer);
+      const headers = hosts.flatMap((host) => ["Host", host]);
+      get(url, { headers }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      }).on("error", reject);
+    });
+  }
+
+  it("accepts the issuer host regardless of case", async () => {
+    expect(await discoveryStatus(new URL(idp.issuer).host.toUpperCase())).toBe(200);
+  });
+
+  it.each(["/", "\\", "?", "#"])(
+    "rejects a Host containing %s before discovery",
+    async (delimiter) => {
+      const authority = new URL(idp.issuer).host;
+      expect(await discoveryStatus("other.example" + delimiter + authority)).toBe(400);
+    },
+  );
+
+  it("rejects an unexpected hostname or port", async () => {
+    expect(await discoveryStatus("other.example:" + idp.port)).toBe(400);
+    expect(await discoveryStatus("localhost:1")).toBe(400);
+  });
+
+  it("rejects duplicate Host headers even when the first matches", async () => {
+    expect(await discoveryStatus(new URL(idp.issuer).host, "other.example")).toBe(400);
+  });
+
   it("serves a discovery document with the bound-port issuer", async () => {
     const res = await fetch(`${idp.issuer}/.well-known/openid-configuration`);
     expect(res.status).toBe(200);

@@ -31,11 +31,20 @@ export async function startDevIdp(opts: StartDevIdpOptions = {}): Promise<Runnin
   await once(server, "listening");
   const port = (server.address() as AddressInfo).port;
   const issuer = `http://${host}:${port}`;
+  const authority = new URL(issuer).host;
 
   const provider = buildProvider(issuer, opts);
   const oidcCallback = provider.callback();
 
   server.on("request", (req, res) => {
+    // oidc-provider builds URLs from Koa's request host. Compare the complete
+    // header before URL parsing can interpret a delimiter as part of the URL.
+    const hosts = req.headersDistinct.host;
+    if (hosts?.length !== 1 || hosts[0]?.toLowerCase() !== authority) {
+      res.writeHead(400).end();
+      return;
+    }
+
     const url = new URL(req.url ?? "/", issuer);
     void (async () => {
       if (!(await handleInteraction(provider, req, res, url))) {
