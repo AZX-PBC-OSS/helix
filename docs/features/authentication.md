@@ -48,6 +48,25 @@ Single-use is enforced two ways (defense in depth): the JWS `aud` check **and** 
 atomic `appId`+`tokenHash IS NULL` predicate — either alone defeats replay and audience
 confusion.
 
+### The consent return (a second use of `/callback`)
+
+The connection-consent flow ([connection-providers.md](./connection-providers.md), ADR-0031
+as amended) reuses the auth host's `/callback` route for a second, independent round-trip:
+a connect popup authenticates on the auth host before it is sent to a vendor's consent
+screen, so the platform knows which principal the completing browser belongs to.
+
+The two flows are kept apart by their cookie families. The consent round-trip stashes its
+state in a per-attempt `__Host-consent-oidc-<h(state)>` cookie carrying a JWS with its own
+type (`helix-consent-flow+jwt`, versus the login flow's `helix-flow+jwt`), so the two token
+kinds are not interchangeable. At `/callback` the consent branch runs first when the query
+`state` names a consent cookie or carries the consent-state marker; the marker lets a consent
+return render its fixed refusal even when the cookie is absent. An unmarked return without a
+consent cookie proceeds through the ordinary login flow exactly as described above. Neither
+branch clears or satisfies the other's cookie: a consent return never completes a login flow,
+and a login return never burns a consent cookie. The consent branch burns its own cookie,
+exchanges the IdP code, and calls the portal's bind route over the internal seam; its refusals
+render the consent flow's fixed pages.
+
 ### The session gate (`apps/edge/src/auth/gate.ts`)
 
 Navigations and APIs always read Postgres. A document lookup warms a per-replica

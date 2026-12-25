@@ -4,9 +4,16 @@ The real-browser acceptance lane for the OAuth-connections journey —
 ADR-0010 part 2, spec criteria 51–53. A real Chromium drives the assembled
 feature the way a user reaches it: a hosted app served by the real edge, the
 `window.helix.connect()` helper granted by the manifest, and a consent popup
-that travels start route → consult → fixture vendor → callback through the
-reverse proxy → egress exchange + seal → connection row → completion message →
-the app's own retry → the delegated call at the fixture's API destination.
+that travels start route → consult → auth-host consent entry → dev-IdP sign-in →
+portal bind → fixture vendor → callback through the reverse proxy → egress
+exchange + seal → connection row → completion message → the app's own retry →
+the delegated call at the fixture's API destination.
+
+The popup's identity proof is real: the lane's edge runs the production
+`OpenIdConnectClient` against the in-process dev IdP, registered for the lane's
+auth-host callback URI. Consent journeys complete real dev-IdP account
+selection through the IdP's picker; no fake OIDC client is wired into the
+browser composition.
 
 This lane is **not part of the vitest run**. It boots the real edge, portal,
 egress, dev IdP and fixture vendor in-process (the integration-suite
@@ -21,7 +28,7 @@ authorize screen), and drives a real browser.
 pnpm lane:connections            # = xvfb-run -a pnpm --filter @azx-pbc/connections-lane test
 # or, with playwright's own CLI passthrough (filters, --ui, …):
 xvfb-run -a pnpm --filter @azx-pbc/connections-lane test
-xvfb-run -a pnpm --filter @azx-pbc/connections-lane test -- --ui
+xvfb-run -a pnpm --filter @azx-pbc/connections-lane test --ui
 ```
 
 Headed under Xvfb is deliberate (see `playwright.config.ts`): with Playwright's
@@ -39,22 +46,29 @@ container's post-create pre-caches it).
 
 ## Journeys (spec criterion 53)
 
-| Journey                                                                    | Spec   | Where                                          |
-| -------------------------------------------------------------------------- | ------ | ---------------------------------------------- |
-| Explicit successful consent, Bearer placement                              | 52, 53 | `journeys.spec.ts`                             |
-| Explicit successful consent, named-header placement                        | 52, 53 | `journeys.spec.ts`                             |
-| Blocked opening (the real popup blocker)                                   | 25, 26 | `journeys.spec.ts`                             |
-| Denial (distinct outcome; keyboard-completable popup, managed focus)       | 25, 51 | `journeys.spec.ts`                             |
-| Cancellation (popup closed mid-journey → cancel ack)                       | 25, 29 | `journeys.spec.ts`                             |
-| Timeout (already-expired attempt, arranged via the row's expiry)           | 25     | `failures.spec.ts`                             |
-| Lost completion signaling (message dropped after save → status recovery)   | 29     | `failures.spec.ts`                             |
-| Forged success from the app's own window / the vendor's page               | 28     | `failures.spec.ts`                             |
-| COOP-hop consent success (severed opener, status-polling recovery)         | COOP   | `coopHop.spec.ts`                              |
-| COOP-hop manual close (focus-aware cancel acknowledgment)                  | COOP   | `coopHop.spec.ts`                              |
-| COOP-hop denial (severed vendor denial collapses to `cancelled`)           | COOP   | `coopHop.spec.ts`                              |
-| Cross-user status isolation (separate contexts, distinct principals)       | COOP   | `crossUser.spec.ts`                            |
-| No automatic replay + the app's explicit retry after success               | 31, 53 | `journeys.spec.ts` (network-level observation) |
-| Disconnection through the real My Connections page → `connection_required` | 43     | `my-connections.spec.ts`                       |
+| Journey                                                                                   | Spec   | Where                                          |
+| ----------------------------------------------------------------------------------------- | ------ | ---------------------------------------------- |
+| Explicit successful consent, Bearer placement                                             | 52, 53 | `journeys.spec.ts`                             |
+| Explicit successful consent, named-header placement                                       | 52, 53 | `journeys.spec.ts`                             |
+| Blocked opening (the real popup blocker)                                                  | 25, 26 | `journeys.spec.ts`                             |
+| Denial (distinct outcome; keyboard-completable popup, managed focus)                      | 25, 51 | `journeys.spec.ts`                             |
+| Cancellation (popup closed mid-journey → cancel ack)                                      | 25, 29 | `journeys.spec.ts`                             |
+| Timeout (already-expired attempt, arranged via the row's expiry)                          | 25     | `failures.spec.ts`                             |
+| Lost completion signaling (message dropped after save → status recovery)                  | 29     | `failures.spec.ts`                             |
+| Forged success from the app's own window / the vendor's page                              | 28     | `failures.spec.ts`                             |
+| Vendor COOP-hop consent success (severed opener, status-polling recovery)                 | COOP   | `coopHop.spec.ts`                              |
+| Vendor COOP-hop manual close (focus-aware cancel acknowledgment)                          | COOP   | `coopHop.spec.ts`                              |
+| Vendor COOP-hop denial (severed vendor denial collapses to `cancelled`)                   | COOP   | `coopHop.spec.ts`                              |
+| Cross-user status isolation (separate contexts, distinct principals)                      | COOP   | `crossUser.spec.ts`                            |
+| Another user's auth-host entry link refused without reaching the vendor; starter finishes | AUTH   | `consentBinding.spec.ts`                       |
+| Another browser's vendor callback burns the attempt; the starter's replay is refused      | AUTH   | `consentBinding.spec.ts`                       |
+| Wrong-account bind refusal: heading focus, keyboard retry, `prompt=select_account`        | A11Y   | `consentBinding.spec.ts`                       |
+| IdP COOP hop success (severed before vendor, status-polling recovery, delegated call)     | COOP   | `idpCoopHop.spec.ts`                           |
+| IdP COOP hop vendor denial (collapses to `cancelled`, zero exchange, start again)         | COOP   | `idpCoopHop.spec.ts`                           |
+| IdP COOP hop focus return + late vendor callback (cancelled, no exchange/save, retry)     | COOP   | `idpCoopHop.spec.ts`                           |
+| IdP COOP hop manual close + late vendor callback (cancelled, no exchange/save, retry)     | COOP   | `idpCoopHop.spec.ts`                           |
+| No automatic replay + the app's explicit retry after success                              | 31, 53 | `journeys.spec.ts` (network-level observation) |
+| Disconnection through the real My Connections page → `connection_required`                | 43     | `my-connections.spec.ts`                       |
 
 Determinism: waits are bounded condition polls, explicit popup interactions,
 or event barriers (Playwright's `expect.poll` and the lane's own bounded
@@ -75,7 +89,9 @@ cross-user journey adds a second dev-IdP fixture principal's session row for
 its separate browser context). The browser's token for the My Connections leg
 comes from a real OIDC login through the dev IdP; the edge session's `oid` is
 the fixture user's `oid`, so both planes agree on the principal without any row
-being supplied.
+being supplied. Consent popups authenticate at the dev IdP through the real
+account picker on first sign-in before the vendor redirect; a later connect in
+the same browser reuses that IdP session.
 
 Act (never arranged): every step of the consent journey, the delegated calls,
 the disconnection.
@@ -95,8 +111,10 @@ Every asserted hop is a real production join; none is supplied by the lane.
 
 ## CI
 
-The `browser-lane` job in `.github/workflows/ci.yml` runs this lane gated
-behind the `static` and `test` jobs, with Postgres provisioned the same way the
-test job provisions it, the chromium binary installed (+ cached) per run, and
-traces/screenshots/videos uploaded on failure. The fixture vendor and dev IdP
-are in-repo services booted by the lane itself — not containers.
+The `browser-lane` job in `.github/workflows/ci.yml` starts independently (it
+has no `needs`), alongside `static` and `test`, with Postgres provisioned the
+same way the test job provisions it, the Chromium binary installed (+ cached)
+per run, and traces/screenshots/videos uploaded on failure. The `package`,
+`package-types` and `images` jobs wait for `static`, `test` and `browser-lane`.
+CI remains Chromium-only; the fixture vendor and dev IdP are in-repo services
+booted by the lane itself, not containers.

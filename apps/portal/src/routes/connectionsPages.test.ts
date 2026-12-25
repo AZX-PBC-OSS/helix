@@ -1,78 +1,61 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { SignJWT } from "jose";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DevEnvelopeSecretStore } from "@azx-pbc/secret-store";
-import { startRecordingTelemetry, type RecordingTelemetry } from "@azx-pbc/telemetry/testing";
 import {
-  type ConsultRequest,
+  CONSENT_PROOF_HEADER,
   INTERNAL_AUDIENCE,
   INTERNAL_AUTH_HEADER,
   INTERNAL_JWT_TYP,
 } from "@azx-pbc/shared";
-import {
-  ATTR_CONSENT_OPERATION,
-  CONSENT_OPERATIONS,
-  INSTR_CONSENT_OPERATIONS,
-  SPAN_CONSENT_CONSULT,
-  SPAN_CONSENT_REDEEM,
-} from "@azx-pbc/shared/telemetry";
-import { connectionsCallbackUrl } from "../deployment.js";
-import { pkceChallenge } from "../connections/consent.js";
 import { deriveInternalKey, resolveInternalSecret } from "../internalJwt.js";
 import { buildTestApp, uniqueSlug, type TestApp } from "../test/harness.js";
 
 /**
- * The dev journey's nonce entry
- * (the auth-host page, portal-served, reached through the edge's
- * `/connections/*` proxy): one indivisible redemption of the consult's
- * single-use nonce, then a 302 straight to the vendor — and the fixed refusal
- * page for everything else. The consult that writes the attempt runs for real
- * (the internal route's contract with the `dev` identity), so the
- * redemption is proven against the row the real state machine wrote.
+ * The portal's consent callback route: internal-JWT gated (a direct call is a
+ * 401 that touches nothing), GET-only (HEAD is not exposed), and proof-aware
+ * (the browser binding header decides claim vs. burn).
  */
 
 const ADMIN_GROUP = "platform-admin";
 const OID_TAG = randomUUID().slice(0, 8);
-const devOid = `oid-entry-developer-${OID_TAG}`;
-const DEV_ORIGIN = "https://myapp.lovable.app";
-
-const CLIENT_ID = "planted-public-client-id";
+const userOid = `oid-callback-page-user-${OID_TAG}`;
+const CLIENT_ID = "page-fixture-client";
 const CLIENT_SECRET = "PLANTED-CLIENT-SECRET-VALUE";
-const DEV_BEARER = "PLANTED-DEV-BEARER-TOKEN-VALUE";
-
-const ENTRY_URL = "/connections/consent/start";
+const PROOF = "0123456789abcdef";
+const PROOF_HASH = createHash("sha256").update(PROOF).digest("base64url");
+const CALLBACK_URL = "/connections/callback";
 const CONSULT_URL = "/internal/connections/consult";
+const BIND_URL = "/internal/connections/bind";
+const ENTRY_URL = "/connections/consent/start";
 const INTERNAL_KEY = deriveInternalKey(resolveInternalSecret());
-
-/** The dev journey's handoff nonce — what the (edge) start route would mint. */
-function freshNonce(): string {
-  return randomBytes(32).toString("base64url");
-}
 
 const store = new DevEnvelopeSecretStore({ masterKey: randomBytes(32) });
 let sealedClientSecret = "";
-
 let t: TestApp;
 
 const createdProviderIds: string[] = [];
 const createdRefs: string[] = [];
 const createdSlugs: string[] = [];
 
-/** The everything-approved fixture in the DEV tier, seeded through the real routes. */
-async function seededDevReady(
-  tag: string,
-): Promise<{ slug: string; ref: string; providerId: string }> {
-  const ref = `e-${OID_TAG}-${tag}`;
-  const slug = uniqueSlug("entry");
+async function seededReady(tag: string): Promise<{
+  slug: string;
+  ref: string;
+  providerId: string;
+  appId: string;
+}> {
+  const ref = `p-${OID_TAG}-${tag}`;
+  const slug = uniqueSlug("page");
   createdRefs.push(ref);
   createdSlugs.push(slug);
   const created = await t.app.inject({
     method: "POST",
     url: "/api/v1/apps",
     headers: { authorization: "Bearer owner" },
-    payload: { slug, displayName: "Entry fixture", visibility: { mode: "internal" } },
+    payload: { slug, displayName: "Page fixture", visibility: { mode: "internal" } },
   });
   expect(created.statusCode).toBe(201);
+  const appId = created.json().id as string;
   const provider = await t.prisma.connectionProvider.create({
     data: {
       ref,
@@ -83,7 +66,7 @@ async function seededDevReady(
       requestedScopes: ["read"],
       apiOrigins: ["https://api.asana.com"],
       tokenPlacement: { kind: "header-bearer" },
-      env: "dev",
+      env: "prod",
       clientIdMaterial: await store.seal(CLIENT_ID),
       clientSecretMaterial: sealedClientSecret,
     },
@@ -108,41 +91,9 @@ async function seededDevReady(
     headers: { authorization: "Bearer admin" },
   });
   expect(approve.statusCode).toBe(200);
-  return { slug, ref, providerId: provider.id };
+  return { slug, ref, providerId: provider.id, appId };
 }
 
-/**
- * Run the REAL dev consult — the exact call the edge's dev start route makes
- * (identity kind `dev`: developerOid + the journey's single-use nonce) — and
- * return the attempt it wrote plus the nonce.
- */
-async function consultedAttempt(
-  fixture: { slug: string; ref: string; providerId: string },
-  nonce: string,
-  openerOrigin = DEV_ORIGIN,
-) {
-  const consultBody: ConsultRequest = {
-    identity: { kind: "dev", developerOid: devOid, nonce },
-    appSlug: fixture.slug,
-    providerRef: fixture.ref,
-    openerOrigin,
-    callbackUrl: "https://auth.example.test/connections/callback",
-  };
-  const res = await t.app.inject({
-    method: "POST",
-    url: CONSULT_URL,
-    headers: { [INTERNAL_AUTH_HEADER]: await mintToken(), "content-type": "application/json" },
-    payload: consultBody,
-  });
-  expect(res.statusCode).toBe(200);
-  expect(res.json().outcome).toBe("started");
-  const attempt = await t.prisma.connectionConsentAttempt.findUniqueOrThrow({
-    where: { nonce },
-  });
-  return { attempt, nonce };
-}
-
-/** Mint the internal JWT the edge writes (apps/edge/src/internalJwt.ts shape). */
 function mintToken(): Promise<string> {
   return new SignJWT({})
     .setProtectedHeader({ alg: "HS256", typ: INTERNAL_JWT_TYP })
@@ -150,6 +101,49 @@ function mintToken(): Promise<string> {
     .setIssuedAt()
     .setExpirationTime("30s")
     .sign(INTERNAL_KEY);
+}
+
+async function authedJson(): Promise<Record<string, string>> {
+  return {
+    [INTERNAL_AUTH_HEADER]: await mintToken(),
+    "content-type": "application/json",
+  };
+}
+
+async function consult(
+  fixture: { slug: string; ref: string },
+  nonce: string,
+): Promise<{ state: string; nonce: string; authorizeUrl: string }> {
+  const res = await t.app.inject({
+    method: "POST",
+    url: CONSULT_URL,
+    headers: await authedJson(),
+    payload: {
+      identity: { kind: "user", userOid, nonce },
+      appSlug: fixture.slug,
+      providerRef: fixture.ref,
+      openerOrigin: "https://app.example.test",
+      callbackUrl: "https://auth.example.test/connections/callback",
+    },
+  });
+  expect(res.statusCode).toBe(200);
+  const authorizeUrl = res.json().authorizeUrl as string;
+  return {
+    state: new URL(authorizeUrl).searchParams.get("state") as string,
+    nonce,
+    authorizeUrl,
+  };
+}
+
+async function bind(nonce: string): Promise<void> {
+  const res = await t.app.inject({
+    method: "POST",
+    url: BIND_URL,
+    headers: await authedJson(),
+    payload: { nonce, userOid, bindingHash: PROOF_HASH },
+  });
+  expect(res.statusCode).toBe(200);
+  expect(res.json()).toMatchObject({ outcome: "bound" });
 }
 
 beforeAll(async () => {
@@ -161,7 +155,7 @@ beforeAll(async () => {
         {
           verify: async (token) =>
             token === "owner"
-              ? { oid: devOid, sub: "owner@azx.io", via: "oidc", groups: [] }
+              ? { oid: userOid, sub: "owner@azx.io", via: "oidc", groups: [] }
               : token === "admin"
                 ? { oid: "oid-admin", sub: "admin@azx.io", via: "oidc", groups: [ADMIN_GROUP] }
                 : null,
@@ -178,6 +172,7 @@ afterAll(async () => {
   await t.prisma.connectionConsentAttempt.deleteMany({
     where: { providerId: { in: createdProviderIds } },
   });
+  await t.prisma.auditEvent.deleteMany({ where: { actor: { in: [userOid] } } });
   await t.prisma.userConnection.deleteMany({
     where: { providerId: { in: createdProviderIds } },
   });
@@ -187,204 +182,91 @@ afterAll(async () => {
   await t.close();
 });
 
-describe("the nonce entry redeems once and 302s to the vendor", () => {
-  it("first open: redeemed, redirected — the URL carries state and the S256 challenge only", async () => {
-    const fixture = await seededDevReady("open");
-    const nonce = freshNonce();
-    const { attempt } = await consultedAttempt(fixture, nonce);
-
-    const res = await t.app.inject({ method: "GET", url: `${ENTRY_URL}?nonce=${nonce}` });
-    expect(res.statusCode).toBe(302);
-    expect(res.headers["cache-control"]).toBe("no-store");
-    expect(res.headers["referrer-policy"]).toBe("no-referrer");
-
-    // The redirect target is the vendor authorize URL RE-DERIVED at
-    // redemption from the portal's stored attempt data: the provider row's
-    // configuration plus the
-    // attempt's state and PKCE challenge.
-    const target = new URL(res.headers["location"] as string);
-    expect(target.origin).toBe("https://vendor.example");
-    expect(target.pathname).toBe("/oauth/authorize");
-    expect(target.searchParams.get("state")).toBe(attempt.state);
-    expect(target.searchParams.get("client_id")).toBe(CLIENT_ID);
-    expect(target.searchParams.get("redirect_uri")).toBe(connectionsCallbackUrl());
-    expect(target.searchParams.get("code_challenge_method")).toBe("S256");
-    // The challenge is derived FROM the stored verifier — which itself never
-    // appears in any URL.
-    expect(target.searchParams.get("code_challenge")).toBe(pkceChallenge(attempt.codeVerifier));
-    expect(target.toString()).not.toContain(attempt.codeVerifier);
-    expect(target.toString()).not.toContain(DEV_BEARER);
-
-    // The attempt survives — the callback still redeems it by state.
-    expect(await t.prisma.connectionConsentAttempt.findUnique({ where: { nonce } })).not.toBeNull();
+describe("route surface", () => {
+  it("serves no nonce entry route", async () => {
+    const res = await t.app.inject({ url: `${ENTRY_URL}?nonce=0123456789abcdef` });
+    expect(res.statusCode).toBe(404);
   });
 
-  it("second open: the same URL is refused — the nonce is single-use", async () => {
-    const fixture = await seededDevReady("replay");
-    const nonce = freshNonce();
-    await consultedAttempt(fixture, nonce);
-
-    const first = await t.app.inject({ method: "GET", url: `${ENTRY_URL}?nonce=${nonce}` });
-    expect(first.statusCode).toBe(302);
-
-    const replay = await t.app.inject({ method: "GET", url: `${ENTRY_URL}?nonce=${nonce}` });
-    expect(replay.statusCode).toBe(200);
-    expect(replay.headers["location"]).toBeUndefined();
-    // The fixed refusal page: content, no scripts, nothing echoed.
-    expect(replay.body).toContain("isn't valid anymore");
-    expect(replay.body).not.toContain(nonce);
-    expect(replay.headers["content-security-policy"]).toContain("default-src 'none'");
-  });
-});
-
-describe("the attempt keys to the developer identity in the dev environment", () => {
-  it("row level: developerOid as the principal, env dev, the validated Origin as opener", async () => {
-    const fixture = await seededDevReady("row");
-    const nonce = freshNonce();
-    await consultedAttempt(fixture, nonce);
-
-    const attempt = await t.prisma.connectionConsentAttempt.findUniqueOrThrow({
-      where: { nonce },
-    });
-    // The saved consent keys to the dev token's developer identity with
-    // env: dev (the resolution-tier isolation is by identity kind).
-    expect(attempt.userOid).toBe(devOid);
-    expect(attempt.env).toBe("dev");
-    // The opener origin is the dev caller's VALIDATED Origin — the value the
-    // completion message targets; the consult stores it verbatim.
-    expect(attempt.openerOrigin).toBe(DEV_ORIGIN);
-    // It is a dev-tier attempt through and through: the provider resolved in
-    // the dev tier is the fixture's own dev row.
-    expect(attempt.providerId).toBe(fixture.providerId);
-  });
-
-  it("a different origin than the consult carried is never what the row records", async () => {
-    const fixture = await seededDevReady("origin");
-    const nonce = freshNonce();
-    await consultedAttempt(fixture, nonce, "https://editor.dev.example");
-    const attempt = await t.prisma.connectionConsentAttempt.findUniqueOrThrow({
-      where: { nonce },
-    });
-    expect(attempt.openerOrigin).toBe("https://editor.dev.example");
-    expect(attempt.openerOrigin).not.toBe(DEV_ORIGIN);
-  });
-});
-
-describe("every other refusal answers the same fixed page", () => {
-  it("an unknown nonce refuses without redeeming anything", async () => {
+  it("refuses HEAD on the callback and does not touch an attempt", async () => {
+    const fixture = await seededReady("head");
+    const { state, nonce } = await consult(fixture, "head-nonce-123456");
+    await bind(nonce);
     const res = await t.app.inject({
-      method: "GET",
-      url: `${ENTRY_URL}?nonce=${freshNonce()}`,
+      method: "HEAD",
+      url: `${CALLBACK_URL}?error=access_denied&state=${state}`,
+      headers: { [INTERNAL_AUTH_HEADER]: await mintToken() },
     });
-    expect(res.statusCode).toBe(200);
-    expect(res.headers["location"]).toBeUndefined();
-    expect(res.body).toContain("isn't valid anymore");
+    expect(res.statusCode).toBe(404);
+    expect(
+      (await t.prisma.connectionConsentAttempt.findUnique({ where: { state } }))
+        ?.browserBindingHash,
+    ).toBe(PROOF_HASH);
   });
 
-  it("an expired attempt refuses — expiry bounds the journey", async () => {
-    const fixture = await seededDevReady("expired");
-    const nonce = freshNonce();
-    await consultedAttempt(fixture, nonce);
-    await t.prisma.connectionConsentAttempt.update({
-      where: { nonce },
-      data: { expiresAt: new Date(Date.now() - 1000) },
+  it("refuses a direct callback without the internal token: 401, nothing read or modified", async () => {
+    const fixture = await seededReady("no-jwt");
+    const { state, nonce } = await consult(fixture, "no-jwt-nonce-123456");
+    await bind(nonce);
+    const res = await t.app.inject({
+      url: `${CALLBACK_URL}?error=access_denied&state=${state}`,
+      headers: { [CONSENT_PROOF_HEADER]: PROOF },
     });
-    const res = await t.app.inject({ method: "GET", url: `${ENTRY_URL}?nonce=${nonce}` });
-    expect(res.statusCode).toBe(200);
-    expect(res.headers["location"]).toBeUndefined();
+    expect(res.statusCode).toBe(401);
+    expect(res.json().error.code).toBe("unauthorized");
+    const row = await t.prisma.connectionConsentAttempt.findUniqueOrThrow({ where: { state } });
+    expect(row.browserBindingHash).toBe(PROOF_HASH);
   });
+});
 
-  it("a cancelled attempt refuses — a late redemption cannot revive it", async () => {
-    const fixture = await seededDevReady("cancelled");
-    const nonce = freshNonce();
-    await consultedAttempt(fixture, nonce);
-    const attempt = await t.prisma.connectionConsentAttempt.findUniqueOrThrow({
-      where: { nonce },
-    });
-    const cancel = await t.app.inject({
-      method: "POST",
-      url: "/internal/connections/cancel",
+describe("proof-aware callback", () => {
+  it("accepts a matching proof and completes the claim (declined page here)", async () => {
+    const fixture = await seededReady("match");
+    const { state, nonce } = await consult(fixture, "match-nonce-123456");
+    await bind(nonce);
+    const res = await t.app.inject({
+      url: `${CALLBACK_URL}?error=access_denied&state=${state}`,
       headers: {
         [INTERNAL_AUTH_HEADER]: await mintToken(),
-        "content-type": "application/json",
+        [CONSENT_PROOF_HEADER]: PROOF,
       },
-      payload: { identity: { kind: "dev", developerOid: devOid, nonce }, state: attempt.state },
     });
-    expect(cancel.json()).toEqual({ outcome: "cancelled" });
-
-    const res = await t.app.inject({ method: "GET", url: `${ENTRY_URL}?nonce=${nonce}` });
     expect(res.statusCode).toBe(200);
-    expect(res.headers["location"]).toBeUndefined();
+    expect(res.body).toContain("You declined the connection");
+    expect(await t.prisma.connectionConsentAttempt.findUnique({ where: { state } })).toBeNull();
   });
 
-  it("a provider edited since the attempt refuses — fail closed (provider_changed)", async () => {
-    const fixture = await seededDevReady("edited");
-    const nonce = freshNonce();
-    await consultedAttempt(fixture, nonce);
-    // The raw revision bump the sensitive-edit transaction ends with.
-    await t.prisma.connectionProvider.update({
-      where: { id: fixture.providerId },
-      data: { revision: { increment: 1 } },
+  it("burns the attempt and renders the fixed refusal when the proof is missing", async () => {
+    const fixture = await seededReady("missing");
+    const { state, nonce } = await consult(fixture, "missing-nonce-1234");
+    await bind(nonce);
+    const res = await t.app.inject({
+      url: `${CALLBACK_URL}?error=access_denied&state=${state}`,
+      headers: { [INTERNAL_AUTH_HEADER]: await mintToken() },
     });
-    const res = await t.app.inject({ method: "GET", url: `${ENTRY_URL}?nonce=${nonce}` });
     expect(res.statusCode).toBe(200);
-    expect(res.headers["location"]).toBeUndefined();
+    expect(res.body).toContain("isn't valid anymore");
+    expect(res.body).not.toContain("postMessage");
+    expect(await t.prisma.connectionConsentAttempt.findUnique({ where: { state } })).toBeNull();
+    const audit = await t.prisma.auditEvent.findFirstOrThrow({
+      where: { action: "connection.consent_rejected", appId: fixture.appId },
+    });
+    expect(audit.metadata).toMatchObject({ reason: "unbound_browser" });
   });
 
-  it("a provider deleted since the attempt refuses — attempts dangle, fail closed", async () => {
-    const fixture = await seededDevReady("deleted");
-    const nonce = freshNonce();
-    await consultedAttempt(fixture, nonce);
-    await t.prisma.connectionProvider.delete({ where: { id: fixture.providerId } });
-    const res = await t.app.inject({ method: "GET", url: `${ENTRY_URL}?nonce=${nonce}` });
+  it("burns the attempt when the proof does not match", async () => {
+    const fixture = await seededReady("mismatch");
+    const { state, nonce } = await consult(fixture, "mismatch-nonce-1234");
+    await bind(nonce);
+    const res = await t.app.inject({
+      url: `${CALLBACK_URL}?error=access_denied&state=${state}`,
+      headers: {
+        [INTERNAL_AUTH_HEADER]: await mintToken(),
+        [CONSENT_PROOF_HEADER]: "other-proof",
+      },
+    });
     expect(res.statusCode).toBe(200);
-    expect(res.headers["location"]).toBeUndefined();
-  });
-
-  it("a malformed or repeated nonce value is a plain 400, nothing redeemed", async () => {
-    for (const url of [`${ENTRY_URL}?nonce=short`, `${ENTRY_URL}?nonce=one&nonce=two`, ENTRY_URL]) {
-      const res = await t.app.inject({ method: "GET", url });
-      expect(res.statusCode, url).toBe(400);
-      expect(res.body).toContain("Invalid connection link");
-    }
-  });
-});
-
-describe("telemetry (AGENTS.md §Telemetry ships with the change)", () => {
-  it("emits the redeem span and counter, and never the nonce or identity", async () => {
-    const recording: RecordingTelemetry = startRecordingTelemetry();
-    try {
-      const fixture = await seededDevReady("telemetry");
-      const nonce = freshNonce();
-      await consultedAttempt(fixture, nonce);
-      const res = await t.app.inject({ method: "GET", url: `${ENTRY_URL}?nonce=${nonce}` });
-      expect(res.statusCode).toBe(302);
-
-      const names = recording.spans().map((s) => s.name);
-      // The consult ran for real inside this journey — its span and the
-      // redemption's are the two operation spans the dev journey emits here.
-      expect(names).toContain(SPAN_CONSENT_CONSULT);
-      expect(names).toContain(SPAN_CONSENT_REDEEM);
-      const redeem = recording.spans().find((s) => s.name === SPAN_CONSENT_REDEEM);
-      expect(redeem?.attributes[ATTR_CONSENT_OPERATION]).toBe("redeem");
-      expect(redeem?.attributes["helix.outcome"]).toBe("redeemed");
-
-      const metrics = await recording.metrics();
-      const points = metrics.filter((m) => m.name === INSTR_CONSENT_OPERATIONS);
-      expect(points.length).toBeGreaterThan(0);
-      for (const point of points) {
-        expect(CONSENT_OPERATIONS).toContain(point.attributes[ATTR_CONSENT_OPERATION]);
-        expect(point.attributes["helix.userOid"]).toBeUndefined();
-      }
-
-      // The global scan: no span attribute carries the nonce, the identity,
-      // the PKCE verifier, or any planted credential.
-      const dump = JSON.stringify(recording.spans().map((s) => s.attributes));
-      expect(dump).not.toContain(nonce);
-      expect(dump).not.toContain(devOid);
-      expect(dump).not.toContain(DEV_BEARER);
-    } finally {
-      await recording.restore();
-    }
+    expect(res.body).toContain("isn't valid anymore");
+    expect(await t.prisma.connectionConsentAttempt.findUnique({ where: { state } })).toBeNull();
   });
 });

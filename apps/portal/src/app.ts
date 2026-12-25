@@ -164,11 +164,11 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
   app.register(platformSettingsRoutes);
   app.register(catalogueRoutes);
   app.register(directoryRoutes);
-  // The internal edge→portal consent seam: consult + cancel,
+  // The internal edge→portal consent seam: consult + bind + cancel + status,
   // authorized by the minted internal JWT — never bearer-token routes.
   app.register(connectionsInternalRoutes);
-  // The popup's browser-facing consent pages under the `/connections/*` proxy
-  // prefix: the dev journey's nonce entry, and the callback's completion pages.
+  // The popup's browser-facing vendor callback under the `/connections/*`
+  // proxy prefix, gated by the same internal JWT.
   app.register(connectionsPageRoutes);
   // My Connections: the principal-scoped list + disconnect —
   // the one user-scoped portal surface, no owner/admin gate.

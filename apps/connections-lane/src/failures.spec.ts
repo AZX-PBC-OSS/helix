@@ -1,6 +1,11 @@
-import { test, expect, openAppAndConnect, waitForResult } from "./lane.js";
+import { once } from "node:events";
+import { createServer as createHttpServer } from "node:http";
+import { Pool } from "pg";
+import { startDevOAuthVendor } from "@azx-pbc/dev-oauth-vendor";
+import { LiveProviders } from "@azx-pbc/egress/providerListener";
+import { test, expect, openAppAndConnect, resultOf, signInAtIdp, waitForResult } from "./lane.js";
 import { PopupGate } from "./popupGate.js";
-import type { ConnectResult } from "@azx-pbc/shared";
+import { LaneWorld } from "./world.js";
 
 /**
  * The failure-signaling journeys, browser-proven: timeout on an
@@ -17,10 +22,6 @@ import type { ConnectResult } from "@azx-pbc/shared";
  * uses to arm itself.
  */
 
-function resultOf(line: string): ConnectResult {
-  return JSON.parse(line.slice(line.indexOf(":") + 1)) as ConnectResult;
-}
-
 test("timeout — completion at/after expiry cannot establish a connection, and the app's wait ends legibly", async ({
   page,
   fx,
@@ -32,6 +33,7 @@ test("timeout — completion at/after expiry cannot establish a connection, and 
   // vendor answered, but the popup cannot move on.
   fx.front.armHold();
   const popup = await openAppAndConnect(page, fx);
+  await signInAtIdp(popup);
   await fx.front.heldRequest();
 
   // Backdate the attempt's expiry THROUGH THE ARRANGE SURFACE (the row is
@@ -78,6 +80,7 @@ test("lost completion signaling: the completion response lost in flight, server-
   fx.front.armHold();
   const gate = await PopupGate.over(page.context(), "*connections/callback*", "Response");
   const popup = await openAppAndConnect(page, fx);
+  await signInAtIdp(popup);
   await fx.front.heldRequest();
   await gate.attached(2);
   fx.front.releaseHold();
@@ -137,6 +140,7 @@ test("forged success from the app's own window is rejected — never reads as su
   // Freeze the popup at the vendor while a connect is in flight.
   fx.front.armHold();
   const popup = await openAppAndConnect(page, fx);
+  await signInAtIdp(popup);
   await fx.front.heldRequest();
 
   // The app posts a PERFECT success message — right source, version, provider,
@@ -186,6 +190,7 @@ test("forged success from the vendor's page is rejected by the origin rule", asy
   );
 
   const popup = await openAppAndConnect(page, fx);
+  await signInAtIdp(popup);
   await answered;
   // The forged message was posted — and did not resolve the helper.
   await expect
@@ -202,4 +207,109 @@ test("forged success from the vendor's page is rejected by the origin rule", asy
   expect(await world.prisma!.userConnection.count({ where: { providerId: fx.providerId } })).toBe(
     1,
   );
+});
+
+test("a vendor front reaches its vendor when another listener owns the same IPv4 port", async ({
+  page,
+  world,
+}) => {
+  const ipv4 = createHttpServer((_req, res) => {
+    res.writeHead(403, { "content-type": "application/json" });
+    res.end('{"error":"wrong listener"}');
+  });
+  ipv4.listen(0, "127.0.0.1");
+  await once(ipv4, "listening");
+  const port = (ipv4.address() as { port: number }).port;
+  let vendor: Awaited<ReturnType<typeof startDevOAuthVendor>> | undefined;
+  try {
+    // IPv6 and IPv4 can hold the same port on every runner. The front must
+    // still select the fixture, never the IPv4 listener.
+    vendor = await startDevOAuthVendor({ port, host: "::1" });
+    const front = await world.frontVendorWithTls(vendor);
+    const res = await page.goto(`${front.origin}/authorize?client_id=nope`);
+    expect(res?.status()).toBe(400);
+    expect(await res?.json()).toMatchObject({ error: "invalid_client" });
+  } finally {
+    await vendor?.close();
+    await new Promise<void>((resolve) => ipv4.close(() => resolve()));
+  }
+});
+
+test("a startup failure after IdP discovery releases the world's listeners", async () => {
+  const world = new LaneWorld();
+  const envBefore = { ...process.env };
+  const startProviders = LiveProviders.prototype.start;
+  LiveProviders.prototype.start = async () => {
+    throw new Error("provider cache unavailable");
+  };
+  let cleaned = false;
+  try {
+    await expect(world.start()).rejects.toThrow("lane world startup failed");
+    await expect(
+      fetch(`${world.idpIssuer}/.well-known/openid-configuration`, {
+        signal: AbortSignal.timeout(1_000),
+      }),
+    ).rejects.toThrow();
+    cleaned = true;
+  } finally {
+    LiveProviders.prototype.start = startProviders;
+    try {
+      if (!cleaned) await world.stop();
+    } finally {
+      for (const key of Object.keys(process.env)) {
+        if (!(key in envBefore)) delete process.env[key];
+      }
+      Object.assign(process.env, envBefore);
+    }
+  }
+});
+
+test("stopping before the TLS listener starts does not wait for it", async () => {
+  const world = new LaneWorld();
+  const envBefore = { ...process.env };
+  try {
+    await world.stop();
+  } finally {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in envBefore)) delete process.env[key];
+    }
+    Object.assign(process.env, envBefore);
+  }
+});
+
+test("cleanup continues after a close failure and reports it", async () => {
+  const world = new LaneWorld();
+  const envBefore = { ...process.env };
+  const startProviders = LiveProviders.prototype.start;
+  const endPool = Pool.prototype.end;
+  LiveProviders.prototype.start = async () => {
+    Pool.prototype.end = async () => {
+      throw new Error("pool close failed");
+    };
+    throw new Error("provider cache unavailable");
+  };
+  let cleaned = false;
+  try {
+    const failure = await world.start().catch((err: unknown) => err);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toBe("lane world startup and cleanup failed");
+    expect((failure as { cleanupError?: Error }).cleanupError?.message).toBe("pool close failed");
+    await expect(
+      fetch(`${world.idpIssuer}/.well-known/openid-configuration`, {
+        signal: AbortSignal.timeout(1_000),
+      }),
+    ).rejects.toThrow();
+    cleaned = true;
+  } finally {
+    LiveProviders.prototype.start = startProviders;
+    Pool.prototype.end = endPool;
+    try {
+      if (!cleaned) await world.stop();
+    } finally {
+      for (const key of Object.keys(process.env)) {
+        if (!(key in envBefore)) delete process.env[key];
+      }
+      Object.assign(process.env, envBefore);
+    }
+  }
 });

@@ -43,7 +43,9 @@ never retries anything.
 Your app shows a **Connect** control, a visible, labelled `<button>` such as
 "Connect to Acme", and starts the flow from **inside its click handler**. Both
 ways of starting it open a popup, and browsers block a popup that doesn't come
-from a click.
+from a click. The popup first confirms the signed-in user on the platform's
+auth host, then continues to the vendor's consent screen. The completing
+browser must prove that it belongs to the user who started the attempt.
 
 ### With the helper
 
@@ -104,8 +106,10 @@ GET /_api/connections/:ref/start          optionally ?attempt=<correlation tag>
 ```
 
 This is a same-origin page on your app's host, so it checks the user's session
-first. On success the popup goes straight to the vendor's consent screen.
-Otherwise a platform page posts the outcome and offers a Close button.
+first. On success the popup goes to the platform's auth host, where the user
+confirms the signed-in account, and only then continues to the vendor's
+consent screen. Otherwise a platform page posts the outcome and offers a Close
+button.
 
 The message only tells you what happened; it carries no token and grants
 nothing. **Check every message before acting on it:**
@@ -121,9 +125,10 @@ nothing. **Check every message before acting on it:**
 
 Ignore anything that fails these checks.
 
-On a COOP-severed path no completion message can reach your page. If you use
-the raw flow, check `GET /_api/connections/:ref/status` after the popup closes
-and only treat a `connected` answer as success.
+If the popup closes without a completion message, including on a
+COOP-severed path where no message can reach your page, check
+`GET /_api/connections/:ref/status` and only treat a `connected` answer as
+success.
 
 ## When a call fails
 
@@ -152,8 +157,14 @@ helper isn't available. Use the raw flow instead:
    token.
 2. The response is `{outcome: "started", popupUrl}`, or a final
    `already_connected` or `not_available`.
-3. On `started`, open `popupUrl` in a popup. It works only once.
-4. The completion message comes from the auth host. Check it exactly as above.
+3. On `started`, open `popupUrl` in a popup. A successful bind consumes it.
+   When the popup is signed in as the wrong account, the refusal page offers a
+   retry with a different account that reuses the same link. Any other refusal
+   (expired, cancelled, already bound, or provider changed) needs a fresh
+   Connect from the app.
+4. A completion message, when one is posted, comes from the auth host. Check
+   it exactly as above, and use the status check if the popup closes without
+   one.
 
 The connection belongs to the app's dev partition, like every other dev
 credential. See [the dev gateway](./dev-gateway).

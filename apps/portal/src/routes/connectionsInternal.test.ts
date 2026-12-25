@@ -9,12 +9,13 @@ import {
   INTERNAL_AUDIENCE,
   INTERNAL_AUTH_HEADER,
   INTERNAL_JWT_TYP,
-  type ConsultRequest,
 } from "@azx-pbc/shared";
 import {
   ATTR_CONSENT_OPERATION,
+  ATTR_OUTCOME,
   CONSENT_OPERATIONS,
   INSTR_CONSENT_OPERATIONS,
+  SPAN_CONSENT_BIND,
   SPAN_CONSENT_CANCEL,
   SPAN_CONSENT_CONSULT,
   SPAN_CONSENT_STATUS,
@@ -42,6 +43,7 @@ const userOid = `oid-internal-user-${OID_TAG}`;
 const devOid = `oid-internal-developer-${OID_TAG}`;
 
 const CONSULT_URL = "/internal/connections/consult";
+const BIND_URL = "/internal/connections/bind";
 const CANCEL_URL = "/internal/connections/cancel";
 const STATUS_URL = "/internal/connections/status";
 const CALLBACK_URL = "https://auth.example.test/connections/callback";
@@ -137,9 +139,20 @@ async function seededReady(
   return { slug, ref, providerId: provider.id };
 }
 
-function consultBody(fixture: { slug: string; ref: string }, identity: ConsultRequest["identity"]) {
+function consultBody(
+  fixture: { slug: string; ref: string },
+  identity:
+    | { kind: "user"; userOid: string; nonce?: string }
+    | { kind: "dev"; developerOid: string; nonce: string },
+) {
+  const withNonce =
+    identity.kind === "dev"
+      ? identity
+      : identity.nonce === undefined
+        ? { ...identity, nonce: randomBytes(16).toString("base64url") }
+        : identity;
   return {
-    identity,
+    identity: withNonce,
     appSlug: fixture.slug,
     providerRef: fixture.ref,
     openerOrigin: OPENER_ORIGIN,
@@ -148,6 +161,8 @@ function consultBody(fixture: { slug: string; ref: string }, identity: ConsultRe
 }
 
 const prodIdentity = { kind: "user" as const, userOid };
+const prodCancelIdentity = prodIdentity;
+const BINDING_HASH = "a".repeat(43);
 
 beforeAll(async () => {
   process.env.PORTAL_ADMIN_GROUP_ID = ADMIN_GROUP;
@@ -186,7 +201,7 @@ afterAll(async () => {
 
 describe("internal authorization fails closed", () => {
   it("refuses a missing token on every operation", async () => {
-    for (const url of [CONSULT_URL, CANCEL_URL, STATUS_URL]) {
+    for (const url of [CONSULT_URL, BIND_URL, CANCEL_URL, STATUS_URL]) {
       const res = await t.app.inject({ method: "POST", url, payload: {} });
       expect(res.statusCode, url).toBe(401);
     }
@@ -194,7 +209,7 @@ describe("internal authorization fails closed", () => {
 
   it("refuses a wrong-audience token on every operation", async () => {
     const token = await mintToken({ audience: "azx-somewhere-else" });
-    for (const url of [CONSULT_URL, CANCEL_URL, STATUS_URL]) {
+    for (const url of [CONSULT_URL, BIND_URL, CANCEL_URL, STATUS_URL]) {
       const res = await t.app.inject({
         method: "POST",
         url,
@@ -210,7 +225,7 @@ describe("internal authorization fails closed", () => {
       issuedAtSec: Math.floor(Date.now() / 1000) - 120,
       expires: "30s",
     });
-    for (const url of [CONSULT_URL, CANCEL_URL, STATUS_URL]) {
+    for (const url of [CONSULT_URL, BIND_URL, CANCEL_URL, STATUS_URL]) {
       const res = await t.app.inject({
         method: "POST",
         url,
@@ -297,6 +312,67 @@ describe("the consult route", () => {
   });
 });
 
+describe("the bind route", () => {
+  it("binds the attempt and returns the re-derived authorize URL", async () => {
+    const fixture = await seededReady("bind");
+    const consult = await t.app.inject({
+      method: "POST",
+      url: CONSULT_URL,
+      headers: await authed(),
+      payload: consultBody(fixture, prodIdentity),
+    });
+    expect(consult.statusCode).toBe(200);
+    const authorizeUrl = consult.json().authorizeUrl as string;
+    const state = new URL(authorizeUrl).searchParams.get("state")!;
+    const attempt = await t.prisma.connectionConsentAttempt.findUniqueOrThrow({ where: { state } });
+    const res = await t.app.inject({
+      method: "POST",
+      url: BIND_URL,
+      headers: await authed(),
+      payload: { nonce: attempt.nonce, userOid, bindingHash: BINDING_HASH },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { outcome: string; authorizeUrl?: string };
+    expect(body.outcome).toBe("bound");
+    expect(new URL(body.authorizeUrl as string).searchParams.get("state")).toBe(state);
+    const after = await t.prisma.connectionConsentAttempt.findUniqueOrThrow({ where: { state } });
+    expect(after.browserBindingHash).toBe(BINDING_HASH);
+    expect(after.nonceRedeemedAt).not.toBeNull();
+  });
+
+  it("refuses a different user's bind and answers refused, consuming nothing", async () => {
+    const fixture = await seededReady("bind-refused");
+    const consult = await t.app.inject({
+      method: "POST",
+      url: CONSULT_URL,
+      headers: await authed(),
+      payload: consultBody(fixture, prodIdentity),
+    });
+    const state = new URL(consult.json().authorizeUrl as string).searchParams.get("state")!;
+    const attempt = await t.prisma.connectionConsentAttempt.findUniqueOrThrow({ where: { state } });
+    const res = await t.app.inject({
+      method: "POST",
+      url: BIND_URL,
+      headers: await authed(),
+      payload: { nonce: attempt.nonce, userOid: `oid-other-${OID_TAG}`, bindingHash: BINDING_HASH },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ outcome: "refused" });
+    const after = await t.prisma.connectionConsentAttempt.findUniqueOrThrow({ where: { state } });
+    expect(after.nonceRedeemedAt).toBeNull();
+  });
+
+  it("rejects a malformed bind body with a 400", async () => {
+    const res = await t.app.inject({
+      method: "POST",
+      url: BIND_URL,
+      headers: await authed(),
+      payload: { nonce: "short", userOid, bindingHash: "not-a-digest" },
+    });
+    expect(res.statusCode).toBe(400);
+  });
+});
+
 describe("the cancel route", () => {
   it("cancels the owner's attempt and refuses a stranger's", async () => {
     const fixture = await seededReady("cancel");
@@ -325,7 +401,7 @@ describe("the cancel route", () => {
       method: "POST",
       url: CANCEL_URL,
       headers: await authed(),
-      payload: { identity: prodIdentity, state },
+      payload: { identity: prodCancelIdentity, state },
     });
     expect(own.statusCode).toBe(200);
     expect(own.json()).toEqual({ outcome: "cancelled" });
@@ -340,7 +416,7 @@ describe("the cancel route", () => {
       url: CANCEL_URL,
       headers: await authed(),
       payload: {
-        identity: prodIdentity,
+        identity: prodCancelIdentity,
         state: `no-such-state-${OID_TAG}-000000000000000000000000000`,
       },
     });
@@ -356,7 +432,7 @@ describe("the status route (ADR-0031 as amended)", () => {
       method: "POST",
       url: STATUS_URL,
       headers: await authed(),
-      payload: { identity: prodIdentity, appSlug: fixture.slug, providerRef: fixture.ref },
+      payload: { identity: prodCancelIdentity, appSlug: fixture.slug, providerRef: fixture.ref },
     });
     expect(before.statusCode).toBe(200);
     expect(before.json()).toEqual({ status: "not_connected" });
@@ -384,7 +460,7 @@ describe("the status route (ADR-0031 as amended)", () => {
       method: "POST",
       url: STATUS_URL,
       headers: await authed(),
-      payload: { identity: prodIdentity, appSlug: fixture.slug, providerRef: fixture.ref },
+      payload: { identity: prodCancelIdentity, appSlug: fixture.slug, providerRef: fixture.ref },
     });
     expect(after.statusCode).toBe(200);
     expect(after.json()).toEqual({ status: "connected" });
@@ -441,7 +517,7 @@ describe("the adversarial scan — no credential material on the wire", () => {
       method: "POST",
       url: CANCEL_URL,
       headers: await authed(),
-      payload: { identity: prodIdentity, state },
+      payload: { identity: prodCancelIdentity, state },
     });
 
     const dump = [consult.body, devConsult.body, cancel.body].join("\n");
@@ -498,19 +574,37 @@ describe("telemetry (AGENTS.md §Telemetry ships with the change)", () => {
       });
       await t.app.inject({
         method: "POST",
+        url: BIND_URL,
+        headers: await authed(),
+        payload: { nonce: attempt.nonce, userOid, bindingHash: BINDING_HASH },
+      });
+      const refusedBind = await t.app.inject({
+        method: "POST",
+        url: BIND_URL,
+        headers: await authed(),
+        payload: {
+          nonce: attempt.nonce,
+          userOid: `oid-other-${OID_TAG}`,
+          bindingHash: BINDING_HASH,
+        },
+      });
+      expect(refusedBind.json()).toEqual({ outcome: "refused" });
+      await t.app.inject({
+        method: "POST",
         url: CANCEL_URL,
         headers: await authed(),
-        payload: { identity: prodIdentity, state: attempt.state },
+        payload: { identity: prodCancelIdentity, state: attempt.state },
       });
       await t.app.inject({
         method: "POST",
         url: STATUS_URL,
         headers: await authed(),
-        payload: { identity: prodIdentity, appSlug: fixture.slug, providerRef: fixture.ref },
+        payload: { identity: prodCancelIdentity, appSlug: fixture.slug, providerRef: fixture.ref },
       });
 
       const names = recording.spans().map((s) => s.name);
       expect(names).toContain(SPAN_CONSENT_CONSULT);
+      expect(names).toContain(SPAN_CONSENT_BIND);
       expect(names).toContain(SPAN_CONSENT_CANCEL);
       expect(names).toContain(SPAN_CONSENT_STATUS);
 
@@ -529,6 +623,13 @@ describe("telemetry (AGENTS.md §Telemetry ships with the change)", () => {
       expect(dump).not.toContain(CLIENT_SECRET);
       expect(dump).not.toContain(attempt.state);
       expect(dump).not.toContain(attempt.codeVerifier);
+      expect(dump).not.toContain(attempt.nonce as string);
+      expect(dump).not.toContain(BINDING_HASH);
+      const bindOutcomes = recording
+        .spans()
+        .filter((s) => s.name === SPAN_CONSENT_BIND)
+        .map((s) => s.attributes[ATTR_OUTCOME]);
+      expect(bindOutcomes).toEqual(["bound", "refused"]);
     } finally {
       await recording.restore();
     }

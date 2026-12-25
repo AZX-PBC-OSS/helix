@@ -4,11 +4,12 @@ import { SLUG_PATTERN } from "./app.js";
 import { ProviderRefSchema } from "./providers.js";
 
 /**
- * The consent-flow operation contracts — the one definition for the internal
- * edge→portal **consult** and **cancel** operations. The edge's start route,
- * the dev gateway, the helper's cancellation, and the callback (via the
- * portal's claim probe) all build against these schemas; none restates a
- * field.
+ * The consent-flow operation contracts: the one definition for the internal
+ * edge→portal **consult**, **bind**, **cancel**, and **status** operations.
+ * The edge's start route, the auth-host consent entry's bind, the dev
+ * gateway, the helper's cancellation, the callback (via the portal's claim
+ * probe), and the app-facing status read all build against these schemas;
+ * none restates a field.
  *
  * The control plane owns all consent-flow state: the edge attests *who* is
  * asking (identity verified on its side, carried here as data), and the portal
@@ -28,13 +29,14 @@ export const CONSENT_ATTEMPT_TTL_SECONDS = 300;
 
 /**
  * The OAuth `state` parameter: 256 bits of entropy, base64url — 43 unreserved
- * characters. It is the attempt's lookup key on the callback and the cancel
- * (unique, single-use), and the one value binding a vendor redirect to a
- * pending attempt, so its entropy is the anti-forgery property. The same
- * bound shapes the PKCE verifier (RFC 7636 §4.1).
+ * characters for the vendor attempt (the auth-host's consent OIDC state adds a
+ * short flow marker). It is the attempt's lookup key on the callback and the
+ * cancel (unique, single-use); the browser binding is carried separately by
+ * the per-attempt `__Host-` cookie and its stored hash. The same bound shapes
+ * the PKCE verifier (RFC 7636 §4.1).
  */
 export const ConsentStateSchema = z.string().min(43).max(128);
-/** The dev journey's single-use handoff nonce — same entropy discipline as state. */
+/** The consent-entry handoff nonce: same entropy discipline as state. */
 export const ConsentNonceSchema = z.string().min(16).max(128);
 
 /**
@@ -50,17 +52,18 @@ export const ConsentAttemptTagSchema = z
   .regex(/^[A-Za-z0-9._~-]+$/, "must be URL-safe punctuation, letters, or digits");
 
 /**
- * Who the consult (or cancel) is for, as the edge attested it:
+ * Who the consult is for, as the edge attested it:
  *
  * - `user` — a signed-in Helix user on the app host; the prod tier. `userOid`
  *   is the session's verified principal oid (ADR-0048).
  * - `dev` — a dev-token caller through the dev gateway; the dev
  *   tier. The attempt keys to the token's `developerOid` in the dev
- *   environment and carries the journey's single-use `nonce`, which the
- *   dev-gateway start route has already generated for the popup URL it will
- *   return. The nonce's entry/redemption route is the dev gateway's; the
- *   consult only writes it (unique — a replayed handoff URL cannot mint a
- *   second attempt).
+ *   environment.
+ *
+ * Both arms carry the attempt's single-use `nonce`: prod's start route and
+ * the dev gateway's start route both mint it for the auth-host entry URL the
+ * popup opens. The consult writes it (unique; a replayed handoff URL cannot
+ * mint a second attempt).
  *
  * Anonymous visitors and shared-password pseudonyms are absent on purpose:
  * they can never establish a delegated connection, so
@@ -68,7 +71,11 @@ export const ConsentAttemptTagSchema = z
  * upstream of any state decision.
  */
 export const ConsentIdentitySchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("user"), userOid: z.string().min(1).max(128) }),
+  z.strictObject({
+    kind: z.literal("user"),
+    userOid: z.string().min(1).max(128),
+    nonce: ConsentNonceSchema,
+  }),
   z.strictObject({
     kind: z.literal("dev"),
     developerOid: z.string().min(1).max(128),
@@ -146,6 +153,18 @@ export const ConsultResponseSchema = z.discriminatedUnion("outcome", [
 export type ConsultResponse = z.infer<typeof ConsultResponseSchema>;
 
 /**
+ * Who a connection-status read (or cancel) is for, as the edge attested it.
+ * No `nonce`: neither operation hands off an attempt for a popup, so there is
+ * nothing for a nonce to name. The tier is still pinned by the kind, never a
+ * wire field (the consult union's rule, kept intact).
+ */
+export const ConnectionStatusIdentitySchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("user"), userOid: z.string().min(1).max(128) }),
+  z.strictObject({ kind: z.literal("dev"), developerOid: z.string().min(1).max(128) }),
+]);
+export type ConnectionStatusIdentity = z.infer<typeof ConnectionStatusIdentitySchema>;
+
+/**
  * `POST` body of the internal cancel (own-attempts-only;
  * the helper's acknowledged cancellation): which attempt, and the
  * identity claiming ownership of it. The attempt is named by its `state` —
@@ -153,7 +172,7 @@ export type ConsultResponse = z.infer<typeof ConsultResponseSchema>;
  * arbitrate over one lookup key.
  */
 export const CancelRequestSchema = z.strictObject({
-  identity: ConsentIdentitySchema,
+  identity: ConnectionStatusIdentitySchema,
   state: ConsentStateSchema,
 });
 export type CancelRequest = z.infer<typeof CancelRequestSchema>;
@@ -176,18 +195,37 @@ export const CancelResponseSchema = z.strictObject({
 });
 export type CancelResponse = z.infer<typeof CancelResponseSchema>;
 
+/** The header the edge sets on the vendor callback hop with the browser proof. */
+export const CONSENT_PROOF_HEADER = "x-helix-consent-proof";
+
+/** A SHA-256 digest in base64url (43 characters): the browser-binding hash. */
+export const ConsentBindingHashSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9_-]{43}$/, "must be a base64url SHA-256 digest");
+
 /**
- * Who a connection-status read is for, as the edge attested it. The consult
- * identity union minus the `nonce`: a status check writes nothing, so there is
- * no attempt to hand off — the dev arm keys to the developer oid alone. The
- * tier is still pinned by the kind, never a wire field (the consult union's
- * rule, kept intact).
+ * `POST` body of the internal bind: the signed-in user returning from the IdP
+ * entry proves the attempt with the nonce from the entry URL and records the
+ * hash of the browser's per-attempt binding secret. Strict: skew fails closed.
  */
-export const ConnectionStatusIdentitySchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("user"), userOid: z.string().min(1).max(128) }),
-  z.strictObject({ kind: z.literal("dev"), developerOid: z.string().min(1).max(128) }),
+export const BindRequestSchema = z.strictObject({
+  nonce: ConsentNonceSchema,
+  userOid: z.string().min(1).max(128),
+  bindingHash: ConsentBindingHashSchema,
+});
+export type BindRequest = z.infer<typeof BindRequestSchema>;
+
+/**
+ * The bind response: `bound` carries the vendor authorize URL re-derived from
+ * the attempt and provider rows, exactly as the consult assembles it;
+ * `refused` means the attempt was not bound to this user (wrong account,
+ * replayed, expired, cancelled, or the provider moved on).
+ */
+export const BindResponseSchema = z.discriminatedUnion("outcome", [
+  z.strictObject({ outcome: z.literal("bound"), authorizeUrl: z.url() }),
+  z.strictObject({ outcome: z.literal("refused") }),
 ]);
-export type ConnectionStatusIdentity = z.infer<typeof ConnectionStatusIdentitySchema>;
+export type BindResponse = z.infer<typeof BindResponseSchema>;
 
 /**
  * `POST` body of the internal connection-status read (ADR-0031 as amended —
@@ -235,12 +273,13 @@ export const AttemptCancelRequestSchema = z.strictObject({
 export type AttemptCancelRequest = z.infer<typeof AttemptCancelRequestSchema>;
 
 /**
- * The auth-host path the dev journey's popup opens — the one-time nonce entry
- * page. The edge builds the returned
- * popup URL from this constant and the portal serves the route at it, through
- * the `/connections/*` reverse proxy: one definition, so the two
- * planes cannot drift (the `CONNECTIONS_CALLBACK_PATH` keep-in-sync
- * convention, `apps/portal/src/deployment.ts`).
+ * The auth-host path both consent popups enter through: the single entry
+ * that signs the browser in with the platform's OIDC client before the vendor
+ * redirect. The edge both serves the route at this constant and builds the
+ * entry URL for the prod start route and the dev gateway's popup URL from it:
+ * one definition, so the two planes cannot drift (the
+ * `CONNECTIONS_CALLBACK_PATH` keep-in-sync convention,
+ * `apps/portal/src/deployment.ts`).
  */
 export const CONSENT_NONCE_ENTRY_PATH = "/connections/consent/start";
 
@@ -264,11 +303,9 @@ export const CONNECTIONS_CALLBACK_PATH = "/connections/callback";
  * `popupUrl` is {@link CONSENT_NONCE_ENTRY_PATH} on the auth host with the
  * attempt's single-use `nonce` as the one query parameter — every component is
  * nonce/reference material, because the dev bearer token must never leave the
- * authenticated POST. The vendor authorize URL is
- * deliberately **not** carried: the consult's assembled URL answers the prod
- * start route, and the dev journey re-derives it at nonce redemption from the
- * portal's stored attempt data, keeping the
- * PKCE verifier server-side.
+ * authenticated POST. The vendor authorize URL is deliberately **not**
+ * carried: it is dropped from both start routes, and the portal re-derives it
+ * at bind from the stored attempt data, keeping the PKCE verifier server-side.
  */
 export const DevConsentStartResponseSchema = z.discriminatedUnion("outcome", [
   z.strictObject({ outcome: z.literal("started"), popupUrl: z.url() }),

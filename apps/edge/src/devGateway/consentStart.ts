@@ -26,6 +26,7 @@ import { resolveServingEntry } from "../auth/routes/appHost.js";
 import { callConsult } from "../routing/consultCall.js";
 import type { PortalProvider } from "../routing/portalProvider.js";
 import { spanRoute } from "../telemetry.js";
+import { abortOnClientGone } from "../gateway/clientGone.js";
 import type { RegistryReader } from "../registry/projection.js";
 
 /**
@@ -45,8 +46,8 @@ import type { RegistryReader } from "../registry/projection.js";
  * differs is the response shape, and only that: a JSON popup URL instead of a
  * 302 — the popup URL carries ONLY the attempt's single-use nonce, and the
  * vendor authorize URL the consult returned is deliberately dropped (the
- * nonce entry re-derives it portal-side at redemption; the verifier never
- * leaves the attempt row).
+ * auth-host consent entry binds the attempt and the portal re-derives the URL
+ * at bind; the verifier never leaves the attempt row).
  */
 
 export interface DevConsentStartRuntime {
@@ -171,10 +172,7 @@ export function makeDevConsentStartHandler(rt: DevConsentStartRuntime) {
       });
 
       // Abort the consult if the caller goes away — the shared seam wiring.
-      const abort = new AbortController();
-      reply.raw.on("close", () => {
-        if (!reply.raw.writableEnded) abort.abort();
-      });
+      const signal = abortOnClientGone(reply);
 
       let consult: ConsultResponse;
       try {
@@ -183,7 +181,7 @@ export function makeDevConsentStartHandler(rt: DevConsentStartRuntime) {
           rt.internalKey,
           consultRequest,
           String(req.id),
-          abort.signal,
+          signal,
         );
       } catch {
         // Fixed-string log fields only — no consult body, no token material.
@@ -204,10 +202,10 @@ export function makeDevConsentStartHandler(rt: DevConsentStartRuntime) {
       switch (consult.outcome) {
         case "started": {
           // The handoff: auth host + the entry path + the nonce, nothing else.
-          // The consult's authorizeUrl is dropped here by
-          // design — carrying it would bypass the single-use redemption that
-          // makes the popup one-time; the portal re-derives it at redemption
-          // from the attempt it stored (state + verifier stay server-side).
+          // The consult's authorizeUrl is dropped here by design: the popup
+          // first proves identity at the auth-host entry, which binds the
+          // nonce and asks the portal to re-derive the vendor URL from the
+          // attempt it stored (state + verifier stay server-side).
           const popupUrl = new URL(CONSENT_NONCE_ENTRY_PATH, publicOrigin(rt.config, "auth"));
           popupUrl.searchParams.set("nonce", nonce);
           setOutcome("started");

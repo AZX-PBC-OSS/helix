@@ -64,6 +64,9 @@ Behavior notes:
 - `buildProvider`/`startDevIdp` accept `omitOidClaim: true` — a test-only
   issuer whose tokens lack the `oid` claim, for driving the consumers'
   fail-closed login-refusal paths (ADR-0048 decision 2).
+- `startDevIdp` returns `setInteractionCoop(enabled)`, a test-only knob that
+  adds `Cross-Origin-Opener-Policy: same-origin` to interaction documents, so a
+  browser lane can model an IdP hop that severs `window.opener`.
 
 ## In tests
 

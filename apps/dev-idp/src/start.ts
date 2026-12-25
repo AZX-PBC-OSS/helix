@@ -14,6 +14,12 @@ export interface StartDevIdpOptions extends DevIdpOptions {
 export interface RunningDevIdp {
   issuer: string;
   port: number;
+  /**
+   * Test knob: when enabled, interaction documents carry
+   * `Cross-Origin-Opener-Policy: same-origin`, modeling an IdP document that
+   * severs `window.opener` before the browser reaches the vendor.
+   */
+  setInteractionCoop(enabled: boolean): void;
   close(): Promise<void>;
 }
 
@@ -35,6 +41,7 @@ export async function startDevIdp(opts: StartDevIdpOptions = {}): Promise<Runnin
 
   const provider = buildProvider(issuer, opts);
   const oidcCallback = provider.callback();
+  let interactionCoop = false;
 
   server.on("request", (req, res) => {
     // oidc-provider builds URLs from Koa's request host. Compare the complete
@@ -47,7 +54,7 @@ export async function startDevIdp(opts: StartDevIdpOptions = {}): Promise<Runnin
 
     const url = new URL(req.url ?? "/", issuer);
     void (async () => {
-      if (!(await handleInteraction(provider, req, res, url))) {
+      if (!(await handleInteraction(provider, req, res, url, { coop: interactionCoop }))) {
         await oidcCallback(req, res);
       }
     })().catch((err: unknown) => {
@@ -62,6 +69,9 @@ export async function startDevIdp(opts: StartDevIdpOptions = {}): Promise<Runnin
   return {
     issuer,
     port,
+    setInteractionCoop: (enabled: boolean) => {
+      interactionCoop = enabled;
+    },
     close: async () => {
       server.close();
       server.closeAllConnections();

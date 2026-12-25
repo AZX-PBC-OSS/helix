@@ -29,6 +29,8 @@ import {
   SPAN_AUTH_START,
 } from "@azx-pbc/shared/telemetry";
 import { spanRoute } from "../../telemetry.js";
+import type { PortalProvider } from "../../routing/portalProvider.js";
+import { findConsentCallbackReturn, handleConsentCallback } from "../../routing/consentBind.js";
 
 /**
  * The auth host (architecture Appendix A.1 steps 2–7): `/start` begins a
@@ -45,6 +47,9 @@ export interface AuthHostRuntime {
   registry: RegistryReader;
   sessions: SessionStore;
   oidc: OidcClient;
+  /** Consent bind seam; null ⇒ the consent return refuses fail-closed. */
+  portal: PortalProvider | null;
+  internalKey: Buffer | null;
 }
 
 function requestUrl(req: FastifyRequest): URL {
@@ -129,6 +134,16 @@ export function makeCallbackHandler(rt: AuthHostRuntime) {
     // so `url.path` is the bare route and nothing else (ADR-0037 decision 6).
     (req) => ({ "http.route": ROUTE_AUTH_CALLBACK, ...spanUrlAttributes(req.url) }),
     async function handleCallback(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+      // A consent return is identified by its per-attempt cookie name, or by
+      // the consent-state marker when that cookie is absent, and dispatched
+      // before the login flow cookie is touched: the two flow tokens are
+      // never interchangeable and neither branch clears the other's cookie.
+      const consentReturn = findConsentCallbackReturn(req);
+      if (consentReturn) {
+        await handleConsentCallback(req, reply, rt, consentReturn);
+        return;
+      }
+
       // Every terminal response burns the flow cookie — it is strictly one-shot.
       reply.header("set-cookie", clearFlowCookie()).header("cache-control", "no-store");
 

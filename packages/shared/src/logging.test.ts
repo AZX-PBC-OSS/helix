@@ -28,6 +28,12 @@ describe("redactUrl — platform-minted credentials", () => {
     );
   });
 
+  it("redacts the consent entry nonce on the auth-host entry URL", () => {
+    expect(
+      redactUrl("/connections/consent/start?nonce=0123456789abcdef&prompt=select_account"),
+    ).toBe("/connections/consent/start?nonce=REDACTED&prompt=select_account");
+  });
+
   it("redacts the OAuth state and PKCE verifier wherever they ride a URL", () => {
     // The consent callback's lookup key, and the PKCE secret.
     expect(redactUrl("/connections/callback?code=x&state=STATE-VALUE")).toBe(

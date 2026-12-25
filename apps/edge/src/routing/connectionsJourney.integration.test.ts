@@ -1,6 +1,6 @@
 import { execSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { connect as tcpConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   CONNECTIONS_CALLBACK_PATH,
   CONSENT_NONCE_ENTRY_PATH,
+  CONSENT_PROOF_HEADER,
   ConnectionMaterialSchema,
   DevConsentStartResponseSchema,
   FETCH_ERROR_CODES,
@@ -72,7 +73,7 @@ import { testAuthConfig, testDevGatewayConfig, testEdgeConfig } from "../test/co
  * the edge's `portalUrl` seam was once pointed at a dead port — unwiring the
  * start route's consult join. The prod-journey test failed at its first
  * assert (the start route answered its 503 couldn't-start page instead of a
- * 302 to the vendor; no connection row appeared and the delegated call 403'd).
+ * 302 to the auth-host consent entry; no connection row appeared and the delegated call 403'd).
  * The seam was restored and the suite re-run green. Each asserted hop is a
  * real production join: consult (edge→portal internal JWT), authorize redirect
  * (edge→vendor URL), callback (edge proxy→portal→egress exchange), CAS save,
@@ -132,6 +133,7 @@ const delegatedCustody: SecretStore = {
 let vendor: RunningDevOAuthVendor;
 let rotatingVendor: RunningDevOAuthVendor;
 let staticVendor: RunningDevOAuthVendor;
+let edgeOidc: FakeOidcClient;
 let portal: TestApp;
 let edge: FastifyInstance;
 let devGateway: FastifyInstance;
@@ -143,6 +145,7 @@ let delegatedPool: Pool;
 let sessionsStore: PgSessionStore;
 const terminators: TlsServer[] = [];
 const terminatorSockets: Set<import("node:net").Socket>[] = [];
+let certDir: string | null = null;
 /** The https front for one vendor's authorize screen. */
 function terminatorPortOf(v: RunningDevOAuthVendor): number {
   const port = terminatorPorts.get(v);
@@ -173,6 +176,20 @@ async function pollUntil<T>(
 
 /** The prod principal: session user, app owner, My Connections actor. */
 const userOid = `journey-user-${randomUUID().slice(0, 8)}`;
+const aliceIdentity = {
+  oid: userOid,
+  displayName: "Alice Anders",
+  name: "Alice Anders",
+  email: "alice@azx.dev",
+  groups: [],
+};
+const bobIdentity = {
+  oid: `journey-bob-${randomUUID().slice(0, 8)}`,
+  displayName: "Bob Builder",
+  name: "Bob Builder",
+  email: "bob@azx.dev",
+  groups: [],
+};
 
 interface Fixture {
   slug: string;
@@ -402,8 +419,8 @@ function popupUrlOf(started: ReturnType<typeof DevConsentStartResponseSchema.par
 }
 
 /**
- * Follow the start route's 302 through the (TLS-terminated) vendor authorize
- * screen; returns the vendor's redirect back to the fixed callback.
+ * Follow a vendor authorize URL through the (TLS-terminated) screen; returns
+ * the vendor's redirect back to the fixed callback.
  */
 async function vendorAuthorize(authorizeUrl: string): Promise<{ code: string; state: string }> {
   const res = await undiciRequest(authorizeUrl, { dispatcher: browserAgent });
@@ -443,32 +460,122 @@ async function prodStart(
   };
 }
 
-/** The vendor's redirect delivered to the auth host — the edge's reverse proxy
- * forwards it to the real portal. */
-async function callbackThroughEdge(
-  query: Record<string, string>,
-): Promise<{ status: number; body: string }> {
-  const res = await edge.inject({
-    url: `${CONNECTIONS_CALLBACK_PATH}?${new URLSearchParams(query).toString()}`,
-    headers: { host: `${AUTH_HOST}:8080` },
-  });
-  return { status: res.statusCode, body: res.body };
+/** A minimal browser cookie jar for auth-host edge hops. */
+class AuthJar {
+  readonly cookies = new Map<string, string>();
+
+  absorb(res: { headers: Record<string, unknown> }): void {
+    const raw = res.headers["set-cookie"];
+    const lines = Array.isArray(raw) ? (raw as string[]) : raw ? [String(raw)] : [];
+    for (const line of lines) {
+      const [pair = "", ...attrs] = line.split(";");
+      const eq = pair.indexOf("=");
+      if (eq === -1) continue;
+      const name = pair.slice(0, eq).trim();
+      const value = pair.slice(eq + 1).trim();
+      const maxAge = attrs.find((a) => a.trim().toLowerCase().startsWith("max-age="));
+      const cleared = value === "" || (maxAge !== undefined && maxAge.trim().endsWith("=0"));
+      if (cleared) this.cookies.delete(name);
+      else this.cookies.set(name, value);
+    }
+  }
+
+  header(): string | undefined {
+    if (this.cookies.size === 0) return undefined;
+    return [...this.cookies.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+  }
+
+  has(name: string): boolean {
+    return this.cookies.has(name);
+  }
 }
 
-/** Open the popup URL (the nonce entry) through the edge's auth-host proxy. */
-async function openPopup(
-  popupUrl: string,
-): Promise<{ status: number; location?: string; body: string }> {
-  const url = new URL(popupUrl);
+async function authHostGet(
+  pathAndQuery: string,
+  jar: AuthJar,
+  extraHeaders: Record<string, string> = {},
+) {
+  const cookie = jar.header();
   const res = await edge.inject({
-    url: `${url.pathname}${url.search}`,
-    headers: { host: `${AUTH_HOST}:8080` },
+    url: pathAndQuery,
+    headers: {
+      host: `${AUTH_HOST}:8080`,
+      ...(cookie ? { cookie } : {}),
+      ...extraHeaders,
+    },
   });
+  jar.absorb(res);
+  return res;
+}
+
+/** Open the auth-host consent entry (or dev popup URL) and stop at the IdP redirect. */
+async function openConsentEntry(
+  entryUrl: string,
+  jar: AuthJar,
+): Promise<{ status: number; location?: string; body: string }> {
+  const url = new URL(entryUrl);
+  const res = await authHostGet(`${url.pathname}${url.search}`, jar);
   return {
     status: res.statusCode,
     location: res.headers.location as string | undefined,
     body: res.body,
   };
+}
+
+/** Complete the IdP consent round-trip with the given principal. */
+async function completeIdpCallback(
+  idpAuthorizeUrl: string,
+  jar: AuthJar,
+  identity: FakeOidcClient["identity"] = aliceIdentity,
+): Promise<{ status: number; location?: string; body: string }> {
+  edgeOidc.identity = identity;
+  const idpState = new URL(idpAuthorizeUrl).searchParams.get("state");
+  expect(idpState).toBeTruthy();
+  const res = await authHostGet(`/callback?code=idp-test-code&state=${idpState}`, jar);
+  return {
+    status: res.statusCode,
+    location: res.headers.location as string | undefined,
+    body: res.body,
+  };
+}
+
+/** The vendor's redirect delivered to the auth host through the real proxy. */
+async function callbackThroughEdge(
+  query: Record<string, string>,
+  jar?: AuthJar,
+  extraHeaders: Record<string, string> = {},
+): Promise<{ status: number; body: string }> {
+  const res = await authHostGet(
+    `${CONNECTIONS_CALLBACK_PATH}?${new URLSearchParams(query).toString()}`,
+    jar ?? new AuthJar(),
+    extraHeaders,
+  );
+  return { status: res.statusCode, body: res.body };
+}
+
+/**
+ * Drive the whole entry → IdP → bind → vendor → callback journey from an
+ * entry/popup URL in one browser jar. Stops before the vendor when the bind
+ * refuses, returning the bind screen for the caller to assert on.
+ */
+async function completeConsentFromEntry(
+  entryUrl: string,
+  jar: AuthJar,
+  opts: { identity?: FakeOidcClient["identity"] } = {},
+): Promise<{
+  stage: "bind" | "vendor" | "done";
+  entry: { status: number; location?: string; body: string };
+  bind?: { status: number; location?: string; body: string };
+  vendorAuthorizeUrl?: string;
+  done?: { status: number; body: string };
+}> {
+  const entry = await openConsentEntry(entryUrl, jar);
+  if (entry.status !== 302 || !entry.location) return { stage: "bind", entry, bind: entry };
+  const bind = await completeIdpCallback(entry.location, jar, opts.identity);
+  if (bind.status !== 303 || !bind.location) return { stage: "bind", entry, bind };
+  const redirect = await vendorAuthorize(bind.location);
+  const done = await callbackThroughEdge(redirect, jar);
+  return { stage: "done", entry, bind, vendorAuthorizeUrl: bind.location, done };
 }
 
 /** One delegated call through the edge's real fetch gateway → real egress →
@@ -554,13 +661,22 @@ async function gatewayRow(appId: string, outcome: string): Promise<GatewayRow> {
  * drive the real entry points, never a seeded connection. */
 async function connectJourney(
   f: Fixture,
-  opts: { env: "prod" | "dev"; sessionCookie?: string; devToken?: string },
+  opts: {
+    env: "prod" | "dev";
+    sessionCookie?: string;
+    devToken?: string;
+    identity?: FakeOidcClient["identity"];
+  },
 ): Promise<{ status: number; body: string }> {
+  const jar = new AuthJar();
   if (opts.env === "prod") {
     const start = await prodStart(f.slug, f.ref, opts.sessionCookie as string);
     expect(start.status).toBe(302);
-    const redirect = await vendorAuthorize(start.location as string);
-    return callbackThroughEdge(redirect);
+    const result = await completeConsentFromEntry(start.location as string, jar, {
+      ...(opts.identity ? { identity: opts.identity } : {}),
+    });
+    expect(result.done).toBeTruthy();
+    return result.done!;
   }
   const start = await devGateway.inject({
     method: "POST",
@@ -568,10 +684,12 @@ async function connectJourney(
     headers: { authorization: `Bearer ${opts.devToken as string}`, origin: DEV_ORIGIN },
   });
   expect(start.statusCode).toBe(200);
-  const entry = await openPopup(popupUrlOf(DevConsentStartResponseSchema.parse(start.json())));
-  expect(entry.status).toBe(302);
-  const redirect = await vendorAuthorize(entry.location as string);
-  return callbackThroughEdge(redirect);
+  const popupUrl = popupUrlOf(DevConsentStartResponseSchema.parse(start.json()));
+  const result = await completeConsentFromEntry(popupUrl, jar, {
+    ...(opts.identity ? { identity: opts.identity } : {}),
+  });
+  expect(result.done).toBeTruthy();
+  return result.done!;
 }
 
 /** The app-facing connection-status read (ADR-0031 as amended): the prod GET
@@ -608,6 +726,11 @@ async function devStatusRead(
     status: res.statusCode,
     body: res.body === "" ? {} : (res.json() as Record<string, unknown>),
   };
+}
+
+/** Vendor authorization-code exchanges performed so far (the refusal oracle). */
+function exchangeCount(v: RunningDevOAuthVendor = vendor): number {
+  return v.tokenCalls().filter((c) => c.grantType === "authorization_code").length;
 }
 
 // ── Composition ───────────────────────────────────────────────────────────────
@@ -670,7 +793,7 @@ beforeAll(async () => {
   // socket pump: TLS ends at the terminator, plain http reaches the vendor).
   // One per vendor instance, so a fixture's authorize URL always reaches ITS
   // vendor's token endpoint.
-  const certDir = mkdtempSync(join(tmpdir(), "journey-tls-"));
+  certDir = mkdtempSync(join(tmpdir(), "journey-tls-"));
   execSync(
     `openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 2 -nodes ` +
       `-subj "/CN=localhost" -addext "subjectAltName=DNS:localhost"`,
@@ -819,7 +942,11 @@ beforeAll(async () => {
     registry: liveRegistry,
     blob: new FakeBlobReader(),
     sessions: sessionsStore,
-    oidc: new FakeOidcClient(),
+    oidc: (() => {
+      edgeOidc = new FakeOidcClient();
+      edgeOidc.identity = aliceIdentity;
+      return edgeOidc;
+    })(),
     usage: new PgUsageStore(roleUrl("helix_edge"), { max: 4 }),
     egress: new HttpEgressProvider(egressBaseUrl, { timeoutMs: 10_000 }),
     instructionKey,
@@ -871,6 +998,7 @@ afterAll(async () => {
     await new Promise<void>((resolve) => t.close(() => resolve()));
   }
   await browserAgent.close();
+  if (certDir) rmSync(certDir, { recursive: true, force: true });
   delete process.env.PORTAL_EGRESS_URL;
   delete process.env.PORTAL_ADMIN_GROUP_ID;
   try {
@@ -887,6 +1015,7 @@ afterEach(() => {
   vendor?.resetTokenCalls();
   rotatingVendor?.resetTokenCalls();
   staticVendor?.resetTokenCalls();
+  if (edgeOidc) edgeOidc.identity = aliceIdentity;
 });
 
 // ── The journey ───────────────────────────────────────────────────────────────
@@ -896,13 +1025,32 @@ describe("the prod consent journey through the real entry points", () => {
     const f = await seedFixture("prod-journey", { envs: ["prod"], vendorToUse: vendor });
     const sessionCookie = await seedSession(f.appId);
 
-    // 1 — the explicit start on the app host: a same-origin navigation from a
-    // real session. The 302 IS the consult's success: the authorize URL
-    // carries the protocol state the portal assembled from the SEALED client
-    // identity it opened out of the shared custody.
+    // 1. The explicit start on the app host: a same-origin navigation from a
+    // real session. The portal wrote the attempt and the popup is 302'd to the
+    // auth-host consent entry carrying only the nonce, no state or vendor URL.
     const start = await prodStart(f.slug, f.ref, sessionCookie);
     expect(start.status).toBe(302);
-    const authorizeUrl = new URL(start.location as string);
+    const entryUrl = new URL(start.location as string);
+    expect(entryUrl.protocol).toBe("https:");
+    expect(entryUrl.origin).toBe(`https://${AUTH_HOST}:8080`);
+    expect(entryUrl.pathname).toBe(CONSENT_NONCE_ENTRY_PATH);
+    expect([...entryUrl.searchParams.keys()]).toEqual(["nonce"]);
+    expect(start.location).not.toContain("state");
+
+    // 2. The entry signs the browser in through the OIDC client (no prompt by
+    // default), binds the attempt in the portal, sets the per-attempt binding
+    // cookie, and 303s to the vendor with the protocol state assembled from
+    // the sealed client identity.
+    const jar = new AuthJar();
+    const entry = await openConsentEntry(start.location as string, jar);
+    expect(entry.status).toBe(302);
+    const idpAuthorize = new URL(entry.location as string);
+    expect(idpAuthorize.origin).toBe("https://idp.example");
+    expect(idpAuthorize.searchParams.get("prompt")).toBeNull();
+
+    const bind = await completeIdpCallback(entry.location as string, jar);
+    expect(bind.status).toBe(303);
+    const authorizeUrl = new URL(bind.location as string);
     expect(authorizeUrl.protocol).toBe("https:");
     expect(authorizeUrl.pathname).toBe("/authorize");
     expect(authorizeUrl.searchParams.get("client_id")).toBe("journey-fixture-client");
@@ -910,15 +1058,20 @@ describe("the prod consent journey through the real entry points", () => {
     expect(authorizeUrl.searchParams.get("code_challenge_method")).toBe("S256");
     expect(authorizeUrl.searchParams.get("state")).toBeTruthy();
     expect(authorizeUrl.searchParams.get("scope")).toBe("read write");
+    // The consent OIDC cookie was burned; the binding cookie is set.
+    expect([...jar.cookies.keys()].some((k) => k.startsWith("__Host-consent-oidc-"))).toBe(false);
+    expect(
+      [...jar.cookies.keys()].some(
+        (k) => k.startsWith("__Host-consent-") && !k.startsWith("__Host-consent-oidc-"),
+      ),
+    ).toBe(true);
 
-    // 2 — the browser approves at the vendor and lands on the fixed callback.
-    const redirect = await vendorAuthorize(start.location as string);
+    // 3. The browser approves at the vendor and lands on the fixed callback
+    // with the binding cookie; the proxy forwards the proof and the callback
+    // claims, exchanges, and saves.
+    const redirect = await vendorAuthorize(bind.location as string);
     expect(redirect.state).toBe(authorizeUrl.searchParams.get("state"));
-
-    // 3 — the callback through the edge's reverse proxy → portal → egress
-    // exchange → CAS save: the completion page posts connected to the
-    // recorded opener origin and closes.
-    const done = await callbackThroughEdge(redirect);
+    const done = await callbackThroughEdge(redirect, jar);
     expect(done.status).toBe(200);
     expect(done.body).toContain('"outcome":"connected"');
     expect(done.body).toContain(`window.opener.postMessage(message, "${appOriginOf(f.slug)}")`);
@@ -1052,15 +1205,20 @@ describe("the dev-tier journey", () => {
     expect([...popup.searchParams.keys()]).toEqual(["nonce"]);
     expect(popupUrl).not.toContain(f.devToken as string);
 
-    // 2 — the popup opens the nonce entry (through the edge's auth-host proxy)
-    // and is redirected straight to the vendor.
-    const entry = await openPopup(popupUrl);
+    // 2. The popup opens the auth-host consent entry, signs in through the
+    // OIDC client, binds the attempt, and is sent to the vendor.
+    const jar = new AuthJar();
+    const entry = await openConsentEntry(popupUrl, jar);
     expect(entry.status).toBe(302);
-    expect(entry.location).toMatch(/^https:\/\/localhost:\d+\/authorize/);
+    expect(entry.location).toMatch(/^https:\/\/idp\.example\/authorize/);
 
-    // 3 — the browser approves; the callback completes the attempt.
-    const redirect = await vendorAuthorize(entry.location as string);
-    const done = await callbackThroughEdge(redirect);
+    // 3. The IdP returns; the bind sets the binding cookie and 303s to the
+    // vendor, whose consent completes the attempt through the callback.
+    const bind = await completeIdpCallback(entry.location as string, jar);
+    expect(bind.status).toBe(303);
+    expect(bind.location).toMatch(/^https:\/\/localhost:\d+\/authorize/);
+    const redirect = await vendorAuthorize(bind.location as string);
+    const done = await callbackThroughEdge(redirect, jar);
     expect(done.status).toBe(200);
     expect(done.body).toContain('"outcome":"connected"');
     // The completion message targets the DEV caller's validated origin —
@@ -1077,11 +1235,12 @@ describe("the dev-tier journey", () => {
     expect(row.status).toBe("live");
     expect(row.userOid).toBe(userOid);
 
-    // 5 — the replayed popup URL is refused after first use.
-    const replay = await openPopup(popupUrl);
-    expect(replay.status).toBe(200);
-    expect(replay.location).toBeUndefined();
-    expect(replay.body).toContain("isn't valid anymore");
+    // 5. The replayed popup URL is refused after first use at the bind.
+    const replay = await completeConsentFromEntry(popupUrl, new AuthJar());
+    expect(replay.stage).toBe("bind");
+    expect(replay.bind?.status).toBe(200);
+    expect(replay.bind?.location).toBeUndefined();
+    expect(replay.bind?.body).toContain("This link is not valid for the signed-in account");
 
     // 6 — the dev-tier delegated call rides the same identity through the dev
     // gateway: the vendor sees the dev connection's token.
@@ -1381,6 +1540,7 @@ describe("disconnection, sensitive edits, deletion", () => {
       }),
     ).toBe(1);
 
+    const exchangesBeforeEdit = exchangeCount();
     // …the administrator applies a sensitive edit (confirmed)…
     const put = await portalApi("PUT", `/api/v1/providers/${providerIdOf(f, "prod")}`, "admin", {
       displayName: f.displayName,
@@ -1395,13 +1555,15 @@ describe("disconnection, sensitive edits, deletion", () => {
     expect(put.statusCode).toBe(200);
     expect(put.body.revision).toBe(f.providerRevision + 1);
 
-    // …and the vendor's redirect can no longer establish: the attempt died
-    // with the edit, and nothing is saved.
-    const redirect = await vendorAuthorize(start.location as string);
-    const done = await callbackThroughEdge(redirect);
-    expect(done.status).toBe(200);
-    expect(done.body).not.toContain('"outcome":"connected"');
-    expect(done.body).toContain("This attempt was cancelled.");
+    // …and the entry can no longer bind: the attempt died with the edit, and
+    // nothing is saved.
+    const refused = await completeConsentFromEntry(start.location as string, new AuthJar());
+    expect(refused.stage).toBe("bind");
+    expect(refused.bind?.status).toBe(200);
+    expect(refused.bind?.location).toBeUndefined();
+    expect(refused.bind?.body).not.toContain('"outcome":"connected"');
+    expect(refused.bind?.body).toContain("This link is not valid for the signed-in account");
+    expect(exchangeCount()).toBe(exchangesBeforeEdit);
     expect(
       await portal.prisma.userConnection.count({ where: { providerId: providerIdOf(f, "prod") } }),
     ).toBe(0);
@@ -1447,14 +1609,16 @@ describe("disconnection, sensitive edits, deletion", () => {
     );
 
     // And the binding serves again: the start consults effective stamps and
-    // hands the popup to the vendor, whose consent (already granted earlier in
-    // this flow) re-establishes the connection the edit killed.
+    // hands the popup to the auth-host entry, whose identity proof and vendor
+    // consent re-establish the connection the edit killed.
     const recovered = await prodStart(f.slug, f.ref, sessionCookie);
     expect(recovered.status).toBe(302);
-    const recoveredRedirect = await vendorAuthorize(recovered.location as string);
-    const recoveredDone = await callbackThroughEdge(recoveredRedirect);
-    expect(recoveredDone.status, recoveredDone.body).toBe(200);
-    expect(recoveredDone.body).toContain('"outcome":"connected"');
+    const recoveredResult = await completeConsentFromEntry(
+      recovered.location as string,
+      new AuthJar(),
+    );
+    expect(recoveredResult.done?.status, recoveredResult.done?.body).toBe(200);
+    expect(recoveredResult.done?.body).toContain('"outcome":"connected"');
     expect(
       await portal.prisma.userConnection.count({ where: { providerId: providerIdOf(f, "prod") } }),
     ).toBe(1);
@@ -1538,5 +1702,315 @@ describe("disconnection, sensitive edits, deletion", () => {
     // binding); nothing restored either consent or connection.
     const restart = await prodStart(f.slug, f.ref, sessionCookie);
     expect(restart.body).toContain("Connection not available");
+  }, 30_000);
+});
+
+describe("browser-binding enforcement: refusals exchange and save nothing", () => {
+  it("refuses a different signed-in user at the entry, audits it, and lets the starter retry via select_account", async () => {
+    const f = await seedFixture("bind-other-user", { envs: ["prod"], vendorToUse: vendor });
+    const sessionCookie = await seedSession(f.appId);
+    const start = await prodStart(f.slug, f.ref, sessionCookie);
+    expect(start.status).toBe(302);
+    const exchangesBefore = exchangeCount();
+
+    // B opens A's entry link and signs in as B: the bind refuses and consumes
+    // nothing, and A's attempt stays pending.
+    const jarB = new AuthJar();
+    const entryB = await openConsentEntry(start.location as string, jarB);
+    expect(entryB.status).toBe(302);
+    const refused = await completeIdpCallback(entryB.location as string, jarB, bobIdentity);
+    expect(refused.status).toBe(200);
+    expect(refused.location).toBeUndefined();
+    expect(refused.body).toContain(
+      "This link is not valid for the signed-in account or has expired",
+    );
+    expect(
+      [...jarB.cookies.keys()].some(
+        (name) => name.startsWith("__Host-consent-") && !name.startsWith("__Host-consent-oidc-"),
+      ),
+    ).toBe(false);
+    expect(jarB.cookies.has("__Host-oidc-flow")).toBe(false);
+    expect(exchangeCount()).toBe(exchangesBefore);
+    expect(
+      await portal.prisma.userConnection.count({ where: { providerId: providerIdOf(f, "prod") } }),
+    ).toBe(0);
+    const attempt = await portal.prisma.connectionConsentAttempt.findFirstOrThrow({
+      where: { providerId: providerIdOf(f, "prod") },
+    });
+    expect(attempt.nonceRedeemedAt).toBeNull();
+    expect(attempt.browserBindingHash).toBeNull();
+    const audit = await portal.prisma.auditEvent.findFirstOrThrow({
+      where: { action: "connection.consent_rejected", appId: f.appId },
+    });
+    expect(audit.actor).toBe(bobIdentity.oid);
+    expect(audit.metadata).toMatchObject({ reason: "user_mismatch", providerRef: f.ref });
+
+    // The refusal page's retry link returns to the entry with
+    // prompt=select_account; A signs in and completes.
+    const hrefMatch = /href="([^"]+)"/.exec(refused.body);
+    expect(hrefMatch).toBeTruthy();
+    const retry = new URL(hrefMatch![1]!.replace(/&amp;/g, "&"), `https://${AUTH_HOST}:8080`);
+    expect(retry.pathname).toBe(CONSENT_NONCE_ENTRY_PATH);
+    expect(retry.searchParams.get("nonce")).toBe(
+      new URL(start.location as string).searchParams.get("nonce"),
+    );
+    expect(retry.searchParams.get("prompt")).toBe("select_account");
+
+    const jarA = new AuthJar();
+    const entryA = await openConsentEntry(retry.toString(), jarA);
+    expect(entryA.status).toBe(302);
+    expect(new URL(entryA.location as string).searchParams.get("prompt")).toBe("select_account");
+    const bindA = await completeIdpCallback(entryA.location as string, jarA, aliceIdentity);
+    expect(bindA.status).toBe(303);
+    const redirect = await vendorAuthorize(bindA.location as string);
+    const done = await callbackThroughEdge(redirect, jarA);
+    expect(done.status).toBe(200);
+    expect(done.body).toContain('"outcome":"connected"');
+    expect(
+      await portal.prisma.userConnection.count({ where: { providerId: providerIdOf(f, "prod") } }),
+    ).toBe(1);
+  }, 30_000);
+
+  it("refuses a callback in a second browser, burns the attempt, and refuses the replay", async () => {
+    const f = await seedFixture("bind-second-browser", { envs: ["prod"], vendorToUse: vendor });
+    const sessionCookie = await seedSession(f.appId);
+    const start = await prodStart(f.slug, f.ref, sessionCookie);
+    expect(start.status).toBe(302);
+
+    const jarA = new AuthJar();
+    const entry = await openConsentEntry(start.location as string, jarA);
+    expect(entry.status).toBe(302);
+    const bind = await completeIdpCallback(entry.location as string, jarA, aliceIdentity);
+    expect(bind.status).toBe(303);
+
+    // A replayed entry link after bind is refused at the bind.
+    const replay = await completeConsentFromEntry(start.location as string, new AuthJar());
+    expect(replay.stage).toBe("bind");
+    expect(replay.bind?.body).toContain("This link is not valid for the signed-in account");
+    expect(replay.bind?.location).toBeUndefined();
+
+    const redirect = await vendorAuthorize(bind.location as string);
+    const exchangesBefore = exchangeCount();
+
+    // A second browser (empty jar) delivers the vendor callback: no proof, so
+    // the attempt is burned before any exchange.
+    const second = await callbackThroughEdge(redirect, new AuthJar());
+    expect(second.status).toBe(200);
+    expect(second.body).toContain("isn't valid anymore");
+    expect(second.body).not.toContain("postMessage");
+    expect(exchangeCount()).toBe(exchangesBefore);
+    expect(
+      await portal.prisma.userConnection.count({ where: { providerId: providerIdOf(f, "prod") } }),
+    ).toBe(0);
+    expect(
+      await portal.prisma.connectionConsentAttempt.findFirst({
+        where: { providerId: providerIdOf(f, "prod") },
+      }),
+    ).toBeNull();
+    const audit = await portal.prisma.auditEvent.findFirstOrThrow({
+      where: { action: "connection.consent_rejected", appId: f.appId },
+    });
+    expect(audit.metadata).toMatchObject({ reason: "unbound_browser", providerRef: f.ref });
+
+    // A's replay of the same callback URL is refused too (the row is gone).
+    const replayCallback = await callbackThroughEdge(redirect, jarA);
+    expect(replayCallback.status).toBe(200);
+    expect(replayCallback.body).toContain("isn't valid anymore");
+    expect(exchangeCount()).toBe(exchangesBefore);
+    expect(
+      await portal.prisma.userConnection.count({ where: { providerId: providerIdOf(f, "prod") } }),
+    ).toBe(0);
+  }, 30_000);
+
+  it("ignores a client-supplied proof header and refuses an encoded callback path", async () => {
+    const f = await seedFixture("bind-proof-spoof", { envs: ["prod"], vendorToUse: vendor });
+    const sessionCookie = await seedSession(f.appId);
+    const start = await prodStart(f.slug, f.ref, sessionCookie);
+    const jar = new AuthJar();
+    const entry = await openConsentEntry(start.location as string, jar);
+    const bind = await completeIdpCallback(entry.location as string, jar, aliceIdentity);
+    expect(bind.status).toBe(303);
+    const redirect = await vendorAuthorize(bind.location as string);
+    const exchangesBefore = exchangeCount();
+
+    const spoofed = await callbackThroughEdge(redirect, new AuthJar(), {
+      [CONSENT_PROOF_HEADER]: "client-supplied-proof",
+    });
+    expect(spoofed.status).toBe(200);
+    expect(spoofed.body).toContain("isn't valid anymore");
+    expect(exchangeCount()).toBe(exchangesBefore);
+    expect(
+      await portal.prisma.userConnection.count({ where: { providerId: providerIdOf(f, "prod") } }),
+    ).toBe(0);
+
+    // Encoded callback path on a fresh attempt: the exact-path proof lift
+    // misses, so nothing is exchanged.
+    const f2 = await seedFixture("bind-encoded", { envs: ["prod"], vendorToUse: vendor });
+    const session2 = await seedSession(f2.appId);
+    const start2 = await prodStart(f2.slug, f2.ref, session2);
+    const jar2 = new AuthJar();
+    const entry2 = await openConsentEntry(start2.location as string, jar2);
+    const bind2 = await completeIdpCallback(entry2.location as string, jar2, aliceIdentity);
+    expect(bind2.status).toBe(303);
+    const redirect2 = await vendorAuthorize(bind2.location as string);
+    const exchanges2 = exchangeCount();
+    const encoded = await authHostGet(
+      `/connections/%63allback?${new URLSearchParams(redirect2).toString()}`,
+      jar2,
+    );
+    expect([200, 404]).toContain(encoded.statusCode);
+    expect(exchangeCount()).toBe(exchanges2);
+    expect(
+      await portal.prisma.userConnection.count({
+        where: { providerId: providerIdOf(f2, "prod") },
+      }),
+    ).toBe(0);
+  }, 30_000);
+
+  it("refuses an attempt that expired between bind and the vendor callback", async () => {
+    const f = await seedFixture("bind-expired", { envs: ["prod"], vendorToUse: vendor });
+    const sessionCookie = await seedSession(f.appId);
+    const start = await prodStart(f.slug, f.ref, sessionCookie);
+    const jar = new AuthJar();
+    const entry = await openConsentEntry(start.location as string, jar);
+    const bind = await completeIdpCallback(entry.location as string, jar, aliceIdentity);
+    expect(bind.status).toBe(303);
+    const redirect = await vendorAuthorize(bind.location as string);
+    await portal.prisma.connectionConsentAttempt.update({
+      where: { state: redirect.state },
+      data: { expiresAt: new Date(Date.now() - 1_000) },
+    });
+    const exchangesBefore = exchangeCount();
+    const res = await callbackThroughEdge(redirect, jar);
+    expect(res.status).toBe(200);
+    expect(res.body).toContain("This attempt expired");
+    expect(exchangeCount()).toBe(exchangesBefore);
+    expect(
+      await portal.prisma.userConnection.count({ where: { providerId: providerIdOf(f, "prod") } }),
+    ).toBe(0);
+  }, 30_000);
+
+  it("refuses the dev entry journey for a different signed-in identity", async () => {
+    const f = await seedFixture("bind-dev-refusal", {
+      envs: ["dev"],
+      vendorToUse: vendor,
+      devToken: true,
+    });
+    const start = await devGateway.inject({
+      method: "POST",
+      url: `/${f.slug}/_api/connections/${f.ref}/start`,
+      headers: { authorization: `Bearer ${f.devToken}`, origin: DEV_ORIGIN },
+    });
+    expect(start.statusCode).toBe(200);
+    const popupUrl = popupUrlOf(DevConsentStartResponseSchema.parse(start.json()));
+    const exchangesBefore = exchangeCount();
+
+    const refused = await completeConsentFromEntry(popupUrl, new AuthJar(), {
+      identity: bobIdentity,
+    });
+    expect(refused.stage).toBe("bind");
+    expect(refused.bind?.status).toBe(200);
+    expect(refused.bind?.body).toContain("This link is not valid for the signed-in account");
+    expect(refused.bind?.location).toBeUndefined();
+    expect(exchangeCount()).toBe(exchangesBefore);
+    expect(
+      await portal.prisma.userConnection.count({ where: { providerId: providerIdOf(f, "dev") } }),
+    ).toBe(0);
+
+    // The owner's own popup journey still completes with the same nonce.
+    const done = await completeConsentFromEntry(popupUrl, new AuthJar());
+    expect(done.done?.status).toBe(200);
+    expect(done.done?.body).toContain('"outcome":"connected"');
+    expect(
+      await portal.prisma.userConnection.count({ where: { providerId: providerIdOf(f, "dev") } }),
+    ).toBe(1);
+  }, 30_000);
+
+  it("refuses HEAD on both auth-host consent routes and a sect-less start", async () => {
+    const f = await seedFixture("bind-head", { envs: ["prod"], vendorToUse: vendor });
+    const sessionCookie = await seedSession(f.appId);
+    const start = await prodStart(f.slug, f.ref, sessionCookie);
+    expect(start.status).toBe(302);
+    const nonce = new URL(start.location as string).searchParams.get("nonce") as string;
+    const exchangesBefore = exchangeCount();
+
+    const headEntry = await edge.inject({
+      method: "HEAD",
+      url: `${CONSENT_NONCE_ENTRY_PATH}?nonce=${nonce}`,
+      headers: { host: `${AUTH_HOST}:8080` },
+    });
+    expect(headEntry.statusCode).toBe(404);
+    const headCallback = await edge.inject({
+      method: "HEAD",
+      url: `${CONNECTIONS_CALLBACK_PATH}?state=${"z".repeat(43)}`,
+      headers: { host: `${AUTH_HOST}:8080` },
+    });
+    expect(headCallback.statusCode).toBe(404);
+    expect(exchangeCount()).toBe(exchangesBefore);
+    expect(
+      await portal.prisma.userConnection.count({ where: { providerId: providerIdOf(f, "prod") } }),
+    ).toBe(0);
+    expect(
+      await portal.prisma.connectionConsentAttempt.count({
+        where: { providerId: providerIdOf(f, "prod") },
+      }),
+    ).toBe(1);
+
+    const noSession = await prodStart(f.slug, f.ref, "not-a-session-token");
+    expect(noSession.status).toBe(401);
+    expect(noSession.body).toContain("Sign-in required");
+  }, 30_000);
+
+  it("completes two concurrent attempts in one jar alongside an active login flow, in either order", async () => {
+    const a = await seedFixture("two-attempts-a", { envs: ["prod"], vendorToUse: vendor });
+    const b = await seedFixture("two-attempts-b", { envs: ["prod"], vendorToUse: vendor });
+    const sessionA = await seedSession(a.appId);
+    const sessionB = await seedSession(b.appId);
+    const jar = new AuthJar();
+
+    // An ordinary login flow is in progress in the same browser.
+    const loginStart = await authHostGet(`/start?app=${a.slug}&rd=/page`, jar);
+    expect(loginStart.statusCode).toBe(302);
+    const loginFlowCookie = [...jar.cookies.entries()].find(([name]) =>
+      name.startsWith("__Host-oidc-flow"),
+    );
+    expect(loginFlowCookie).toBeTruthy();
+
+    const startA = await prodStart(a.slug, a.ref, sessionA);
+    const startB = await prodStart(b.slug, b.ref, sessionB);
+    expect(startA.status).toBe(302);
+    expect(startB.status).toBe(302);
+
+    // Both consent entries coexist in the jar (per-attempt cookie names).
+    const entryA = await openConsentEntry(startA.location as string, jar);
+    const entryB = await openConsentEntry(startB.location as string, jar);
+    expect(entryA.status).toBe(302);
+    expect(entryB.status).toBe(302);
+    expect([...jar.cookies.keys()].filter((n) => n.startsWith("__Host-consent-oidc-")).length).toBe(
+      2,
+    );
+
+    // Bind B then A; neither return touches the login flow cookie.
+    const bindB = await completeIdpCallback(entryB.location as string, jar, aliceIdentity);
+    expect(bindB.status).toBe(303);
+    expect(jar.cookies.get(loginFlowCookie![0])).toBe(loginFlowCookie![1]);
+    const bindA = await completeIdpCallback(entryA.location as string, jar, aliceIdentity);
+    expect(bindA.status).toBe(303);
+    expect(jar.cookies.get(loginFlowCookie![0])).toBe(loginFlowCookie![1]);
+
+    // Both vendor callbacks complete: one live connection per fixture/provider.
+    for (const bind of [bindB, bindA]) {
+      const redirect = await vendorAuthorize(bind.location as string);
+      const done = await callbackThroughEdge(redirect, jar);
+      expect(done.status, done.body).toBe(200);
+      expect(done.body).toContain('"outcome":"connected"');
+    }
+    expect(jar.cookies.get(loginFlowCookie![0])).toBe(loginFlowCookie![1]);
+    expect(
+      await portal.prisma.userConnection.count({ where: { providerId: providerIdOf(a, "prod") } }),
+    ).toBe(1);
+    expect(
+      await portal.prisma.userConnection.count({ where: { providerId: providerIdOf(b, "prod") } }),
+    ).toBe(1);
   }, 30_000);
 });

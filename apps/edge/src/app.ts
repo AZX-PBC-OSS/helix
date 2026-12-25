@@ -1,6 +1,12 @@
 import { SHARED_QUERY_BODY_LIMIT } from "@azx-pbc/shared";
 import Fastify, { type FastifyInstance, type RouteOptions } from "fastify";
-import { HealthStatusSchema, isValidServiceWorkerScope, worstHealthState } from "@azx-pbc/shared";
+import {
+  CONNECTIONS_CALLBACK_PATH,
+  CONSENT_NONCE_ENTRY_PATH,
+  HealthStatusSchema,
+  isValidServiceWorkerScope,
+  worstHealthState,
+} from "@azx-pbc/shared";
 import { traceContextMixin } from "@azx-pbc/telemetry/correlation";
 import { loggerOption, requestIdOptions } from "@azx-pbc/shared/logging";
 import { app as appApi } from "@azx-pbc/shared/contracts";
@@ -57,6 +63,7 @@ import {
 import { JobsSubmissionThrottle } from "./gateway/jobsThrottle.js";
 import type { EgressProvider } from "./gateway/egressProvider.js";
 import { makeConnectionsProxyHandler } from "./routing/connectionsProxy.js";
+import { makeConsentEntryHandler } from "./routing/consentBind.js";
 import { makeConsentStartHandler } from "./routing/consentStart.js";
 import { AttemptCorrelations, makeConsentCancelHandler } from "./routing/consentCancel.js";
 import { makeConnectionStatusHandler } from "./routing/connectionStatus.js";
@@ -257,6 +264,10 @@ export function buildApp(deps: EdgeDeps): FastifyInstance {
   }) as unknown as FastifyInstance;
   if (deps.onRoute) app.addHook("onRoute", deps.onRoute);
 
+  // One derived edge→portal mint key for every consent seam and the
+  // auth-host proxy; null keeps each consumer fail-closed.
+  const internalKey = config.internalSecret ? deriveInternalKey(config.internalSecret) : null;
+
   // Auth routes exist only when the whole auth stack is wired (config block +
   // session store + OIDC client); otherwise they fail closed below.
   const authRuntime =
@@ -269,6 +280,8 @@ export function buildApp(deps: EdgeDeps): FastifyInstance {
           sessions: deps.sessions,
           assetSessions: makeAssetLookup(deps.sessions),
           oidc: deps.oidc,
+          portal: deps.portal ?? null,
+          internalKey,
         }
       : null;
   const gate = authRuntime ? makeSessionGate(authRuntime) : null;
@@ -509,7 +522,18 @@ export function buildApp(deps: EdgeDeps): FastifyInstance {
   // other seam) rather than disappearing.
   const handleConnections = makeConnectionsProxyHandler({
     portal: deps.portal ?? null,
-    internalKey: config.internalSecret ? deriveInternalKey(config.internalSecret) : null,
+    internalKey,
+  });
+
+  // The auth-host consent entry both journeys share (the popup signs in with
+  // the existing OIDC client before the vendor redirect). When the edge has no
+  // auth stack or portal seam the entry answers its 503 couldn't-continue page.
+  const handleConsentEntry = makeConsentEntryHandler({
+    config,
+    oidc: authRuntime?.oidc ?? null,
+    keys: authRuntime?.keys ?? null,
+    portal: deps.portal ?? null,
+    internalKey,
   });
 
   // The consent popup's prod entry — app hosts only, inside the
@@ -527,7 +551,7 @@ export function buildApp(deps: EdgeDeps): FastifyInstance {
     registry: deps.registry,
     sessions: authRuntime?.sessions ?? null,
     portal: deps.portal ?? null,
-    internalKey: config.internalSecret ? deriveInternalKey(config.internalSecret) : null,
+    internalKey,
     correlations,
   });
   const handleConsentCancel = makeConsentCancelHandler({
@@ -535,7 +559,7 @@ export function buildApp(deps: EdgeDeps): FastifyInstance {
     registry: deps.registry,
     sessions: authRuntime?.sessions ?? null,
     portal: deps.portal ?? null,
-    internalKey: config.internalSecret ? deriveInternalKey(config.internalSecret) : null,
+    internalKey,
     correlations,
   });
   // ADR-0031 as amended: the app-facing connection-status read — the same
@@ -546,7 +570,7 @@ export function buildApp(deps: EdgeDeps): FastifyInstance {
     registry: deps.registry,
     sessions: authRuntime?.sessions ?? null,
     portal: deps.portal ?? null,
-    internalKey: config.internalSecret ? deriveInternalKey(config.internalSecret) : null,
+    internalKey,
   });
 
   // The two-router discipline (architecture §3, decision 12): every request
@@ -643,6 +667,10 @@ export function buildApp(deps: EdgeDeps): FastifyInstance {
     app.route({
       method: "GET",
       url,
+      // These are GET navigations, not HEAD-safe operations: a synthesized
+      // HEAD must not mint flow state, exchange a code, create a session, or
+      // bind a consent attempt. The vendor callback routes below opt out too.
+      exposeHeadRoute: false,
       handler: async (req, reply) => {
         if (req.hostClass.kind === "auth") {
           if (handler) {
@@ -650,6 +678,33 @@ export function buildApp(deps: EdgeDeps): FastifyInstance {
           } else {
             sendUnavailable(reply, "Sign-in is not configured on this edge.");
           }
+          return;
+        }
+        if (req.hostClass.kind === "app") {
+          await serveAsset(req, reply, req.hostClass.slug);
+          return;
+        }
+        sendNotFound(reply);
+      },
+    });
+  }
+
+  // The auth-host consent entry and the vendor callback are explicit GET-only
+  // routes ahead of the `/connections/*` wildcard, with HEAD not exposed on
+  // them. The wildcard handler refuses HEAD explicitly on the auth host, so a
+  // HEAD request never reaches the portal proxy. On app hosts both paths stay
+  // ordinary assets.
+  for (const [url, authHandler] of [
+    [CONSENT_NONCE_ENTRY_PATH, handleConsentEntry],
+    [CONNECTIONS_CALLBACK_PATH, handleConnections],
+  ] as const) {
+    app.route({
+      method: "GET",
+      url,
+      exposeHeadRoute: false,
+      handler: async (req, reply) => {
+        if (req.hostClass.kind === "auth") {
+          await authHandler(req, reply);
           return;
         }
         if (req.hostClass.kind === "app") {
@@ -671,7 +726,7 @@ export function buildApp(deps: EdgeDeps): FastifyInstance {
     connectionsScope.removeAllContentTypeParsers();
     connectionsScope.addContentTypeParser("*", (_req, payload, done) => done(null, payload));
     connectionsScope.route({
-      method: ["GET", "HEAD", "POST"],
+      method: ["GET", "POST"],
       url: "/connections/*",
       handler: async (req, reply) => {
         if (req.hostClass.kind === "auth") {
@@ -718,6 +773,7 @@ export function buildApp(deps: EdgeDeps): FastifyInstance {
   app.route({
     method: "GET",
     url: "/_auth/complete",
+    exposeHeadRoute: false,
     handler: async (req, reply) => {
       if (req.hostClass.kind === "app" && handleAuthComplete) {
         await handleAuthComplete(req, reply, req.hostClass.slug);
@@ -758,6 +814,7 @@ export function buildApp(deps: EdgeDeps): FastifyInstance {
   app.route({
     method: appApi.startConnection.method,
     url: appApi.startConnection.path,
+    exposeHeadRoute: false,
     handler: async (req, reply) => {
       if (req.hostClass.kind === "app") {
         await handleConsentStart(req, reply, req.hostClass.slug);

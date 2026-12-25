@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DevEnvelopeSecretStore } from "@azx-pbc/secret-store";
 import type { TokenVerifier } from "../plugins/auth.js";
@@ -23,6 +23,8 @@ const OTHER_OID = `oid-t0024-other-${randomUUID().slice(0, 8)}`;
 const OWNER_OID = `oid-t0024-owner-${randomUUID().slice(0, 8)}`;
 
 const SEALED_ACCESS = "PLANTED-ACCESS-MATERIAL-t0024";
+const PROOF = "0123456789abcdef";
+const PROOF_HASH = createHash("sha256").update(PROOF).digest("base64url");
 
 const store = new DevEnvelopeSecretStore({ masterKey: randomBytes(32) });
 const prisma: PrismaClient = createTestPrisma();
@@ -131,6 +133,7 @@ function seedPendingAttempt(
       appId,
       env: "prod",
       openerOrigin: "https://app.example.test",
+      browserBindingHash: PROOF_HASH,
       expiresAt: new Date(Date.now() + 300_000),
       ...overrides,
     },
@@ -299,7 +302,7 @@ describe("DELETE /api/v1/connections/mine/:id — the disconnect transaction", (
     const res = await disconnect(connection.id);
     expect(res.json()).toEqual({ outcome: "disconnected" });
 
-    const claim = await claimConsentAttempt(prisma, state);
+    const claim = await claimConsentAttempt(prisma, state, PROOF);
     expect(claim).toEqual({ claimed: false, reason: "cancelled" });
     // …and the callback's completion renders the disconnected page — the
     // killed attempt can never establish anything.
@@ -307,6 +310,7 @@ describe("DELETE /api/v1/connections/mine/:id — the disconnect transaction", (
       state,
       code: null,
       error: null,
+      proof: PROOF,
     });
     expect(completion.outcome).toBe("disconnected");
   });
@@ -316,7 +320,7 @@ describe("DELETE /api/v1/connections/mine/:id — the disconnect transaction", (
     const slug = await seedAppBoundTo(provider.ref);
     const connection = await seedConnection(USER_OID, provider.id);
     const consultReq = {
-      identity: { kind: "user", userOid: USER_OID },
+      identity: { kind: "user" as const, userOid: USER_OID, nonce: "0123456789abcdef" },
       appSlug: slug,
       providerRef: provider.ref,
       openerOrigin: "https://app.example.test",
@@ -387,7 +391,7 @@ describe("DELETE /api/v1/connections/mine/:id — the disconnect transaction", (
     // …and the newer connection is fully usable by the state machine again:
     // the consult answers already_connected off the row the repeat left whole.
     const freshConsult = await consultConsent(prisma, store, {
-      identity: { kind: "user", userOid: USER_OID },
+      identity: { kind: "user" as const, userOid: USER_OID, nonce: "fedcba9876543210" },
       appSlug: slug,
       providerRef: provider.ref,
       openerOrigin: "https://app.example.test",

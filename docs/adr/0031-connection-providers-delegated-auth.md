@@ -1,6 +1,6 @@
 # 0031. Connection providers: MCP-first delegated auth, tenant-key as fallback
 
-**Status:** Accepted (2026-09-25 — proposed 2026-07-29). Phases 1–4 are implemented — see the 2026-09-25 amendment below for the deviations implementation carries, and the 2026-08-04 amendment note above for what this ADR does and does not own. Phases 5–7 remain future work. The app-facing connection-status read (2026-09-28 amendment) is implemented. The 2026-11-10 amendment is implemented through secret-backed connections; see [the feature reference](../features/secrets-and-connections.md#service-account-oauth).
+**Status:** Accepted (2026-09-25, proposed 2026-07-29). Phases 1 through 4 are implemented; see the 2026-09-25 amendment below for the deviations implementation carries, and the 2026-08-04 amendment note above for what this ADR does and does not own. Phases 5 through 7 remain future work. The app-facing connection-status read (2026-09-28 amendment) is implemented. The 2026-11-10 amendment is implemented through secret-backed connections; see [the feature reference](../features/secrets-and-connections.md#service-account-oauth). The 2026-12-24 amendment (consent bound to the initiating user's browser) is implemented.
 **Related:** ADR [0006](0006-secret-custody-seam.md) (`SecretStore` custody — the seam per-user tokens reuse), [0005](0005-ssrf-egress-controls.md) (SSRF + secret injection — the outbound mechanism), [0013](0013-egress-trust-model.md) (egress trust model — the attested instruction this extends), [0002](0002-postgres-role-split-rls.md) (role split — why `helix_edge` still cannot read a token), [0007](0007-portal-authz-v0.md) (portal authz v0 — **blocks** the group-policy half), [0016](0016-capability-manifest-approval-classifier.md) (approval classifier — catalog edits ride it), [0014](0014-same-origin-api-gateway.md) (same-origin gateway), [0017](0017-registry-listen-notify-projection.md) (LISTEN/NOTIFY projection — the no-redeploy mechanism), [0028](0028-deployment-model-customer-deployed.md) (customer-deployed — why registration is per-deployment), [0021](0021-metering-ledger.md) (metering — where "who used what" is already answered). **Design:** `docs/design/secrets-and-connections.md` §10 q2 and `docs/design/fetch-proxy.md` §10 q2 both defer "injection recipes beyond the three"; this ADR answers them and supersedes that deferral.
 
 > **Amendment (2026-08-04) — a stateless derived recipe landed ahead of this ADR, and is independent of it.**
@@ -246,6 +246,7 @@ Introduce a **connection provider catalog** as first-class control-plane data, w
 | Instruction replay / verb-resource confusion on the new path | Existing `jti` burn + `aud` + `method`/`path` binding (ADR [0013](0013-egress-trust-model.md)) |
 | Catalog edited in the UI to widen reach silently | Catalog edits ride the approval write-gate (decision 5) |
 | Authorization-code interception on the callback | PKCE + `state` nonce; one fixed HTTPS callback (decision 10) |
+| A connection is completed by someone other than the user who started it | The completing browser proves its identity on the auth host and holds the per-attempt binding cookie; a callback without the matching proof burns the attempt before any exchange (2026-12-24 amendment) |
 | Stale catalog serves a revoked provider indefinitely | LISTEN/NOTIFY invalidation; inherit ADR [0025](0025-registry-projection-hardening.md)'s staleness observability |
 
 ## Phasing
@@ -429,3 +430,40 @@ arbitrary upstream cannot echo a credential into an app-visible response.
 **Provenance:** Operator design discussion and authorized interoperability
 testing, 2026-11-10. The decisions above are accepted; no implementation or
 production validation is implied by that testing.
+
+## Amendment (2026-12-24): the consent callback is bound to the initiating user's browser
+
+A connection is saved only when the browser that completes consent has proven
+it belongs to the Helix principal who started the attempt. Before the vendor
+redirect, the popup authenticates on the auth host with the platform's OIDC
+client (the same registration and `/callback` redirect URI the login flow
+uses), and the authenticated principal must equal the attempt's user. The
+browser then receives a per-attempt `__Host-` binding cookie, and the attempt
+row stores only its SHA-256 hash. The callback claims the attempt only when
+the proof the edge forwards over the internal seam matches that hash, and only
+then is the vendor code exchanged. A callback without a matching proof
+destroys the attempt before anything is exchanged, and there is no
+compatibility path that allows an unproven completion.
+
+`state` and PKCE identify the transaction. The identity check and binding
+cookie tie it to a browser. This applies to
+the production and dev journeys alike, and the connect helper is unchanged.
+The edge performs the identity check with its existing login client, so vendor
+OAuth client code still does not live on the edge (decision 10), and the
+portal's consent routes accept calls only from the edge over the internal-JWT
+seam.
+
+Two earlier letters read with this one. The platform popup of the 2026-09-25
+amendment (item 1) now visits the auth host, and through it the identity
+provider, before the vendor's consent screen, so every consent popup carries
+an IdP interaction inside the attempt's five-minute TTL. Decision 10's single
+fixed vendor callback remains `/connections/callback`; the platform's own
+identity proof instead reuses the login flow's `/callback` before the vendor
+redirect. The threat model's new row above is this amendment's mitigation.
+Residual: IdP or vendor login CSRF, and sibling-app cookie denial of service
+(the #16 residual of [ADR-0019](0019-subdomain-per-app-isolation.md)).
+
+**Provenance:** Operator design session, 2026-12-24, on binding delegated
+consent to the initiating user and browser. The deployment order is portal
+before edge, per the
+[connection-provider rollout runbook](../runbooks/connection-provider-rollout.md).

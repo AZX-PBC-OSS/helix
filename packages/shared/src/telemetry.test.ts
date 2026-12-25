@@ -81,6 +81,31 @@ describe("the telemetry vocabulary", () => {
     ]);
   });
 
+  it("keeps the consent bind/callback outcome vocabularies bounded and duplicate-free", () => {
+    expect([...telemetry.CONSENT_BIND_OUTCOMES_TELEMETRY]).toEqual(["bound", "refused", "error"]);
+    expect([...telemetry.CONSENT_ENTRY_OUTCOMES]).toEqual([
+      "redirected",
+      "invalid",
+      "unconfigured",
+      "error",
+    ]);
+    expect([...telemetry.CONSENT_RETURN_OUTCOMES]).toEqual([
+      "redirected",
+      "invalid_flow",
+      "idp_error",
+      "exchange_failed",
+      "bind_refused",
+      "unconfigured",
+      "error",
+    ]);
+    expect(telemetry.CONSENT_CALLBACK_OUTCOMES).toContain("unbound");
+    expect(telemetry.CONSENT_OPERATIONS).toContain("bind");
+    expect(new Set(telemetry.CONSENT_CALLBACK_OUTCOMES).size).toBe(
+      telemetry.CONSENT_CALLBACK_OUTCOMES.length,
+    );
+    expect(new Set(telemetry.CONSENT_OPERATIONS).size).toBe(telemetry.CONSENT_OPERATIONS.length);
+  });
+
   it("keeps the delivery outcome vocabulary bounded, duplicate-free, and disjoint from the receiver's", () => {
     // The sender's hop outcomes and the receiver's apply outcomes ride the
     // same `helix.outcome` attribute on one trace (the delivery span and the

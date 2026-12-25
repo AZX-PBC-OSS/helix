@@ -5,8 +5,10 @@ import { startRecordingTelemetry, type RecordingTelemetry } from "@azx-pbc/telem
 import { DataCapabilitySchema, INTERNAL_AUTH_HEADER } from "@azx-pbc/shared";
 import { hashDevToken } from "@azx-pbc/shared/devToken";
 import { spanUrlAttributes } from "@azx-pbc/shared/logging";
-import { FORBIDDEN_URL_ATTRS } from "@azx-pbc/shared/telemetry";
+import { ATTR_OUTCOME, FORBIDDEN_URL_ATTRS } from "@azx-pbc/shared/telemetry";
 import {
+  SPAN_AUTH_CALLBACK,
+  SPAN_CONSENT_ENTRY,
   SPAN_CONSENT_STATUS_DEV,
   SPAN_CONSENT_STATUS_EDGE,
   SPAN_JOBS_CANCEL_EDGE,
@@ -19,7 +21,7 @@ import { withRootSpan } from "./telemetry.js";
 import { buildApp } from "./app.js";
 import { buildDevGateway } from "./devGateway/app.js";
 import type { DevTokenStore } from "./devGateway/devTokenStore.js";
-import { SESSION_COOKIE } from "./auth/cookies.js";
+import { SESSION_COOKIE, consentBindingCookieName, consentOidcCookieName } from "./auth/cookies.js";
 import { hashSessionToken, newSessionToken } from "./auth/sessions.js";
 import { testAuthConfig, testDevGatewayConfig, testEdgeConfig } from "./test/config.js";
 import {
@@ -73,12 +75,15 @@ afterAll(async () => {
 /** Distinctive enough that a substring match cannot be a false negative. */
 const HANDOFF_TOKEN = "eyJhbGciOiJIUzI1NiJ9.PLANTED-HANDOFF-TOKEN.signature";
 const OIDC_CODE = "PLANTED-OIDC-AUTHORIZATION-CODE";
+const CONSENT_ENTRY_NONCE = "PLANTED-CONSENT-ENTRY-NONCE";
+const CONSENT_BINDING_PROOF = "PLANTED-BROWSER-BINDING-PROOF";
 const UPSTREAM_KEY = "sk-PLANTED-UPSTREAM-API-KEY";
 const SAS_SIG = "PLANTED-AZURE-SAS-SIGNATURE";
 
 /** Every credential-bearing URL the platform actually produces. */
 const CREDENTIAL_URLS = [
   `/_auth/complete?token=${HANDOFF_TOKEN}&rd=/`,
+  `/connections/consent/start?nonce=${CONSENT_ENTRY_NONCE}`,
   `/callback?code=${OIDC_CODE}&state=abc`,
   `/callback?error=access_denied&error_description=${OIDC_CODE}`,
   `/_api/fetch/https://api.vendor.test/v1/users?api_key=${UPSTREAM_KEY}`,
@@ -90,7 +95,7 @@ const CREDENTIAL_URLS = [
   `/_api/fetch/https://user:${UPSTREAM_KEY}@api.vendor.test/v1`,
 ];
 
-const SECRETS = [HANDOFF_TOKEN, OIDC_CODE, UPSTREAM_KEY, SAS_SIG];
+const SECRETS = [HANDOFF_TOKEN, OIDC_CODE, CONSENT_ENTRY_NONCE, UPSTREAM_KEY, SAS_SIG];
 
 describe("span attributes never carry a credential", () => {
   it("leaks nothing from any credential-bearing URL, across every attribute", async () => {
@@ -333,15 +338,307 @@ describe("span attributes never carry a credential", () => {
       const routeSpan = recording.spans().find((s) => s.name === "helix.auth.connections.proxy");
       expect(routeSpan?.attributes["url.path"]).toBe("/connections/callback");
     });
+
+    it("leaks no browser binding proof from the callback hop", async () => {
+      const app = buildProxyEdge();
+      const state = "q".repeat(43);
+      const cookieName = consentBindingCookieName(state);
+      const res = await app.inject({
+        method: "GET",
+        url: `/connections/callback?code=${CONSENT_CODE}&state=${state}`,
+        headers: {
+          ...AUTH_HOST,
+          cookie: `${cookieName}=${CONSENT_BINDING_PROOF}`,
+        },
+      });
+      expect(res.statusCode).toBe(200);
+      await app.close();
+
+      const dump = JSON.stringify(recording.spans().map((s) => s.attributes));
+      for (const secret of [CONSENT_CODE, state, CONSENT_BINDING_PROOF]) {
+        expect(dump, `a span attribute leaked ${secret}`).not.toContain(secret);
+      }
+      expect(dump).not.toContain("?");
+      for (const span of recording.spans()) {
+        for (const key of Object.keys(span.attributes)) {
+          expect(FORBIDDEN_URL_ATTRS).not.toContain(key);
+        }
+      }
+    });
+  });
+
+  /**
+   * The auth-host consent entry. Its URL carries the attempt nonce, and the
+   * route sets a per-attempt consent flow cookie before redirecting to the
+   * IdP: neither may reach a span.
+   */
+  describe("the consent entry route", () => {
+    const AUTH_HOST = { host: "auth.local.helix.azxlabs.io" };
+
+    it("leaks no nonce or consent flow token across every attribute", async () => {
+      const app = buildApp({
+        config: testEdgeConfig({
+          auth: testAuthConfig(),
+          internalSecret: Buffer.alloc(32, 7),
+        }),
+        registry: new FakeRegistry([
+          registryEntry({
+            appId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+            slug: "notes",
+            blobPrefix: "apps/e/1/",
+          }),
+        ]),
+        blob: new FakeBlobReader(),
+        sessions: new FakeSessionStore(),
+        oidc: new FakeOidcClient(),
+        portal: new FakePortalProvider(),
+      });
+      const res = await app.inject({
+        url: `/connections/consent/start?nonce=${CONSENT_ENTRY_NONCE}`,
+        headers: AUTH_HOST,
+      });
+      expect(res.statusCode).toBe(302);
+      const rawCookies = res.headers["set-cookie"];
+      const cookieLines = Array.isArray(rawCookies) ? rawCookies : [String(rawCookies)];
+      const flowSetLine = cookieLines.find((l) => l.startsWith("__Host-consent-oidc-")) as string;
+      const flowToken = flowSetLine.slice(flowSetLine.indexOf("=") + 1, flowSetLine.indexOf(";"));
+      await app.close();
+
+      const dump = JSON.stringify(recording.spans().map((s) => s.attributes));
+      expect(dump).not.toContain(CONSENT_ENTRY_NONCE);
+      expect(dump).not.toContain(flowToken);
+      expect(dump).not.toContain("?");
+      for (const span of recording.spans()) {
+        for (const key of Object.keys(span.attributes)) {
+          expect(FORBIDDEN_URL_ATTRS).not.toContain(key);
+        }
+      }
+      const routeSpan = recording.spans().find((s) => s.name === SPAN_CONSENT_ENTRY);
+      expect(routeSpan?.attributes["url.path"]).toBe("/connections/consent/start");
+      expect(routeSpan?.attributes["helix.outcome"]).toBe("redirected");
+    });
+
+    it("pins the invalid, unconfigured, and error entry outcomes", async () => {
+      const registry = new FakeRegistry([
+        registryEntry({
+          appId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+          slug: "notes",
+          blobPrefix: "apps/e/1/",
+        }),
+      ]);
+      const baseConfig = testEdgeConfig({
+        auth: testAuthConfig(),
+        internalSecret: Buffer.alloc(32, 7),
+      });
+
+      const invalidApp = buildApp({
+        config: baseConfig,
+        registry,
+        blob: new FakeBlobReader(),
+        sessions: new FakeSessionStore(),
+        oidc: new FakeOidcClient(),
+        portal: new FakePortalProvider(),
+      });
+      const invalid = await invalidApp.inject({
+        url: "/connections/consent/start?nonce=short",
+        headers: AUTH_HOST,
+      });
+      expect(invalid.statusCode).toBe(400);
+      await invalidApp.close();
+      expect(
+        recording.spans().find((s) => s.name === SPAN_CONSENT_ENTRY)?.attributes[ATTR_OUTCOME],
+      ).toBe("invalid");
+      recording.reset();
+
+      const unconfiguredApp = buildApp({
+        config: baseConfig,
+        registry,
+        blob: new FakeBlobReader(),
+        sessions: new FakeSessionStore(),
+        oidc: new FakeOidcClient(),
+        portal: null,
+      });
+      const unconfigured = await unconfiguredApp.inject({
+        url: `/connections/consent/start?nonce=${CONSENT_ENTRY_NONCE}`,
+        headers: AUTH_HOST,
+      });
+      expect(unconfigured.statusCode).toBe(503);
+      await unconfiguredApp.close();
+      expect(
+        recording.spans().find((s) => s.name === SPAN_CONSENT_ENTRY)?.attributes[ATTR_OUTCOME],
+      ).toBe("unconfigured");
+      recording.reset();
+
+      const throwingOidc = new FakeOidcClient();
+      throwingOidc.authorizationUrl = () => {
+        throw new Error("idp unavailable");
+      };
+      const errorApp = buildApp({
+        config: baseConfig,
+        registry,
+        blob: new FakeBlobReader(),
+        sessions: new FakeSessionStore(),
+        oidc: throwingOidc,
+        portal: new FakePortalProvider(),
+      });
+      const errored = await errorApp.inject({
+        url: `/connections/consent/start?nonce=${CONSENT_ENTRY_NONCE}`,
+        headers: AUTH_HOST,
+      });
+      expect(errored.statusCode).toBe(503);
+      await errorApp.close();
+      expect(
+        recording.spans().find((s) => s.name === SPAN_CONSENT_ENTRY)?.attributes[ATTR_OUTCOME],
+      ).toBe("error");
+    });
+  });
+
+  /**
+   * The auth-host consent return branch of `/callback`. It carries the IdP
+   * code and state in the URL, the consent OIDC flow cookie, and sets the
+   * per-attempt binding secret cookie. None of them may reach a span
+   * attribute, and a failed exchange must leave a bounded outcome and one
+   * fixed warn event.
+   */
+  describe("the consent return route", () => {
+    const AUTH_HOST = { host: "auth.local.helix.azxlabs.io" };
+    const CONSENT_RETURN_NONCE = "PLANTED-CONSENT-RETURN-NONCE";
+    const IDP_CODE = "PLANTED-IDP-AUTHORIZATION-CODE";
+    const VENDOR_STATE = "v".repeat(43);
+    const RETRY_APP_ID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+
+    function buildReturnEdge(
+      portal: FakePortalProvider,
+      oidc: FakeOidcClient = new FakeOidcClient(),
+    ): FastifyInstance {
+      return buildApp({
+        config: testEdgeConfig({ auth: testAuthConfig(), internalSecret: Buffer.alloc(32, 7) }),
+        registry: new FakeRegistry([
+          registryEntry({ appId: RETRY_APP_ID, slug: "notes", blobPrefix: "apps/e/1/" }),
+        ]),
+        blob: new FakeBlobReader(),
+        sessions: new FakeSessionStore(),
+        oidc,
+        portal,
+      });
+    }
+
+    async function startEntry(app: FastifyInstance) {
+      const entry = await app.inject({
+        url: `/connections/consent/start?nonce=${CONSENT_RETURN_NONCE}`,
+        headers: AUTH_HOST,
+      });
+      expect(entry.statusCode).toBe(302);
+      const state = new URL(entry.headers.location as string).searchParams.get("state") as string;
+      const cookieName = consentOidcCookieName(state);
+      const raw = entry.headers["set-cookie"];
+      const lines = Array.isArray(raw) ? raw : [String(raw)];
+      const line = lines.find((l) => l.startsWith(`${cookieName}=`)) as string;
+      const token = line.slice(line.indexOf("=") + 1, line.indexOf(";"));
+      return { state, cookieName, token, cookie: `${cookieName}=${token}` };
+    }
+
+    it("leaks no IdP code, state, nonce, flow token, vendor state, or binding secret", async () => {
+      const portal = new FakePortalProvider();
+      portal.headers = { "content-type": "application/json" };
+      portal.body = JSON.stringify({
+        outcome: "bound",
+        authorizeUrl: `https://vendor.example/authorize?state=${VENDOR_STATE}&code_challenge=${"X".repeat(43)}&code_challenge_method=S256`,
+      });
+      const app = buildReturnEdge(portal);
+      const flow = await startEntry(app);
+      const res = await app.inject({
+        url: `/callback?code=${IDP_CODE}&state=${flow.state}`,
+        headers: { ...AUTH_HOST, cookie: flow.cookie },
+      });
+      expect(res.statusCode).toBe(303);
+      const raw = res.headers["set-cookie"];
+      const lines = Array.isArray(raw) ? raw : [String(raw)];
+      const bindingLine = lines.find((l) =>
+        l.startsWith(`${consentBindingCookieName(VENDOR_STATE)}=`),
+      ) as string;
+      const bindingSecret = bindingLine.slice(
+        bindingLine.indexOf("=") + 1,
+        bindingLine.indexOf(";"),
+      );
+      await app.close();
+
+      const dump = JSON.stringify(recording.spans().map((s) => s.attributes));
+      for (const secret of [
+        IDP_CODE,
+        flow.state,
+        CONSENT_RETURN_NONCE,
+        flow.token,
+        VENDOR_STATE,
+        bindingSecret,
+      ]) {
+        expect(dump, `a span attribute leaked ${secret}`).not.toContain(secret);
+      }
+      expect(dump).not.toContain("?");
+      for (const span of recording.spans()) {
+        for (const key of Object.keys(span.attributes)) {
+          expect(FORBIDDEN_URL_ATTRS, `${key} is a whole-URL attribute`).not.toContain(key);
+        }
+      }
+      const callbackSpan = recording.spans().find((s) => s.name === SPAN_AUTH_CALLBACK);
+      expect(callbackSpan?.attributes[ATTR_OUTCOME]).toBe("redirected");
+    });
+
+    it("records exchange_failed and logs one fixed warn event with no secret or identity fields", async () => {
+      const portal = new FakePortalProvider();
+      portal.headers = { "content-type": "application/json" };
+      portal.body = JSON.stringify({ outcome: "refused" });
+      const oidc = new FakeOidcClient();
+      oidc.forcedOutcome = { kind: "invalid" };
+      const app = buildReturnEdge(portal, oidc);
+      const warnings: Array<{ obj: Record<string, unknown>; msg: string }> = [];
+      let wrapped = false;
+      app.addHook("onRequest", async (req) => {
+        // Under buildApp's test logger every request shares one logger object;
+        // wrap its warn once so the callback's event is recorded exactly once.
+        if (wrapped) return;
+        wrapped = true;
+        const original = req.log.warn;
+        req.log.warn = ((obj: Record<string, unknown>, msg?: string) => {
+          warnings.push({ obj, msg: String(msg ?? "") });
+          original.call(req.log, obj, msg);
+        }) as typeof req.log.warn;
+      });
+      const flow = await startEntry(app);
+      const res = await app.inject({
+        url: `/callback?code=${IDP_CODE}&state=${flow.state}`,
+        headers: { ...AUTH_HOST, cookie: flow.cookie },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toContain("isn&#39;t valid anymore");
+      await app.close();
+
+      const exchangeWarnings = warnings.filter(
+        (w) => w.obj.event === "consent.oidc_exchange_failed",
+      );
+      expect(exchangeWarnings).toHaveLength(1);
+      expect(exchangeWarnings[0]!.obj).toEqual({ event: "consent.oidc_exchange_failed" });
+      expect(exchangeWarnings[0]!.msg).toBe("consent OIDC code exchange failed");
+      const warningDump = JSON.stringify(warnings);
+      for (const secret of [IDP_CODE, flow.state, flow.token, CONSENT_RETURN_NONCE, "oid-alice"]) {
+        expect(warningDump).not.toContain(secret);
+      }
+      const spanDump = JSON.stringify(recording.spans().map((s) => s.attributes));
+      for (const secret of [IDP_CODE, flow.state, flow.token, CONSENT_RETURN_NONCE]) {
+        expect(spanDump).not.toContain(secret);
+      }
+      const callbackSpan = recording.spans().find((s) => s.name === SPAN_AUTH_CALLBACK);
+      expect(callbackSpan?.attributes[ATTR_OUTCOME]).toBe("exchange_failed");
+    });
   });
 
   /**
    * The consent start route. The URL carries an app-chosen `attempt`
    * correlation tag (unbounded, attacker-choosable on a public-URL route — the
    * ADR-0042 finding-1 class of value), and the consult's answer is a vendor
-   * authorize URL carrying `state` + the PKCE challenge, which the route 302s
-   * to. Neither may reach a span: the query is dropped wholesale, and the
-   * redirect target is never an attribute. Drives the REAL route on both the
+   * authorize URL carrying `state` + the PKCE challenge. The route keeps that
+   * URL internal and redirects to the auth-host entry. Neither the query nor
+   * either redirect target may reach a span. Drives the REAL route on both the
    * guarded-refusal and the started paths, then scans every attribute of
    * every span.
    */
@@ -389,8 +686,8 @@ describe("span attributes never carry a credential", () => {
     it("leaks nothing from the started path — the authorize URL never touches a span", async () => {
       const sessions = new FakeSessionStore();
       // The consult answers `started` with a vendor authorize URL carrying the
-      // state + PKCE challenge; the route 302s it. Neither value may reach a
-      // span attribute.
+      // state + PKCE challenge; the route keeps both values internal. Neither
+      // may reach a span attribute.
       const portal = new FakePortalProvider();
       portal.status = 200;
       portal.headers = { "content-type": "application/json" };

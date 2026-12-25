@@ -1,5 +1,4 @@
-import { test, expect, openAppAndConnect, waitForResult } from "./lane.js";
-import type { ConnectResult } from "@azx-pbc/shared";
+import { test, expect, openAppAndConnect, resultOf, signInAtIdp, waitForResult } from "./lane.js";
 
 /**
  * The My Connections user path, browser-proven: the connection the app
@@ -8,10 +7,6 @@ import type { ConnectResult } from "@azx-pbc/shared";
  * login through the dev IdP, the real confirm dialog — and the next delegated
  * call from the app page answers `connection_required` in the browser.
  */
-
-function resultOf(line: string): ConnectResult {
-  return JSON.parse(line.slice(line.indexOf(":") + 1)) as ConnectResult;
-}
 
 test("disconnect through the real My Connections page — the next delegated call answers connection_required", async ({
   page,
@@ -22,6 +17,7 @@ test("disconnect through the real My Connections page — the next delegated cal
   // 1 — the connection exists because the app journey created it (the same
   // browser journey as the success spec; never a seeded row).
   const popup = await openAppAndConnect(page, fx);
+  await signInAtIdp(popup);
   const line = await waitForResult(page, "RESULT:");
   expect(resultOf(line).outcome).toBe("connected");
   await expect.poll(async () => popup.isClosed()).toBe(true);
@@ -39,12 +35,18 @@ test("disconnect through the real My Connections page — the next delegated cal
   const portal = await context.newPage();
   await portal.goto(`${world.portalOrigin}/connections`);
   await portal.getByRole("button", { name: "Sign in" }).click();
-  // The dev IdP's login picker — the deterministic fixture interaction.
-  await portal.getByRole("link", { name: /Alice Anders/ }).click();
+  // The dev IdP's login picker, or, when the popup's sign-in already left a
+  // dev-IdP session in this context, a silent SSO straight back to the SPA.
+  const picker = portal.getByRole("link", { name: /Alice Anders/ });
+  const heading = portal.getByRole("heading", { name: "My Connections" });
+  await expect
+    .poll(async () => (await picker.isVisible()) || (await heading.isVisible()))
+    .toBe(true);
+  if (await picker.isVisible()) await picker.click();
   // Back through /auth/callback into the app: the card is the journey's (the
   // fixture's display name is unique to it — other tests' connections for the
   // same principal may still be listed).
-  await expect(portal.getByRole("heading", { name: "My Connections" })).toBeVisible();
+  await expect(heading).toBeVisible();
   const card = portal.locator(".mantine-Card-root", { hasText: "Lane Vendor " });
   const thisCard = card.filter({ hasText: fx.ref });
   await expect(thisCard).toBeVisible();

@@ -190,6 +190,7 @@ export async function runAuthCodeFlow(opts: {
   scope?: string;
   nonce?: string;
   origin?: string;
+  prompt?: string;
 }): Promise<AuthCodeResult> {
   const session = new TestHttpSession();
   const verifier = randomBytes(32).toString("base64url");
@@ -206,6 +207,7 @@ export async function runAuthCodeFlow(opts: {
     nonce,
     code_challenge: challenge,
     code_challenge_method: "S256",
+    ...(opts.prompt ? { prompt: opts.prompt } : {}),
   }).toString();
 
   // /auth → interaction picker → ?user= → back to /auth/:uid → redirect_uri.

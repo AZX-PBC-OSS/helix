@@ -1,5 +1,14 @@
-import { test as base, expect, type Page, type Request } from "@playwright/test";
+import {
+  test as base,
+  expect,
+  type Browser,
+  type BrowserContext,
+  type Page,
+  type Request,
+} from "@playwright/test";
 import type { RunningDevOAuthVendor } from "@azx-pbc/dev-oauth-vendor";
+import { findFixtureUser } from "@azx-pbc/dev-idp";
+import type { ConnectResult } from "@azx-pbc/shared";
 import { LaneWorld, type LaneFixture } from "./world.js";
 
 /**
@@ -15,6 +24,8 @@ export interface LaneNet {
   /** Every request the context issued: `METHOD url`. */
   requests: string[];
   requested(substring: string): string[];
+  /** The first requested URL containing `substring`, without its method. */
+  firstUrlIncluding(substring: string): string | null;
 }
 
 export interface LaneFixtures {
@@ -54,26 +65,33 @@ export const test = base.extend<Omit<LaneFixtures, "workerWorld">, { workerWorld
     await use({
       requests,
       requested: (substring) => requests.filter((r) => r.includes(substring)),
+      firstUrlIncluding: (substring) => {
+        const hit = requests.find((r) => r.includes(substring));
+        return hit === undefined ? null : hit.slice(hit.indexOf(" ") + 1);
+      },
     });
     context.off("request", listener);
   },
 
   fx: async ({ world, context }, use) => {
     const vendor = await world.startVendor();
-    const fx = await world.seedFixture(randomTag(), { vendor });
-    await context.addCookies([
-      {
-        name: "__Host-session",
-        value: fx.sessionCookie,
-        // `url` form: host-only (no Domain), path / — and `secure` because
-        // the app origin is https; the `__Host-` prefix needs all three.
-        url: fx.appOrigin,
-        secure: true,
-        sameSite: "Lax",
-      },
-    ]);
-    await use(fx);
-    await vendor.close();
+    try {
+      const fx = await world.seedFixture(randomTag(), { vendor });
+      await context.addCookies([
+        {
+          name: "__Host-session",
+          value: fx.sessionCookie,
+          // `url` form: host-only (no Domain), path /, and `secure` because
+          // the app origin is https; the `__Host-` prefix needs all three.
+          url: fx.appOrigin,
+          secure: true,
+          sameSite: "Lax",
+        },
+      ]);
+      await use(fx);
+    } finally {
+      await vendor.close();
+    }
   },
 
   appPage: async ({ page }, use) => use(page),
@@ -81,6 +99,48 @@ export const test = base.extend<Omit<LaneFixtures, "workerWorld">, { workerWorld
 
 function randomTag(): string {
   return Math.random().toString(36).slice(2, 8);
+}
+
+/** Click a fixture user on the dev IdP's account picker. */
+export async function signInAtIdp(page: Page, email = "alice@azx.dev"): Promise<void> {
+  const user = findFixtureUser(email);
+  if (!user) throw new Error(`unknown dev-IdP fixture user: ${email}`);
+  await page.getByRole("link", { name: user.name ?? user.email, exact: true }).click();
+}
+
+/** A separate browser context with its own fixture user's app-host session. */
+export async function contextAsUser(
+  browser: Browser,
+  world: LaneWorld,
+  fx: LaneFixture,
+  email: string,
+): Promise<{ context: BrowserContext; page: Page }> {
+  const user = findFixtureUser(email);
+  if (!user) throw new Error(`unknown dev-IdP fixture user: ${email}`);
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  try {
+    const sessionCookie = await world.seedSession(fx.appId, user);
+    await context.addCookies([
+      {
+        name: "__Host-session",
+        value: sessionCookie,
+        url: fx.appOrigin,
+        secure: true,
+        sameSite: "Lax",
+      },
+    ]);
+    return { context, page: await context.newPage() };
+  } catch (err) {
+    await context.close().catch(() => {
+      // Keep the original setup failure; close is best-effort cleanup.
+    });
+    throw err;
+  }
+}
+
+/** Parse the JSON outcome carried by a result line (`PREFIX:{...}`). */
+export function resultOf(line: string): ConnectResult {
+  return JSON.parse(line.slice(line.indexOf(":") + 1)) as ConnectResult;
 }
 
 /** The app's #results block, read as the lines its script wrote. */
@@ -92,19 +152,28 @@ export async function resultsOf(page: Page): Promise<string[]> {
     .filter((line) => line.length > 0);
 }
 
-/** Wait for the app page to have reported a result line matching `prefix`. */
-export async function waitForResult(page: Page, prefix: string): Promise<string> {
+/** Wait for the app page to have reported the nth result line matching `prefix`. */
+export async function waitForResultNumber(
+  page: Page,
+  prefix: string,
+  nth: number,
+): Promise<string> {
   await expect
     .poll(
       async () => {
-        const lines = await resultsOf(page);
-        return lines.find((l) => l.startsWith(prefix)) ?? null;
+        const matches = (await resultsOf(page)).filter((l) => l.startsWith(prefix));
+        return matches.length >= nth ? matches[nth - 1] : null;
       },
       { intervals: [50, 100, 250] },
     )
     .not.toBeNull();
-  const lines = await resultsOf(page);
-  return lines.find((l) => l.startsWith(prefix)) as string;
+  const matches = (await resultsOf(page)).filter((l) => l.startsWith(prefix));
+  return matches[nth - 1] as string;
+}
+
+/** Wait for the app page to have reported a result line matching `prefix`. */
+export async function waitForResult(page: Page, prefix: string): Promise<string> {
+  return waitForResultNumber(page, prefix, 1);
 }
 
 /**

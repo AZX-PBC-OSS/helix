@@ -15,6 +15,8 @@ const UNPUBLISHED: Record<string, string> = {
   "GET /health": "platform health contract, shared by every service",
   "GET /start": "auth host: the OIDC sign-in redirect, a browser navigation",
   "GET /callback": "auth host: the OIDC callback, a browser navigation",
+  "GET /connections/consent/start": "auth host: the consent entry, a browser navigation",
+  "GET /connections/callback": "auth host: the vendor callback proxy, a browser navigation",
   "GET /connections/*": "auth host: proxied consent pages, browser navigations",
   "POST /connections/*": "auth host: proxied consent pages, browser navigations",
   "GET /_auth/login": "app host: the sign-in page, a browser navigation",

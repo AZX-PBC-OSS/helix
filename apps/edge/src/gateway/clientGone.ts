@@ -17,7 +17,11 @@ import type { FastifyReply } from "fastify";
  */
 export function abortOnClientGone(reply: FastifyReply): AbortSignal {
   const abort = new AbortController();
-  reply.raw.on("close", () => {
+  if (reply.raw.destroyed) {
+    if (!reply.raw.writableEnded) abort.abort();
+    return abort.signal;
+  }
+  reply.raw.once("close", () => {
     if (!reply.raw.writableEnded) abort.abort();
   });
   return abort.signal;

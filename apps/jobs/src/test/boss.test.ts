@@ -35,6 +35,51 @@ describe("newTestBoss", () => {
     expect(() => deferred[0]?.()).toThrow(other);
   });
 
+  test("drops invalid_catalog_name (3D000) in either order with 57P01 and rethrows unrelated errors", () => {
+    const deferred: Array<() => void> = [];
+    vi.spyOn(globalThis, "queueMicrotask").mockImplementation((fn) => {
+      deferred.push(fn);
+    });
+
+    const shutdownFirst = newTestBoss({ connectionString: urlFor("never_started") });
+    shutdownFirst.emit(
+      "error",
+      Object.assign(new Error("terminating connection"), { code: "57P01" }),
+    );
+    shutdownFirst.emit(
+      "error",
+      Object.assign(new Error("database does not exist"), { code: "3D000" }),
+    );
+    expect(deferred).toHaveLength(0);
+
+    const missingFirst = newTestBoss({ connectionString: urlFor("never_started") });
+    missingFirst.emit(
+      "error",
+      Object.assign(new Error("database does not exist"), { code: "3D000" }),
+    );
+    expect(deferred).toHaveLength(0);
+    missingFirst.emit(
+      "error",
+      Object.assign(new Error("terminating connection"), { code: "57P01" }),
+    );
+    expect(deferred).toHaveLength(0);
+
+    const unrelated = Object.assign(new Error("too many connections"), { code: "53300" });
+    missingFirst.emit("error", unrelated);
+    expect(deferred).toHaveLength(1);
+    expect(() => deferred[0]?.()).toThrow(unrelated);
+  });
+
+  test("start rejects with 3D000 when pointed at a database that never existed", async () => {
+    const missing = `helix_jobs_missing_${randomUUID().replaceAll("-", "")}`;
+    const boss = newTestBoss({ connectionString: urlFor(missing), schedule: false });
+    try {
+      await expect(boss.start()).rejects.toMatchObject({ code: "3D000" });
+    } finally {
+      await boss.stop({ graceful: false, timeout: 1_000 }).catch(() => {});
+    }
+  });
+
   test(
     "a database force-dropped under a live instance does not fail the run",
     { timeout: 30_000 },

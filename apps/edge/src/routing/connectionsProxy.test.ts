@@ -1,8 +1,10 @@
 import { randomBytes } from "node:crypto";
+import { request as httpRequest } from "node:http";
 import Fastify, { type FastifyInstance } from "fastify";
 import { jwtVerify } from "jose";
 import { describe, expect, it } from "vitest";
 import {
+  CONSENT_PROOF_HEADER,
   INTERNAL_AUDIENCE,
   INTERNAL_AUTH_HEADER,
   INTERNAL_JWT_TYP,
@@ -10,7 +12,7 @@ import {
 } from "@azx-pbc/shared";
 import { buildApp } from "../app.js";
 import { deriveInternalKey } from "../internalJwt.js";
-import { FLOW_COOKIE } from "../auth/cookies.js";
+import { FLOW_COOKIE, consentBindingCookieName } from "../auth/cookies.js";
 import { testAuthConfig, testEdgeConfig } from "../test/config.js";
 import {
   FakeBlobReader,
@@ -109,6 +111,17 @@ class FakePortalApp {
         },
       });
     }
+    // Observe any request the proxy normalizes outside its intended prefix.
+    this.app.setNotFoundHandler((req, reply) => {
+      this.calls.push({
+        method: req.method,
+        url: req.url,
+        headers: req.headers,
+        rawHeaders: req.raw.rawHeaders,
+        body: "",
+      });
+      reply.status(404).send("not found");
+    });
   }
 
   call(): (typeof this.calls)[number] | undefined {
@@ -268,18 +281,175 @@ describe("the /connections/* reverse proxy on the auth host", () => {
     await app.close();
   });
 
+  it("refuses percent-encoded dot segments before the portal can normalize them", async () => {
+    const fake = new FakePortalApp();
+    await withServer(fake.app, async (portalBase) => {
+      const portal = new HttpPortalProvider(portalBase);
+      try {
+        const app = buildProxyEdge({ portal });
+        await withServer(app, async (edgeBase) => {
+          const status = await new Promise<number>((resolve, reject) => {
+            const req = httpRequest(
+              {
+                hostname: "127.0.0.1",
+                port: new URL(edgeBase).port,
+                path: "/connections/%2e%2e/internal/connections/consult",
+                method: "POST",
+                headers: {
+                  ...AUTH_HOST,
+                  "content-type": "application/json",
+                  "content-length": "2",
+                },
+              },
+              (res) => {
+                res.resume();
+                res.on("end", () => resolve(res.statusCode as number));
+              },
+            );
+            req.on("error", reject);
+            req.end("{}");
+          });
+          expect(status).toBe(404);
+        });
+      } finally {
+        await portal.close();
+      }
+    });
+    expect(fake.calls, JSON.stringify(fake.calls.map((call) => call.url))).toHaveLength(0);
+  });
+
   it("refuses an oversized POST before proxying it", async () => {
     const portal = new FakePortalProvider();
     const app = buildProxyEdge({ portal });
     const res = await app.inject({
       method: "POST",
-      url: "/connections/callback",
+      url: "/connections/other",
       headers: { ...AUTH_HOST, "content-type": "application/octet-stream" },
       payload: Buffer.alloc(1024 * 1024 + 1),
     });
     expect(res.statusCode).toBe(413);
     expect(portal.requests).toHaveLength(0);
     await app.close();
+  });
+
+  it("forwards the binding cookie as the proof header on the callback path and clears it", async () => {
+    const portal = new FakePortalProvider();
+    const app = buildProxyEdge({ portal });
+    const state = "s".repeat(43);
+    const cookieName = consentBindingCookieName(state);
+    const res = await app.inject({
+      method: "GET",
+      url: `/connections/callback?code=x&state=${state}`,
+      headers: {
+        ...AUTH_HOST,
+        cookie: `${cookieName}=proof-secret-value`,
+        [CONSENT_PROOF_HEADER]: "client-supplied-proof",
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    const seen = portal.requests[0]!;
+    // The cookie is lifted after the safelist; the client-supplied header is
+    // discarded, and the cookie itself never crosses the seam.
+    expect(seen.headers[CONSENT_PROOF_HEADER]).toBe("proof-secret-value");
+    expect(seen.headers.cookie).toBeUndefined();
+    const setCookie = res.headers["set-cookie"];
+    const lines = Array.isArray(setCookie) ? setCookie : setCookie ? [setCookie] : [];
+    expect(
+      lines.some(
+        (l) => String(l) === `${cookieName}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`,
+      ),
+    ).toBe(true);
+    await app.close();
+  });
+
+  it("forwards no proof header when the cookie is absent, even if the client supplies one", async () => {
+    const portal = new FakePortalProvider();
+    const app = buildProxyEdge({ portal });
+    const state = "t".repeat(43);
+    const res = await app.inject({
+      method: "GET",
+      url: `/connections/callback?code=x&state=${state}`,
+      headers: { ...AUTH_HOST, [CONSENT_PROOF_HEADER]: "client-supplied-proof" },
+    });
+    expect(res.statusCode).toBe(200);
+    const seen = portal.requests[0]!;
+    expect(seen.headers[CONSENT_PROOF_HEADER]).toBeUndefined();
+    // The clear still rides the callback response for the named cookie.
+    const setCookie = res.headers["set-cookie"];
+    const lines = Array.isArray(setCookie) ? setCookie : setCookie ? [setCookie] : [];
+    expect(lines.some((l) => String(l).startsWith(consentBindingCookieName(state)))).toBe(true);
+    await app.close();
+  });
+
+  it("forwards no proof on an encoded callback path", async () => {
+    const portal = new FakePortalProvider();
+    const app = buildProxyEdge({ portal });
+    const state = "u".repeat(43);
+    const cookieName = consentBindingCookieName(state);
+    const res = await app.inject({
+      method: "GET",
+      url: `/connections/%63allback?code=x&state=${state}`,
+      headers: { ...AUTH_HOST, cookie: `${cookieName}=proof-secret-value` },
+    });
+    // Either the edge or the portal refuses the path; what matters is the
+    // proof is never lifted onto the wire.
+    expect([200, 404]).toContain(res.statusCode);
+    for (const seen of portal.requests) {
+      expect(seen.headers[CONSENT_PROOF_HEADER]).toBeUndefined();
+      expect(seen.headers.cookie).toBeUndefined();
+    }
+    await app.close();
+  });
+
+  it("forwards no proof when duplicate or another attempt's binding cookies are present", async () => {
+    const portal = new FakePortalProvider();
+    const app = buildProxyEdge({ portal });
+    const state = "v".repeat(43);
+    const cookieName = consentBindingCookieName(state);
+    const otherName = consentBindingCookieName("w".repeat(43));
+    const res = await app.inject({
+      method: "GET",
+      url: `/connections/callback?code=x&state=${state}`,
+      headers: {
+        ...AUTH_HOST,
+        cookie: `${cookieName}=one; ${cookieName}=two; ${otherName}=other-attempt`,
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(portal.requests[0]!.headers[CONSENT_PROOF_HEADER]).toBeUndefined();
+    await app.close();
+  });
+
+  it("refuses non-GET and HEAD on the callback and entry routes without proxying", async () => {
+    const portal = new FakePortalProvider();
+    const app = buildProxyEdge({ portal });
+    for (const req of [
+      { method: "POST" as const, url: "/connections/callback" },
+      { method: "HEAD" as const, url: "/connections/callback" },
+      { method: "HEAD" as const, url: "/connections/consent/start" },
+      { method: "POST" as const, url: "/connections/consent/start" },
+    ]) {
+      const res = await app.inject({ ...req, headers: AUTH_HOST });
+      expect(res.statusCode, `${req.method} ${req.url}`).toBe(404);
+    }
+    expect(portal.requests).toHaveLength(0);
+    await app.close();
+  });
+
+  it("does not proxy a synthesized HEAD request on the wildcard route", async () => {
+    const portal = new FakePortalProvider();
+    const app = buildProxyEdge({ portal });
+    try {
+      const res = await app.inject({
+        method: "HEAD",
+        url: "/connections/anything",
+        headers: AUTH_HOST,
+      });
+      expect(res.statusCode).toBe(404);
+      expect(portal.requests).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
   });
 });
 
@@ -366,6 +536,9 @@ describe("the two-router discipline holds around the new route", () => {
     const res = await app.inject({ url: "/connections/x", headers: APP_HOST });
     expect(res.statusCode).toBe(200);
     expect(res.body).toBe("app asset");
+    const head = await app.inject({ method: "HEAD", url: "/connections/x", headers: APP_HOST });
+    expect(head.statusCode).toBe(200);
+    expect(head.body).toBe("");
     await app.close();
   });
 
