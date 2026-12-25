@@ -14,6 +14,7 @@ import { REQUEST_HEADER_SAFELIST } from "@azx-pbc/shared";
 import {
   ROUTE_JOBS_FETCH,
   SPAN_CONNECTIONS_PROXY,
+  SPAN_CONSENT_ENTRY,
   SPAN_CONSENT_START,
   SPAN_CONSENT_START_DEV,
   SPAN_CONSENT_STATUS_EDGE,
@@ -224,6 +225,46 @@ describe("the consent start route is a fresh root too", () => {
     expect(span?.spanContext().traceId).not.toBe(APP_TRACE_ID);
     expect(span?.parentSpanContext).toBeUndefined();
     // And nothing from the app's trace headers lands anywhere.
+    const dump = JSON.stringify(
+      recording.spans().map((sp) => ({ ...sp.attributes, ...sp.spanContext() })),
+    );
+    expect(dump).not.toContain(APP_TRACE_ID);
+    expect(dump).not.toContain("vendor=app-chosen");
+  });
+});
+
+describe("the auth-host consent entry is a fresh root too", () => {
+  it("an inbound traceparent never parents the entry span", async () => {
+    propagation.setGlobalPropagator(propagatorFor("inject-only"));
+    const app: FastifyInstance = buildApp({
+      config: testEdgeConfig({ auth: testAuthConfig(), internalSecret: Buffer.alloc(32, 7) }),
+      registry: new FakeRegistry([
+        registryEntry({
+          appId: "44444444-4444-4444-8444-444444444444",
+          slug: "demo",
+          blobPrefix: "apps/a/1/",
+        }),
+      ]),
+      blob: new FakeBlobReader(),
+      sessions: new FakeSessionStore(),
+      oidc: new FakeOidcClient(),
+      portal: new FakePortalProvider(),
+    });
+    const res = await app.inject({
+      url: "/connections/consent/start?nonce=0123456789abcdef",
+      headers: {
+        host: "auth.local.helix.azxlabs.io",
+        traceparent: APP_TRACEPARENT,
+        tracestate: "vendor=app-chosen",
+      },
+    });
+    expect(res.statusCode).toBe(302);
+    await app.close();
+
+    const span = recording.spans().find((sp) => sp.name === SPAN_CONSENT_ENTRY);
+    expect(span).toBeDefined();
+    expect(span?.spanContext().traceId).not.toBe(APP_TRACE_ID);
+    expect(span?.parentSpanContext).toBeUndefined();
     const dump = JSON.stringify(
       recording.spans().map((sp) => ({ ...sp.attributes, ...sp.spanContext() })),
     );

@@ -47,10 +47,11 @@ terminates untrusted traffic (decision 4).
 | `helix.auth.oidc.start` / `.callback`, `helix.auth.handoff.complete` | the auth routes |
 | `helix.auth.connections.proxy` | the auth host's `/connections/*` reverse proxy |
 | `helix.consent.start` | the app host's `/_api/connections/:ref/start` route — the consent popup's prod entry |
-| `helix.consent.start.dev` | the dev gateway's `/:slug/_api/connections/:ref/start` route — the dev tier's bearer POST → single-use popup URL |
+| `helix.consent.start.dev` | the dev gateway's `/:slug/_api/connections/:ref/start` route: the dev tier's bearer POST → single-use popup URL for the auth-host consent entry |
 | `helix.consent.cancel.edge` | the app host's `/_api/connections/attempt/cancel` route — the connect helper's cancellation acknowledgement, forwarding to the portal's own `.cancel` span |
 | `helix.consent.status.edge` | the app host's `GET /_api/connections/:ref/status` route (ADR-0031 as amended) — the app-facing connection-status read, forwarding to the portal's own `.status` span |
 | `helix.consent.status.dev` | the dev gateway's `GET /:slug/_api/connections/:ref/status` — the dev tier's bearer status read |
+| `helix.consent.entry` | the auth host's `GET /connections/consent/start` (ADR-0031 as amended): the consent entry both journeys share, where the popup proves its identity before the vendor redirect |
 | `helix.jobs.submit.edge` | the app host's `POST /_api/jobs/:server/types/:type` — the app-facing jobs submission route, forwarding to the receiver's own `helix.jobs.submit` span |
 | `helix.jobs.submit.dev` | the dev gateway's `POST /:slug/_api/jobs/:server/types/:type` — the dev tier's submission route over the same forwarding seam |
 | `helix.jobs.snapshot.edge` / `.result.edge` / `.cancel.edge` | the app host's `GET /_api/jobs/:server/:jobId` (poll), `GET …/:jobId/result` (result read) and `DELETE …/:jobId` (cancellation) — the app-facing reference routes, each forwarding to the receiver's own `helix.jobs.snapshot` / `.result` / `.cancel` span |
@@ -67,7 +68,7 @@ terminates untrusted traffic (decision 4).
 | `helix.providers.reconcile` | the egress provider-cache reconcile |
 | `helix.deploy.bundle` → `.validate` / `.upload` | the portal deploy path |
 | `helix.deploy.repo` | the portal's CI deploy route, `POST /api/v1/apps/:slug/ci/versions` (ADR-0051); wraps `helix.deploy.bundle` when the token is accepted. Carries `helix.app_id` (once the slug resolves) and `helix.outcome` ∈ `REPO_DEPLOY_OUTCOMES`. A refusal is not an error status; never the repo name, the GitHub actor or the token |
-| `helix.consent.consult` / `.cancel` / `.claim` / `.sweep` / `.redeem` / `.callback` / `.status` | the portal's consent-flow state machine: the internal consult + cancel + connection-status routes, the callback's claim probe, the expiry sweep, the dev journey's nonce redemption, the vendor redirect's completion state machine, and the read-only status decision (ADR-0031 as amended) |
+| `helix.consent.consult` / `.cancel` / `.bind` / `.claim` / `.sweep` / `.callback` / `.status` | the portal's consent-flow state machine: the internal consult + cancel + bind + connection-status routes, the callback's claim probe, the expiry sweep, the vendor redirect's completion state machine, and the read-only status decision (ADR-0031 as amended) |
 | `helix.jobs.submit` / `.snapshot` / `.result` / `.cancel` / `.lifecycle` | the jobs receiver's five signed internal operation routes — one root span each, named for the operation the ROUTE serves (never a name read from the token); verification outcomes and reject reasons ride `helix.outcome` / `helix.reason`, and `http.route` is the operation matrix's own path. Once an operation's semantics have landed, its own outcome supersedes the verification verdict on that span: the lifecycle delivery answers `applied` / `stale` / `invalid_body` / `unavailable` (`JOBS_LIFECYCLE_OUTCOMES`), with the delivered app, generation and archived flag as span attributes plus the delivery's cancellation reach on `helix.jobs.lifecycle.stamped` (the still-active closed-generation records the apply stamped with durable intent before its commit — the work its recovery paths carry to terminal outcomes); the submission answers `JOBS_SUBMIT_OUTCOMES` (see below), with the submitting app and its claimed generation as span attributes; the cancellation answers `JOBS_CANCEL_OUTCOMES` (see below), with the addressed app and the job's public id as span attributes |
 | `helix.jobs.fetch.edge` / `.dev` | the signed jobs→edge fetch-callback receivers (`POST /internal/jobs/v1/fetch`) — the production edge's platform-host route and the dev gateway's own — one root span each (the callback edge starts a new root, ADR-0009). Verification outcomes and reject reasons ride `helix.outcome` / `helix.reason` until the dispatch runs; its own outcome supersedes, per `JOBS_FETCH_CALLBACK_OUTCOMES` (see below), beside the verified app id, job id, generation and type |
 | `helix.jobs.lifecycle.outbox` | the portal's lifecycle outbox write — the span around appending one intent per configured serving/retiring target inside the app transition's transaction (ADR-0007); carries `helix.app_id`, `helix.jobs.generation`, `helix.jobs.archived` and `helix.jobs.lifecycle.targets`. Not emitted when the deployment map is empty (fully disabled jobs writes no backlog) |
@@ -151,62 +152,99 @@ looked up:
   `providers.row_dropped` warn event rides alongside; a dropped row answers
   `provider_unavailable` until the next good reconcile).
 - `helix.auth.connections.proxy` (the auth host's `/connections/*` reverse
-  proxy) records `url.path` only — the vendor's redirect lands there with
+  proxy) records `url.path` only: the vendor's redirect lands there with
   `code` and `state` in the URL, so the query is dropped wholesale
-  (`spanUrlAttributes`), and nothing about the internal JWT it mints — value,
-  header name — is ever an attribute. Pinned by `spanRedaction.test.ts`'s
-  consent-proxy case and `traceBoundary.test.ts`'s route case.
+  (`spanUrlAttributes`). Nothing about the internal JWT it mints (value or
+  header name) is ever an attribute, and neither the `x-helix-consent-proof`
+  header nor its value is ever a span attribute. Pinned by
+  `spanRedaction.test.ts`'s consent-proxy case and `traceBoundary.test.ts`'s
+  route case.
 - `helix.consent.start` (the consent popup's entry route) records
-  `helix.outcome` ∈ {`started`, `signin_required`, `already_connected`,
-  `unavailable`, `forbidden`, `error`} (`CONSENT_START_OUTCOMES` — the six
+  `helix.outcome` in {`started`, `signin_required`, `already_connected`,
+  `unavailable`, `forbidden`, `error`} (`CONSENT_START_OUTCOMES`, the six
   answers the route can give; `forbidden` is the same-origin navigation guard,
   `signin_required` the pre-consult session check), plus `helix.provider_ref`
-  and `helix.app.slug`, and `url.path` only — the start URL's `attempt`
-  correlation tag is app-chosen and the 302's target is the vendor authorize
-  URL carrying `state` + the PKCE challenge, so the query is dropped wholesale
-  and no redirect target is ever an attribute. Pinned by `spanRedaction`'s
+  and `helix.app.slug`, and `url.path` only. The start URL's `attempt`
+  correlation tag is app-chosen and the 302's target is the auth-host consent
+  entry carrying the single-use nonce, so the query is dropped wholesale and
+  no redirect target is ever an attribute. Pinned by `spanRedaction`'s
   consent-start cases and `traceBoundary`'s route case.
 - `helix.consent.start.dev` (the dev tier's bearer POST) records the
-  same shape with `CONSENT_START_DEV_OUTCOMES` — the prod vocabulary minus
+  same shape with `CONSENT_START_DEV_OUTCOMES`, the prod vocabulary minus
   `signin_required` (a dev caller's identity is the token, not a session; the
-  resolver's refusals are `forbidden`) — and `url.path` only: the returned
+  resolver's refusals are `forbidden`), and `url.path` only: the returned
   popup URL carries the single-use nonce, so the query is dropped wholesale
   and the dev bearer token is never an attribute. Pinned by `spanRedaction`'s
   consent-start.dev case and `traceBoundary`'s route case.
-- `helix.consent.cancel.edge` (the helper's cancellation acknowledgement) records `helix.outcome` ∈ {`cancelled`, `not_cancellable`,
-  `unknown_attempt`, `unauthorized`, `error`} (`CONSENT_CANCEL_EDGE_OUTCOMES`)
-  — the forwarded call's outcomes pass through, and the edge adds what only it
+- `helix.consent.cancel.edge` (the helper's cancellation acknowledgement)
+  records `helix.outcome` in {`cancelled`, `not_cancellable`,
+  `unknown_attempt`, `unauthorized`, `error`} (`CONSENT_CANCEL_EDGE_OUTCOMES`):
+  the forwarded call's outcomes pass through, and the edge adds what only it
   decides: `unauthorized` (no usable session / cross-origin POST) and
-  `unknown_attempt` (no live tag correlation on this replica — the response
+  `unknown_attempt` (no live tag correlation on this replica; the response
   body stays the indistinguishable `not_cancellable`, and the attempt is still
   bounded by the five-minute expiry). `helix.provider_ref` rides the decided
   paths, and `url.path` only (the body's attempt tag is a correlation tag, not
-  secret material, but it is app-chosen — it is never an attribute).
+  secret material, but it is app-chosen, so it is never an attribute).
 - `helix.consent.callback` (the vendor redirect lands here) records
-  `helix.outcome` ∈ `CONSENT_CALLBACK_OUTCOMES` — the ten-word terminal
-  vocabulary (`connected`, `already_connected`,
-  `denied`, `expired`, `conflict`, `cancelled`, `disconnected`,
+  `helix.outcome` in `CONSENT_CALLBACK_OUTCOMES`, the eleven-word terminal
+  vocabulary (`connected`, `already_connected`, `denied`, `unbound`,
+  `expired`, `conflict`, `cancelled`, `disconnected`,
   `failed_permissions`, `failed_provider`, `failed_service`), plus
   `helix.provider_ref` and `helix.app_id` once the attempt claims, and
-  `url.path` only — the redirect's `code` and `state` are credential-class and
-  the query is dropped wholesale. Unknown-state refusals also answer `denied`
-  (there is no not-found word to emit; the page is the fixed refusal). Pinned
-  by `routes/connectionsCallback.integration.test.ts`'s global attribute scan.
+  `url.path` only: the redirect's `code` and `state` are credential-class and
+  the query is dropped wholesale. `unbound` is a callback whose `state`
+  matches an attempt row (live, or cancelled or expired before the sweep
+  removes it) and whose browser proof is absent or does not match; the attempt
+  is burned before any exchange (ADR-0031 as amended). An unknown `state` with
+  no proof is `not_found`, rendered as `denied`. Pinned by
+  `routes/connectionsCallback.integration.test.ts`'s global attribute scan and
+  its absent-proof claim/callback case.
 - `helix.consent.status.edge` / `helix.consent.status.dev` (the app-facing
-  connection-status reads, ADR-0031 as amended) record `helix.outcome` ∈
+  connection-status reads, ADR-0031 as amended) record `helix.outcome` in
   {`connected`, `not_connected`, `not_available`, `unavailable`,
   `unauthorized` (prod; the dev twin's refusals are `forbidden`), `error`}
   (`CONSENT_STATUS_OUTCOMES` / `CONSENT_STATUS_DEV_OUTCOMES`), plus
   `helix.provider_ref`, `helix.app.slug`, and `url.path` only. The response
   body is the status word and nothing else, and no identity is ever an
   attribute. Pinned by `spanRedaction`'s status cases.
-- The `helix.consent.*` spans carry `helix.consent.operation` (bounded to
-  consult/cancel/claim/sweep/redeem/callback/status), `helix.outcome` from the operation's bounded
-  vocabulary, on the consult `helix.app.slug`, `helix.app_id` and
-  `helix.provider_ref`, and on the sweep the removed count
-  (`helix.consent.sweep_removed`) — never the `state`, the nonce, the PKCE
-  verifier, or any identity (pinned by `routes/connectionsInternal.test.ts`'s global attribute
-  scan and `routes/connectionsPages.test.ts`'s redemption scan).
+- `helix.consent.entry` (the auth host's consent entry, ADR-0031 as amended)
+  records `helix.outcome` in {`redirected`, `invalid`, `unconfigured`, `error`}
+  (`CONSENT_ENTRY_OUTCOMES`): `redirected` is the valid-nonce IdP redirect,
+  `invalid` a malformed or repeated `nonce` or `prompt` query parameter,
+  `unconfigured` the fail-closed answer when the auth stack or portal seam is
+  missing. `url.path` only: the entry URL carries the single-use nonce, so
+  the query is dropped wholesale. Pinned by `spanRedaction`'s consent cases,
+  which assert all four outcomes.
+- The auth-host consent return branch of `/callback`
+  (`helix.auth.oidc.callback`) records `helix.outcome` in
+  `CONSENT_RETURN_OUTCOMES` (`redirected`, `invalid_flow`, `idp_error`,
+  `exchange_failed`, `bind_refused`, `unconfigured`, `error`) and `url.path`
+  only: the return carries the IdP `code` and consent OIDC `state`, and the
+  route sets the per-attempt binding secret, so the query is dropped wholesale
+  and no cookie value is ever an attribute. A failed code exchange also logs
+  one fixed `consent.oidc_exchange_failed` warn event. Pinned by
+  `spanRedaction.test.ts`'s consent-return cases.
+- `helix.consent.bind` (the portal's bind: the signed-in user returning from
+  the entry claims the attempt for their browser, ADR-0031 as amended)
+  records `helix.outcome` in {`bound`, `refused`, `error`}
+  (`CONSENT_BIND_OUTCOMES_TELEMETRY`): `bound` ties the nonce to the
+  signed-in principal and the binding hash, `refused` covers a wrong user,
+  replay, expiry, cancellation or a provider change. `helix.provider_ref`
+  rides after the provider and revision checks pass. Never the nonce, the
+  binding hash, or any identity. Pinned by
+  `routes/connectionsInternal.test.ts`'s global attribute scan and its bind
+  outcome case.
+- The portal's `helix.consent.*` operation spans carry `helix.consent.operation`
+  (bounded to consult/cancel/bind/claim/sweep/callback/status), `helix.outcome`
+  from the operation's bounded vocabulary, on the consult `helix.app.slug`,
+  `helix.app_id` and `helix.provider_ref`, and on the sweep the removed count
+  (`helix.consent.sweep_removed`). Never the `state`, the nonce, the PKCE
+  verifier, the binding proof (`x-helix-consent-proof`), or any identity. The
+  claim probe's refusal reasons include `unbound` for a missing or mismatched
+  browser proof, the same word the callback span renders (pinned by
+  `routes/connectionsInternal.test.ts`'s global attribute scan and
+  `routes/connectionsCallback.integration.test.ts`'s claim/callback cases).
 - The `helix.jobs.*` operation spans (the receiver's signed internal routes)
   carry `helix.jobs.operation` (the route's own operation, bounded by the
   matrix), `http.route` (the operation's path template), `helix.outcome` ∈
@@ -421,8 +459,8 @@ because they are what the audit and usage pages show.
 
 **Audit events** (the portal's `AuditEvent` table; dotted actions on the
 `secret.*` precedent, actor-stamped, metadata bounded to refs, envs, ids,
-counts, and changed-field names — never a credential, sealed material, or an
-endpoint URL):
+counts, bounded flags and reason words, and changed-field names, never a
+credential, sealed material, or an endpoint URL):
 
 | Action | Actor | Metadata (bounded) |
 | --- | --- | --- |
@@ -431,7 +469,8 @@ endpoint URL):
 | `provider.imported` | admin | mode (`create`/`update`), ref, env, kind; an update carries the same sensitive/impact metadata as `provider.updated` |
 | `provider.exported` | admin | providerId, ref, env, kind |
 | `provider.destroy_failed` | admin (the failed release) | ref, env, field, reason, and the `kv:` vault reference when the material is vault-held — dev envelope ciphertext is never copied anywhere |
-| `connection.connected` | connecting user | providerRef, env, appId |
+| `connection.connected` | connecting user | providerRef, env, appId, binding: `browser` |
+| `connection.consent_rejected` | the mismatched signed-in principal (bind); the attempt owner (unbound callback) | providerRef, env, appId, reason: `user_mismatch` or `unbound_browser` |
 | `connection.disconnected` | disconnecting user | providerRef, env |
 
 **Ledger outcome**: `gateway_calls` gains one outcome label,

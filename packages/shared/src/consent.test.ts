@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  BindRequestSchema,
+  BindResponseSchema,
   CancelRequestSchema,
   CancelResponseSchema,
   ConnectOutcomeMessageSchema,
@@ -23,11 +25,13 @@ import {
  */
 
 const STATE = "a".repeat(43);
+const NONCE = "0123456789abcdef";
+const HASH = "a".repeat(43);
 
 describe("ConsultRequestSchema", () => {
   it("canonicalizes the opener origin and keeps the callback URL verbatim", () => {
     const req = ConsultRequestSchema.parse({
-      identity: { kind: "user", userOid: "oid" },
+      identity: { kind: "user", userOid: "oid", nonce: NONCE },
       appSlug: "my-app",
       providerRef: "asana",
       openerOrigin: "https://app.example.test/",
@@ -40,7 +44,7 @@ describe("ConsultRequestSchema", () => {
   it("carries no env field — the tier is the identity kind, and unknown keys are refused", () => {
     expect(
       ConsultRequestSchema.safeParse({
-        identity: { kind: "user", userOid: "oid", env: "prod" },
+        identity: { kind: "user", userOid: "oid", nonce: NONCE, env: "prod" },
         appSlug: "my-app",
         providerRef: "asana",
         openerOrigin: "https://app.example.test",
@@ -49,7 +53,7 @@ describe("ConsultRequestSchema", () => {
     ).toBe(false);
     expect(
       ConsultRequestSchema.safeParse({
-        identity: { kind: "user", userOid: "oid" },
+        identity: { kind: "user", userOid: "oid", nonce: NONCE },
         appSlug: "my-app",
         providerRef: "asana",
         openerOrigin: "https://app.example.test",
@@ -59,7 +63,7 @@ describe("ConsultRequestSchema", () => {
     ).toBe(false);
   });
 
-  it("requires the dev identity's nonce and refuses a dev identity without one", () => {
+  it("requires the nonce on both identity arms: an identity without a nonce is rejected", () => {
     const base = {
       appSlug: "my-app",
       providerRef: "asana",
@@ -69,7 +73,19 @@ describe("ConsultRequestSchema", () => {
     expect(
       ConsultRequestSchema.safeParse({
         ...base,
-        identity: { kind: "dev", developerOid: "dev-oid", nonce: "0123456789abcdef" },
+        identity: { kind: "user", userOid: "oid", nonce: NONCE },
+      }).success,
+    ).toBe(true);
+    expect(
+      ConsultRequestSchema.safeParse({
+        ...base,
+        identity: { kind: "user", userOid: "oid" },
+      }).success,
+    ).toBe(false);
+    expect(
+      ConsultRequestSchema.safeParse({
+        ...base,
+        identity: { kind: "dev", developerOid: "dev-oid", nonce: NONCE },
       }).success,
     ).toBe(true);
     expect(
@@ -82,7 +98,7 @@ describe("ConsultRequestSchema", () => {
 
   it("canonicalizes a sloppy opener to its bare origin, and refuses a non-http(s) callback", () => {
     const base = {
-      identity: { kind: "user", userOid: "oid" },
+      identity: { kind: "user", userOid: "oid", nonce: NONCE },
       appSlug: "my-app",
       providerRef: "asana",
       callbackUrl: "https://auth.example.test/connections/callback",
@@ -115,11 +131,17 @@ describe("ConsultResponseSchema / CancelRequestSchema / CancelResponseSchema", (
     expect(ConsultResponseSchema.safeParse({ outcome: "signin_required" }).success).toBe(false);
   });
 
-  it("bounds the cancel request's state and answer set", () => {
+  it("bounds the cancel request's state and answer set, and carries no nonce", () => {
     expect(
       CancelRequestSchema.safeParse({ identity: { kind: "user", userOid: "oid" }, state: STATE })
         .success,
     ).toBe(true);
+    expect(
+      CancelRequestSchema.safeParse({
+        identity: { kind: "user", userOid: "oid", nonce: NONCE },
+        state: STATE,
+      }).success,
+    ).toBe(false);
     expect(
       CancelRequestSchema.safeParse({ identity: { kind: "user", userOid: "oid" }, state: "short" })
         .success,
@@ -131,6 +153,30 @@ describe("ConsultResponseSchema / CancelRequestSchema / CancelResponseSchema", (
 
   it("keeps the five-minute TTL the field list fixes", () => {
     expect(CONSENT_ATTEMPT_TTL_SECONDS).toBe(300);
+  });
+});
+
+describe("BindRequestSchema / BindResponseSchema", () => {
+  it("accepts the bound and refused responses and refuses a malformed one", () => {
+    expect(
+      BindResponseSchema.safeParse({
+        outcome: "bound",
+        authorizeUrl: "https://vendor.example/oauth/authorize?state=x",
+      }).success,
+    ).toBe(true);
+    expect(BindResponseSchema.safeParse({ outcome: "refused" }).success).toBe(true);
+    expect(BindResponseSchema.safeParse({ outcome: "bound" }).success).toBe(false);
+    expect(
+      BindResponseSchema.safeParse({ outcome: "refused", authorizeUrl: "https://x" }).success,
+    ).toBe(false);
+  });
+
+  it("requires a nonce, user oid, and base64url SHA-256 binding hash, and is strict", () => {
+    const base = { nonce: NONCE, userOid: "oid", bindingHash: HASH };
+    expect(BindRequestSchema.safeParse(base).success).toBe(true);
+    expect(BindRequestSchema.safeParse({ ...base, bindingHash: "short" }).success).toBe(false);
+    expect(BindRequestSchema.safeParse({ ...base, nonce: "short" }).success).toBe(false);
+    expect(BindRequestSchema.safeParse({ ...base, extra: "smuggled" }).success).toBe(false);
   });
 });
 

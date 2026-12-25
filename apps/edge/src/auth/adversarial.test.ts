@@ -158,6 +158,33 @@ describe("the happy path (everything the attacks try to subvert)", () => {
     expect(setCookie).not.toContain("Domain");
   });
 
+  it("HEAD does not redeem the one-shot handoff", async () => {
+    const edge = buildAuthEdge();
+    const { completeUrl } = await login(edge);
+    const head = await edge.app.inject({
+      method: "HEAD",
+      url: completeUrl.pathname + completeUrl.search,
+      headers: { host: completeUrl.host },
+    });
+    expect(head.statusCode).toBe(404);
+    expect(head.headers["set-cookie"]).toBeUndefined();
+
+    const get = await redeem(edge, completeUrl);
+    expect(get.statusCode).toBe(302);
+    expect(cookieValue(get, SESSION_COOKIE)).toBeTruthy();
+  });
+
+  it("HEAD /start does not mint a login flow cookie", async () => {
+    const edge = buildAuthEdge();
+    const res = await edge.app.inject({
+      method: "HEAD",
+      url: "/start?app=appa&rd=/page",
+      headers: AUTH_HOST,
+    });
+    expect(res.statusCode).toBe(404);
+    expect(res.headers["set-cookie"]).toBeUndefined();
+  });
+
   it("the /start redirect is no-store and never leaks app/rd via Referer", async () => {
     const edge = buildAuthEdge();
     const start = await edge.app.inject({

@@ -216,6 +216,47 @@ Retired material is destroyed by the egress sweep within the recovery bound
 retirement metric and in a warn log, and is retried without manual
 intervention. Cleanup never touches a current connection's material.
 
+## Consent is bound to the user and browser who started it
+
+A connection is saved only when the browser that completes the vendor's
+consent has proved on the auth host that it belongs to the same principal who
+started the attempt (ADR-0031, 2026-12-24 amendment). Production and dev
+journeys share one entry
+page on the auth host, `GET /connections/consent/start?nonce=…`:
+
+1. The app's Connect control opens `GET /_api/connections/:ref/start` (prod)
+   or calls the dev tier's start POST. Both routes run their pre-vendor gates
+   and write the pending attempt. Prod answers `302` to the auth host's consent
+   entry with a single-use `nonce`; dev returns that entry URL as `popupUrl`.
+   Neither response goes directly to the vendor or exposes `state` to the app.
+2. The entry page proves identity through the platform's OIDC client (the same
+   Entra registration and `/callback` redirect URI the login flow uses). Only
+   after the principal is known does the browser receive the vendor redirect.
+3. On a successful bind the browser receives a per-attempt `__Host-` binding
+   cookie (HttpOnly, Secure, SameSite=Lax, five-minute lifetime) and is
+   redirected to the vendor's consent screen. The attempt row stores only the
+   cookie value's SHA-256 hash.
+4. The vendor redirects to `https://auth.<base>/connections/callback`. The
+   edge forwards the cookie's value as the proof on the internal,
+   token-protected call, and the portal claims the attempt only when that
+   proof's hash matches the one stored on the attempt at bind time. Only then
+   is the vendor code exchanged and the connection saved.
+
+A callback for a pending attempt that arrives without a matching proof
+destroys the attempt and renders a fixed refusal page: no code is exchanged
+and no connection row is saved. A bind refused at the entry (the wrong account
+was signed in) offers a "use a different account" retry that returns to the
+entry with `prompt=select_account`. There is no compatibility path that
+completes an attempt without the proof.
+
+If an identity provider's `Cross-Origin-Opener-Policy` severs `window.opener`,
+the flow still ends correctly and the connect helper is unchanged: success is
+still found by the status polling described below, a severed popup's denial or
+error reads as `cancelled`, and returning focus to the app mid-consent may
+cancel the attempt. Every one of those ends fail-closed: a cancelled attempt
+never exchanges a code or saves a connection, and the user can simply start
+again.
+
 ## Consent popups across cross-origin boundaries
 
 A consent popup can cross an identity provider that sends
@@ -273,7 +314,7 @@ return).
 ## Key files
 
 - `apps/portal/src/routes/providers.ts` — provider CRUD, export/import, the impact route, and the invalidation transaction.
-- `apps/portal/src/routes/connectionsInternal.ts` — the internal consult, cancel, and connection-status routes (edge→portal, internal JWT).
+- `apps/portal/src/routes/connectionsInternal.ts`: the internal consult, cancel, bind, and connection-status routes (edge→portal, internal JWT).
 - `apps/edge/src/routing/connectionStatus.ts` — the app-facing status read (prod); the dev twin is `apps/edge/src/devGateway/connectionStatus.ts`.
 - `apps/portal/src/routes/connectionsMine.ts` — My Connections' list + disconnect (principal-scoped).
 - `apps/portal/src/connections/completion.ts` — the callback's CAS/upsert save and the `connection.connected` audit event.

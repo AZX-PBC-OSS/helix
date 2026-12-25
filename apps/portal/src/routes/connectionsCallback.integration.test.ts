@@ -1,4 +1,5 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -6,13 +7,13 @@ import type { FastifyInstance } from "fastify";
 import { createSecretStore, DevEnvelopeSecretStore, type SecretStore } from "@azx-pbc/secret-store";
 import { startRecordingTelemetry, type RecordingTelemetry } from "@azx-pbc/telemetry/testing";
 import {
+  CONSENT_PROOF_HEADER,
   ConnectionMaterialSchema,
   ConnectionProviderSchema,
   type ConnectionProvider,
   INTERNAL_AUDIENCE,
   INTERNAL_AUTH_HEADER,
   INTERNAL_JWT_TYP,
-  type ConsultRequest,
 } from "@azx-pbc/shared";
 import {
   ATTR_OUTCOME,
@@ -20,6 +21,7 @@ import {
   FORBIDDEN_URL_ATTRS,
   INSTR_CONSENT_OPERATIONS,
   SPAN_CONSENT_CALLBACK,
+  SPAN_CONSENT_CLAIM,
 } from "@azx-pbc/shared/telemetry";
 import { startDevOAuthVendor, type RunningDevOAuthVendor } from "@azx-pbc/dev-oauth-vendor";
 import { buildApp as buildEgressApp } from "@azx-pbc/egress/app";
@@ -180,35 +182,85 @@ async function seededReady(
   return { slug, ref, providerId: provider.id, appId, displayName: provider.displayName };
 }
 
-/** The edge's consult call — the real pending-attempt write. */
-async function consult(
-  fixture: Fixture,
-  identity: ConsultRequest["identity"],
-): Promise<{ authorizeUrl: string; state: string }> {
-  const internalToken = await new SignJWT({})
+async function mintInternalToken(): Promise<string> {
+  return new SignJWT({})
     .setProtectedHeader({ alg: "HS256", typ: INTERNAL_JWT_TYP })
     .setAudience(INTERNAL_AUDIENCE)
     .setIssuedAt()
     .setExpirationTime("30s")
     .sign(INTERNAL_KEY);
+}
+
+const PROOF = "browser-proof-secret-value";
+type TestIdentity =
+  | { kind: "user"; userOid: string }
+  | { kind: "dev"; developerOid: string; nonce?: string };
+
+function identityOid(identity: TestIdentity): string {
+  return identity.kind === "dev" ? identity.developerOid : identity.userOid;
+}
+
+/** The edge's consult call: the real pending-attempt write. */
+async function consult(
+  fixture: Fixture,
+  identity: TestIdentity,
+): Promise<{ authorizeUrl: string; state: string; nonce: string }> {
+  const nonce =
+    identity.kind === "dev" && identity.nonce
+      ? identity.nonce
+      : randomBytes(16).toString("base64url");
   const res = await t.app.inject({
     method: "POST",
     url: "/internal/connections/consult",
-    headers: { [INTERNAL_AUTH_HEADER]: internalToken, "content-type": "application/json" },
+    headers: {
+      [INTERNAL_AUTH_HEADER]: await mintInternalToken(),
+      "content-type": "application/json",
+    },
     payload: {
-      identity,
+      identity:
+        identity.kind === "dev"
+          ? { kind: "dev", developerOid: identity.developerOid, nonce }
+          : { kind: "user", userOid: identity.userOid, nonce },
       appSlug: fixture.slug,
       providerRef: fixture.ref,
       openerOrigin: OPENER_ORIGIN,
       callbackUrl: CALLBACK_URL,
-    } satisfies ConsultRequest,
+    },
   });
   expect(res.statusCode).toBe(200);
   expect(res.json().outcome).toBe("started");
   const authorizeUrl = res.json().authorizeUrl as string;
   const state = new URL(authorizeUrl).searchParams.get("state");
   expect(state).toBeTruthy();
-  return { authorizeUrl, state: state as string };
+  return { authorizeUrl, state: state as string, nonce };
+}
+
+const PROOF_HASH = createHash("sha256").update(PROOF).digest("base64url");
+
+/** The edge's bind call after the IdP entry: binds nonce to user + proof hash. */
+async function bind(
+  nonce: string,
+  identity: TestIdentity,
+  opts: { proof?: string; userOid?: string; bindingHash?: string } = {},
+): Promise<void> {
+  const res = await t.app.inject({
+    method: "POST",
+    url: "/internal/connections/bind",
+    headers: {
+      [INTERNAL_AUTH_HEADER]: await mintInternalToken(),
+      "content-type": "application/json",
+    },
+    payload: {
+      nonce,
+      userOid: opts.userOid ?? identityOid(identity),
+      bindingHash:
+        opts.bindingHash ??
+        (opts.proof === undefined
+          ? PROOF_HASH
+          : createHash("sha256").update(opts.proof).digest("base64url")),
+    },
+  });
+  expect(res.statusCode).toBe(200);
 }
 
 /**
@@ -238,16 +290,31 @@ async function authorizeAndRedirect(
 }
 
 /** The fixed callback through the real portal route. */
-async function callback(query: Record<string, string>): Promise<{
+async function callback(
+  query: Record<string, string>,
+  opts: { proof?: string | null; internalToken?: string | null } = {},
+): Promise<{
   status: number;
   body: string;
   headers: Record<string, unknown>;
 }> {
+  const headers: Record<string, string> = {};
+  if (opts.internalToken !== null) {
+    headers[INTERNAL_AUTH_HEADER] = opts.internalToken ?? (await mintInternalToken());
+  }
+  if (opts.proof !== undefined && opts.proof !== null) {
+    headers[CONSENT_PROOF_HEADER] = opts.proof;
+  }
   const res = await t.app.inject({
     method: "GET",
     url: `/connections/callback?${new URLSearchParams(query).toString()}`,
+    headers,
   });
   return { status: res.statusCode, body: res.body, headers: res.headers };
+}
+
+function vendorExchanges(): number {
+  return vendor.tokenCalls().filter((c) => c.grantType === "authorization_code").length;
 }
 
 const prodIdentity = { kind: "user" as const, userOid };
@@ -342,7 +409,10 @@ afterAll(async () => {
   });
   const apps = await t.prisma.app.findMany({ where: { slug: { in: createdSlugs } } });
   await t.prisma.auditEvent.deleteMany({
-    where: { action: "connection.connected", appId: { in: apps.map((a) => a.id) } },
+    where: {
+      action: { in: ["connection.connected", "connection.consent_rejected"] },
+      appId: { in: apps.map((a) => a.id) },
+    },
   });
   await t.prisma.approvalRequest.deleteMany({ where: { app: { slug: { in: createdSlugs } } } });
   await t.prisma.app.deleteMany({ where: { slug: { in: createdSlugs } } });
@@ -368,11 +438,12 @@ async function openMaterial(material: string): Promise<{ access: string; refresh
 describe("the happy path — real vendor, real attempt, real callback", () => {
   it("saves the connection and the page posts connected to the recorded opener", async () => {
     const fixture = await seededReady("happy");
-    const { authorizeUrl, state } = await consult(fixture, prodIdentity);
+    const { authorizeUrl, state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
     const redirect = await authorizeAndRedirect(authorizeUrl);
     expect(redirect.code).toBeTruthy();
 
-    const res = await callback({ code: redirect.code as string, state });
+    const res = await callback({ code: redirect.code as string, state }, { proof: PROOF });
     expect(res.status).toBe(200);
     expect(res.headers["cache-control"]).toBe("no-store");
     expect(res.headers["referrer-policy"]).toBe("no-referrer");
@@ -424,18 +495,21 @@ describe("the happy path — real vendor, real attempt, real callback", () => {
       providerRef: fixture.ref,
       env: "prod",
       appId: fixture.appId,
+      binding: "browser",
     });
   });
 
   it("completes the dev journey's attempt into the dev tier", async () => {
     const fixture = await seededReady("dev", { env: "dev" });
-    const { authorizeUrl, state } = await consult(fixture, {
-      kind: "dev",
+    const devIdentity = {
+      kind: "dev" as const,
       developerOid: devOid,
       nonce: `nonce-${OID_TAG}-dev-callback`,
-    });
+    };
+    const { authorizeUrl, state, nonce } = await consult(fixture, devIdentity);
+    await bind(nonce, devIdentity);
     const redirect = await authorizeAndRedirect(authorizeUrl);
-    const res = await callback({ code: redirect.code as string, state });
+    const res = await callback({ code: redirect.code as string, state }, { proof: PROOF });
     expect(res.status).toBe(200);
     expect(res.body).toContain('"outcome":"connected"');
 
@@ -452,6 +526,7 @@ describe("the happy path — real vendor, real attempt, real callback", () => {
 describe("the adversarial matrix — nothing establishes", () => {
   it("a forged state renders the fixed refusal, consumes nothing, saves nothing", async () => {
     const fixture = await seededReady("forged");
+    const exchangesBefore = vendorExchanges();
     const res = await callback({
       code: "forged-code",
       state: `forged-${OID_TAG}-000000000000000000000000000000`,
@@ -460,6 +535,7 @@ describe("the adversarial matrix — nothing establishes", () => {
     // The fixed refusal page: no message target, no provider name, no post.
     expect(res.body).not.toContain("postMessage");
     expect(res.body).toContain("isn't valid anymore");
+    expect(vendorExchanges()).toBe(exchangesBefore);
     expect(await t.prisma.userConnection.count({ where: { providerId: fixture.providerId } })).toBe(
       0,
     );
@@ -472,13 +548,18 @@ describe("the adversarial matrix — nothing establishes", () => {
 
   it("a reused state cannot complete twice — the second render is the refusal", async () => {
     const fixture = await seededReady("reused");
-    const { authorizeUrl, state } = await consult(fixture, prodIdentity);
+    const { authorizeUrl, state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
     const redirect = await authorizeAndRedirect(authorizeUrl);
-    expect((await callback({ code: redirect.code as string, state })).status).toBe(200);
+    expect(
+      (await callback({ code: redirect.code as string, state }, { proof: PROOF })).status,
+    ).toBe(200);
 
-    const second = await callback({ code: redirect.code as string, state });
+    const exchangesBefore = vendorExchanges();
+    const second = await callback({ code: redirect.code as string, state }, { proof: PROOF });
     expect(second.status).toBe(200);
     expect(second.body).not.toContain('"outcome":"connected"');
+    expect(vendorExchanges()).toBe(exchangesBefore);
     expect(await t.prisma.userConnection.count({ where: { providerId: fixture.providerId } })).toBe(
       1,
     );
@@ -491,19 +572,22 @@ describe("the adversarial matrix — nothing establishes", () => {
 
   it("an expired attempt renders the expired page and saves nothing", async () => {
     const fixture = await seededReady("expired");
-    const { authorizeUrl, state } = await consult(fixture, prodIdentity);
+    const exchangesBefore = vendorExchanges();
+    const { authorizeUrl, state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
     await t.prisma.connectionConsentAttempt.update({
       where: { state },
       data: { expiresAt: new Date(Date.now() - 1) },
     });
     const redirect = await authorizeAndRedirect(authorizeUrl);
-    const res = await callback({ code: redirect.code as string, state });
+    const res = await callback({ code: redirect.code as string, state }, { proof: PROOF });
     expect(res.status).toBe(200);
     expect(res.body).toContain("This attempt expired (5 minutes)");
     // The refusal posts timeout to the recorded opener — the app's wait ends
     // legibly (timeout is distinguishable to the app).
     expect(res.body).toContain(`window.opener.postMessage(message, "${OPENER_ORIGIN}")`);
     expect(res.body).toContain('"outcome":"timeout"');
+    expect(vendorExchanges()).toBe(exchangesBefore);
     expect(await t.prisma.userConnection.count({ where: { providerId: fixture.providerId } })).toBe(
       0,
     );
@@ -511,24 +595,24 @@ describe("the adversarial matrix — nothing establishes", () => {
 
   it("a cancelled attempt renders the cancelled page and saves nothing", async () => {
     const fixture = await seededReady("cancelled");
-    const { authorizeUrl, state } = await consult(fixture, prodIdentity);
-    const internalToken = await new SignJWT({})
-      .setProtectedHeader({ alg: "HS256", typ: INTERNAL_JWT_TYP })
-      .setAudience(INTERNAL_AUDIENCE)
-      .setIssuedAt()
-      .setExpirationTime("30s")
-      .sign(INTERNAL_KEY);
+    const exchangesBefore = vendorExchanges();
+    const { authorizeUrl, state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
     const cancel = await t.app.inject({
       method: "POST",
       url: "/internal/connections/cancel",
-      headers: { [INTERNAL_AUTH_HEADER]: internalToken, "content-type": "application/json" },
+      headers: {
+        [INTERNAL_AUTH_HEADER]: await mintInternalToken(),
+        "content-type": "application/json",
+      },
       payload: { identity: prodIdentity, state },
     });
     expect(cancel.json()).toEqual({ outcome: "cancelled" });
     const redirect = await authorizeAndRedirect(authorizeUrl);
-    const res = await callback({ code: redirect.code as string, state });
+    const res = await callback({ code: redirect.code as string, state }, { proof: PROOF });
     expect(res.status).toBe(200);
     expect(res.body).toContain("This attempt was cancelled.");
+    expect(vendorExchanges()).toBe(exchangesBefore);
     expect(await t.prisma.userConnection.count({ where: { providerId: fixture.providerId } })).toBe(
       0,
     );
@@ -536,7 +620,8 @@ describe("the adversarial matrix — nothing establishes", () => {
 
   it("a foreign provider's code cannot complete the attempt (mix-up defense)", async () => {
     const fixture = await seededReady("mixup", { vendor });
-    const { state } = await consult(fixture, prodIdentity);
+    const { state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
     // A real grant code — but from ANOTHER provider's vendor instance,
     // redirected at the fixed callback under this attempt's state.
     const foreignUrl = new URL(`${foreignVendor.issuer}/authorize`);
@@ -549,7 +634,7 @@ describe("the adversarial matrix — nothing establishes", () => {
     const foreignRedirect = await authorizeAndRedirect(foreignUrl.toString());
     expect(foreignRedirect.code).toBeTruthy();
 
-    const res = await callback({ code: foreignRedirect.code as string, state });
+    const res = await callback({ code: foreignRedirect.code as string, state }, { proof: PROOF });
     expect(res.status).toBe(503); // the service-failure posture
     expect(res.body).toContain("Couldn&#39;t complete the connection — try again from the app.");
     expect(res.body).not.toContain("invalid_grant"); // no vendor error text, ever
@@ -560,9 +645,13 @@ describe("the adversarial matrix — nothing establishes", () => {
 
   it("carries no code, state, verifier, or identity on any span attribute", async () => {
     const fixture = await seededReady("redact");
-    const { authorizeUrl, state } = await consult(fixture, prodIdentity);
+    const { authorizeUrl, state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
+    const attempt = await t.prisma.connectionConsentAttempt.findUniqueOrThrow({
+      where: { state },
+    });
     const redirect = await authorizeAndRedirect(authorizeUrl);
-    await callback({ code: redirect.code as string, state });
+    await callback({ code: redirect.code as string, state }, { proof: PROOF });
 
     // The global scan — every attribute of every span, both planes' (the real
     // egress app records into the same providers).
@@ -573,6 +662,10 @@ describe("the adversarial matrix — nothing establishes", () => {
     expect(dump).not.toContain(redirect.code as string);
     expect(dump).not.toContain(userOid);
     expect(dump).not.toContain(CLIENT_SECRET);
+    expect(dump).not.toContain(PROOF);
+    expect(dump).not.toContain(PROOF_HASH);
+    expect(dump).not.toContain(nonce);
+    expect(dump).not.toContain(attempt.codeVerifier);
     for (const span of recording.spans()) {
       for (const key of Object.keys(span.attributes)) {
         expect(FORBIDDEN_URL_ATTRS, `${key} is a whole-URL attribute`).not.toContain(key);
@@ -585,17 +678,121 @@ describe("the adversarial matrix — nothing establishes", () => {
   });
 });
 
+describe("the browser-binding refusals: nothing exchanged, nothing saved", () => {
+  it("refuses a direct callback without the internal token with 401 and leaves the attempt whole", async () => {
+    const fixture = await seededReady("no-jwt");
+    const { authorizeUrl, state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
+    const redirect = await authorizeAndRedirect(authorizeUrl);
+    const exchangesBefore = vendorExchanges();
+    const res = await callback(
+      { code: redirect.code as string, state },
+      { internalToken: null, proof: PROOF },
+    );
+    expect(res.status).toBe(401);
+    expect(res.body).not.toContain('"outcome":"connected"');
+    expect(vendorExchanges()).toBe(exchangesBefore);
+    expect(await t.prisma.userConnection.count({ where: { providerId: fixture.providerId } })).toBe(
+      0,
+    );
+    expect(await t.prisma.connectionConsentAttempt.findUnique({ where: { state } })).not.toBeNull();
+  });
+
+  it("burns the attempt when the proof is absent (empty cookie jar / second browser)", async () => {
+    const fixture = await seededReady("no-proof");
+    const { authorizeUrl, state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
+    const redirect = await authorizeAndRedirect(authorizeUrl);
+    const exchangesBefore = vendorExchanges();
+    const res = await callback({ code: redirect.code as string, state });
+    expect(res.status).toBe(200);
+    expect(res.body).toContain("isn't valid anymore");
+    expect(res.body).not.toContain("postMessage");
+    expect(vendorExchanges()).toBe(exchangesBefore);
+    expect(await t.prisma.userConnection.count({ where: { providerId: fixture.providerId } })).toBe(
+      0,
+    );
+    expect(await t.prisma.connectionConsentAttempt.findUnique({ where: { state } })).toBeNull();
+    const audit = await t.prisma.auditEvent.findFirstOrThrow({
+      where: { action: "connection.consent_rejected", appId: fixture.appId },
+    });
+    expect(audit.metadata).toMatchObject({ reason: "unbound_browser", providerRef: fixture.ref });
+    const claimSpan = recording.spans().find((s) => s.name === SPAN_CONSENT_CLAIM);
+    const callbackSpan = recording.spans().find((s) => s.name === SPAN_CONSENT_CALLBACK);
+    expect(claimSpan?.attributes[ATTR_OUTCOME]).toBe("unbound");
+    expect(callbackSpan?.attributes[ATTR_OUTCOME]).toBe("unbound");
+  });
+
+  it("burns the attempt when a client-supplied proof does not match", async () => {
+    const fixture = await seededReady("wrong-proof");
+    const { authorizeUrl, state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
+    const redirect = await authorizeAndRedirect(authorizeUrl);
+    const exchangesBefore = vendorExchanges();
+    const res = await callback(
+      { code: redirect.code as string, state },
+      { proof: "a-different-browser-proof" },
+    );
+    expect(res.status).toBe(200);
+    expect(res.body).toContain("isn't valid anymore");
+    expect(vendorExchanges()).toBe(exchangesBefore);
+    expect(await t.prisma.userConnection.count({ where: { providerId: fixture.providerId } })).toBe(
+      0,
+    );
+    expect(await t.prisma.connectionConsentAttempt.findUnique({ where: { state } })).toBeNull();
+  });
+
+  it("refuses and burns a pre-migration attempt whose browser binding hash is null", async () => {
+    const fixture = await seededReady("null-hash");
+    const { authorizeUrl, state } = await consult(fixture, prodIdentity);
+    const redirect = await authorizeAndRedirect(authorizeUrl);
+    const row = await t.prisma.connectionConsentAttempt.findUniqueOrThrow({ where: { state } });
+    expect(row.browserBindingHash).toBeNull();
+    const exchangesBefore = vendorExchanges();
+    const res = await callback({ code: redirect.code as string, state }, { proof: PROOF });
+    expect(res.status).toBe(200);
+    expect(res.body).toContain("isn't valid anymore");
+    expect(vendorExchanges()).toBe(exchangesBefore);
+    expect(await t.prisma.userConnection.count({ where: { providerId: fixture.providerId } })).toBe(
+      0,
+    );
+    expect(await t.prisma.connectionConsentAttempt.findUnique({ where: { state } })).toBeNull();
+  });
+
+  it("burns before a concurrent bad callback can let the good one exchange", async () => {
+    const fixture = await seededReady("good-bad-race");
+    const { authorizeUrl, state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
+    const redirect = await authorizeAndRedirect(authorizeUrl);
+    const exchangesBefore = vendorExchanges();
+    const [good, bad] = await Promise.all([
+      callback({ code: redirect.code as string, state }, { proof: PROOF }),
+      callback({ code: redirect.code as string, state }, { proof: "wrong-proof" }),
+    ]);
+    // At most one exchange can win; a refusal never exchanges.
+    const rows = await t.prisma.userConnection.count({
+      where: { providerId: fixture.providerId },
+    });
+    expect(rows).toBeLessThanOrEqual(1);
+    expect(vendorExchanges() - exchangesBefore).toBe(rows);
+    expect(good.status).toBe(200);
+    expect(bad.status).toBe(200);
+  });
+});
+
 describe("the concurrent race", () => {
   it("two concurrent completions: exactly one saves; the loser conflicts and its sealed material is ledger-marked", async () => {
     const fixture = await seededReady("race");
     const a = await consult(fixture, prodIdentity);
     const b = await consult(fixture, prodIdentity);
+    await bind(a.nonce, prodIdentity);
+    await bind(b.nonce, prodIdentity);
     const codeA = (await authorizeAndRedirect(a.authorizeUrl)).code as string;
     const codeB = (await authorizeAndRedirect(b.authorizeUrl)).code as string;
 
     const [resA, resB] = await Promise.all([
-      callback({ code: codeA, state: a.state }),
-      callback({ code: codeB, state: b.state }),
+      callback({ code: codeA, state: a.state }, { proof: PROOF }),
+      callback({ code: codeB, state: b.state }, { proof: PROOF }),
     ]);
     const saved = [resA, resB].filter((r) => r.body.includes('"outcome":"connected"'));
     const conflicted = [resA, resB].filter((r) =>
@@ -636,15 +833,18 @@ describe("the failure pages — fixed strings, nothing saved", () => {
   it("the vendor declining renders the declined page with the provider's name", async () => {
     const fixture = await seededReady("declined");
     vendor.setModes({ authorizeMode: "deny" });
-    const { authorizeUrl, state } = await consult(fixture, prodIdentity);
+    const exchangesBefore = vendorExchanges();
+    const { authorizeUrl, state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
     const redirect = await authorizeAndRedirect(authorizeUrl);
     expect(redirect.error).toBe("access_denied");
 
-    const res = await callback({ error: redirect.error as string, state });
+    const res = await callback({ error: redirect.error as string, state }, { proof: PROOF });
     expect(res.status).toBe(200);
     expect(res.body).toContain(`You declined the connection at ${fixture.displayName}.`);
     expect(res.body).toContain('"outcome":"denied"');
     expect(res.body).not.toContain("access_denied");
+    expect(vendorExchanges()).toBe(exchangesBefore);
     expect(await t.prisma.userConnection.count({ where: { providerId: fixture.providerId } })).toBe(
       0,
     );
@@ -652,10 +852,11 @@ describe("the failure pages — fixed strings, nothing saved", () => {
 
   it("a permissions-short grant renders the failed-permissions page", async () => {
     const fixture = await seededReady("short", { requestedScopes: ["read", "write"] });
-    const { authorizeUrl, state } = await consult(fixture, prodIdentity);
+    const { authorizeUrl, state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
     // The user granted fewer permissions than configured.
     const redirect = await authorizeAndRedirect(authorizeUrl, { scope: "read" });
-    const res = await callback({ code: redirect.code as string, state });
+    const res = await callback({ code: redirect.code as string, state }, { proof: PROOF });
     expect(res.status).toBe(200);
     expect(res.body).toContain(
       `${fixture.displayName} didn&#39;t grant all requested permissions — try again and approve them all.`,
@@ -670,9 +871,10 @@ describe("the failure pages — fixed strings, nothing saved", () => {
   it("a hung vendor token endpoint renders the failed-service page", async () => {
     const fixture = await seededReady("hung");
     vendor.setModes({ tokenMode: "hang" });
-    const { authorizeUrl, state } = await consult(fixture, prodIdentity);
+    const { authorizeUrl, state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
     const redirect = await authorizeAndRedirect(authorizeUrl);
-    const res = await callback({ code: redirect.code as string, state });
+    const res = await callback({ code: redirect.code as string, state }, { proof: PROOF });
     expect(res.status).toBe(503);
     expect(res.body).toContain("Couldn&#39;t complete the connection — try again from the app.");
     expect(await t.prisma.userConnection.count({ where: { providerId: fixture.providerId } })).toBe(
@@ -682,13 +884,16 @@ describe("the failure pages — fixed strings, nothing saved", () => {
 
   it("an unwired delegation renders the failed-service page (refuse, never degrade)", async () => {
     const fixture = await seededReady("unwired");
-    const { authorizeUrl, state } = await consult(fixture, prodIdentity);
+    const exchangesBefore = vendorExchanges();
+    const { authorizeUrl, state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
     const redirect = await authorizeAndRedirect(authorizeUrl);
     delete process.env.PORTAL_EGRESS_URL;
     try {
-      const res = await callback({ code: redirect.code as string, state });
+      const res = await callback({ code: redirect.code as string, state }, { proof: PROOF });
       expect(res.status).toBe(503);
       expect(res.body).toContain("Couldn&#39;t complete the connection — try again from the app.");
+      expect(vendorExchanges()).toBe(exchangesBefore);
       expect(
         await t.prisma.userConnection.count({ where: { providerId: fixture.providerId } }),
       ).toBe(0);
@@ -696,11 +901,55 @@ describe("the failure pages — fixed strings, nothing saved", () => {
       process.env.PORTAL_EGRESS_URL = egressBaseUrl;
     }
   });
+
+  it("releases the egress response body when the exchange answers non-200", async () => {
+    const fixture = await seededReady("non-200-body");
+    const { authorizeUrl, state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
+    const redirect = await authorizeAndRedirect(authorizeUrl);
+
+    let markResponseClosed: () => void = () => {};
+    const responseClosed = new Promise<void>((resolve) => {
+      markResponseClosed = resolve;
+    });
+    const server = createServer((req, res) => {
+      req.resume();
+      res.writeHead(500, { "content-type": "text/plain", "transfer-encoding": "chunked" });
+      res.write("exchange failed");
+      res.on("close", markResponseClosed);
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    process.env.PORTAL_EGRESS_URL = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    let releaseTimer: NodeJS.Timeout | undefined;
+    try {
+      const res = await callback({ code: redirect.code as string, state }, { proof: PROOF });
+      expect(res.status).toBe(503);
+      await Promise.race([
+        responseClosed,
+        new Promise<never>((_resolve, reject) => {
+          releaseTimer = setTimeout(
+            () => reject(new Error("egress response body was not released")),
+            1_000,
+          );
+        }),
+      ]);
+    } finally {
+      if (releaseTimer) clearTimeout(releaseTimer);
+      process.env.PORTAL_EGRESS_URL = egressBaseUrl;
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
 
 describe("the disconnect landing mid-flight", () => {
   it("a disconnect between consult and completion renders the disconnected page and saves nothing", async () => {
     const fixture = await seededReady("disconnected");
+    const exchangesBefore = vendorExchanges();
     // Arrange: a dead (reconnect-needed) connection exists, so a fresh consult
     // starts an attempt; then the disconnect lands — the row invalidated and
     // the attempts killed, the one-UPDATE + kill pattern.
@@ -717,7 +966,8 @@ describe("the disconnect landing mid-flight", () => {
         expiresAt: new Date(Date.now() + 1000),
       },
     });
-    const { authorizeUrl, state } = await consult(fixture, prodIdentity);
+    const { authorizeUrl, state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
     await t.prisma.$transaction(async (tx) => {
       await tx.$executeRaw`UPDATE user_connections
         SET status = 'invalidated', "pendingRetire" = "material", "updatedAt" = now()
@@ -729,10 +979,11 @@ describe("the disconnect landing mid-flight", () => {
     });
 
     const redirect = await authorizeAndRedirect(authorizeUrl);
-    const res = await callback({ code: redirect.code as string, state });
+    const res = await callback({ code: redirect.code as string, state }, { proof: PROOF });
     expect(res.status).toBe(200);
     expect(res.body).toContain("This connection was disconnected.");
     expect(res.body).toContain('"outcome":"error"');
+    expect(vendorExchanges()).toBe(exchangesBefore);
     // Nothing saved: the row stays invalidated, never resurrected.
     const row = await t.prisma.userConnection.findUniqueOrThrow({
       where: {
@@ -763,9 +1014,10 @@ describe("the disconnect landing mid-flight", () => {
         expiresAt: new Date(Date.now() + 1000),
       },
     });
-    const { authorizeUrl, state } = await consult(fixture, prodIdentity);
+    const { authorizeUrl, state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
     const redirect = await authorizeAndRedirect(authorizeUrl);
-    const res = await callback({ code: redirect.code as string, state });
+    const res = await callback({ code: redirect.code as string, state }, { proof: PROOF });
     expect(res.status).toBe(200);
     expect(res.body).toContain('"outcome":"connected"');
 
@@ -785,9 +1037,10 @@ describe("the disconnect landing mid-flight", () => {
 describe("the telemetry contract (ADR-0037)", () => {
   it("counts callback outcomes on the consent counter, never identity", async () => {
     const fixture = await seededReady("counter");
-    const { authorizeUrl, state } = await consult(fixture, prodIdentity);
+    const { authorizeUrl, state, nonce } = await consult(fixture, prodIdentity);
+    await bind(nonce, prodIdentity);
     const redirect = await authorizeAndRedirect(authorizeUrl);
-    await callback({ code: redirect.code as string, state });
+    await callback({ code: redirect.code as string, state }, { proof: PROOF });
 
     const metrics = await recording.metrics();
     const points = metrics.filter((m) => m.name === INSTR_CONSENT_OPERATIONS);

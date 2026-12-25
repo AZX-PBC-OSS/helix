@@ -16,3 +16,4 @@ export { PgUsageStore } from "../gateway/usage.js";
 export { HttpEgressProvider } from "../gateway/egressProvider.js";
 export { HttpPortalProvider } from "../routing/portalProvider.js";
 export { deriveInstructionKey } from "../gateway/instruction.js";
+export { OpenIdConnectClient } from "../auth/oidc.js";

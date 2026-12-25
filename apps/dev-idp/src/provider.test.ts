@@ -125,6 +125,19 @@ describe("authorization-code flow (the edge path)", () => {
     expect(result.idTokenClaims.name).toBe(bob.name);
   });
 
+  it("honours a requestable prompt=select_account", async () => {
+    const result = await runAuthCodeFlow({
+      issuer: idp.issuer,
+      clientId: EDGE_CLIENT_ID,
+      clientSecret: EDGE_CLIENT_SECRET_DEFAULT,
+      redirectUri: REDIRECT_URI,
+      userEmail: "alice@azx.dev",
+      prompt: "select_account",
+    });
+    const alice = findFixtureUser("alice@azx.dev")!;
+    expect(result.idTokenClaims.oid).toBe(alice.oid);
+  });
+
   it("denies an unregistered redirect_uri", async () => {
     await expect(
       runAuthCodeFlow({

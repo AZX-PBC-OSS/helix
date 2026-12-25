@@ -26,42 +26,51 @@ ${rows}
 </body></html>`;
 }
 
-function send(res: ServerResponse, status: number, body: string): void {
-  res.writeHead(status, { "content-type": "text/html; charset=utf-8" });
+function send(res: ServerResponse, status: number, body: string, coop: boolean): void {
+  res.writeHead(status, {
+    "content-type": "text/html; charset=utf-8",
+    ...(coop ? { "cross-origin-opener-policy": "same-origin" } : {}),
+  });
   res.end(body);
 }
 
-/** Handle `GET /interaction/:uid`; returns false if the path is not ours. */
+/**
+ * Handle `GET /interaction/:uid`; returns false if the path is not ours.
+ * `coop` models an IdP whose interaction document severs `window.opener`.
+ */
 export async function handleInteraction(
   provider: Provider,
   req: IncomingMessage,
   res: ServerResponse,
   url: URL,
+  opts: { coop?: boolean } = {},
 ): Promise<boolean> {
+  const coop = opts.coop === true;
   if (!/^\/interaction\/[^/]+$/.test(url.pathname)) {
     return false;
   }
 
   const details = await provider.interactionDetails(req, res).catch(() => undefined);
   if (!details) {
-    send(res, 400, "<p>Unknown or expired interaction — restart sign-in.</p>");
+    send(res, 400, "<p>Unknown or expired interaction. Restart sign-in.</p>", coop);
     return true;
   }
-  if (details.prompt.name !== "login") {
+  const promptName = details.prompt.name;
+  if (promptName !== "login" && promptName !== "select_account") {
     // Consent is auto-granted via loadExistingGrant; anything else is a bug.
-    send(res, 500, `<p>Unexpected interaction prompt: ${details.prompt.name}</p>`);
+    send(res, 500, `<p>Unexpected interaction prompt: ${promptName}</p>`, coop);
     return true;
   }
 
   const requested = url.searchParams.get("user");
   if (!requested) {
-    send(res, 200, pickerHtml());
+    send(res, 200, pickerHtml(), coop);
     return true;
   }
 
   const user = findFixtureUser(requested);
   if (!user) {
-    send(res, 400, `<p>No fixture user: ${requested}</p>`);
+    send(res, 400, `<p>No fixture user: ${requested}</p>`, coop);
     return true;
   }
 
@@ -73,15 +82,15 @@ export async function handleInteraction(
   // params carry the requesting client for both the code and device flows.
   const clientId = details.params.client_id;
   if (typeof clientId !== "string" || clientId === "") {
-    send(res, 500, "<p>Interaction carried no client_id — cannot mint a subject.</p>");
+    send(res, 500, "<p>Interaction carried no client_id: cannot mint a subject.</p>", coop);
     return true;
   }
 
-  await provider.interactionFinished(
-    req,
-    res,
-    { login: { accountId: pairwiseSub(clientId, user) } },
-    { mergeWithLastSubmission: false },
-  );
+  const accountId = pairwiseSub(clientId, user);
+  const result =
+    promptName === "select_account"
+      ? { select_account: {}, login: { accountId } }
+      : { login: { accountId } };
+  await provider.interactionFinished(req, res, result, { mergeWithLastSubmission: false });
   return true;
 }

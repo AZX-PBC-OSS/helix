@@ -1,7 +1,9 @@
+import { randomBytes } from "node:crypto";
 import { trace } from "@opentelemetry/api";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import {
   CONSENT_ATTEMPT_TTL_SECONDS,
+  CONSENT_NONCE_ENTRY_PATH,
   ConsentStateSchema,
   CONNECT_MESSAGE_VERSION,
   ConsentAttemptTagSchema,
@@ -30,6 +32,7 @@ import { resolveServingEntry } from "../auth/routes/appHost.js";
 import { visibilityAllows } from "../auth/validate.js";
 import { renderConsentTerminalPage, sendConsentPage } from "../serving/consentPages.js";
 import { spanRoute } from "../telemetry.js";
+import { abortOnClientGone } from "../gateway/clientGone.js";
 import { callConsult } from "./consultCall.js";
 import type { AttemptCorrelations } from "./consentCancel.js";
 import type { PortalProvider } from "./portalProvider.js";
@@ -59,10 +62,13 @@ import type { RegistryEntry, RegistryReader } from "../registry/projection.js";
  *    effectiveness and connection status and writes the pending attempt — the
  *    edge gains no grant on any consent table.
  *
- * On `started` the popup is 302'd straight to the vendor's authorize URL — no
- * pre-consent click-through. Every other outcome is a
- * terminal page in the shared auth chrome that posts the app-facing outcome
- * message before offering Close.
+ * On `started` the popup is 302'd to the auth-host consent entry
+ * (`/connections/consent/start?nonce=…`): the single entry both journeys
+ * share, where the browser proves its identity before the vendor redirect.
+ * `state` is read from the consult's authorize URL only to correlate the
+ * helper's cancel and never appears in any app-readable place. Every other
+ * outcome is a terminal page in the shared auth chrome that posts the
+ * app-facing outcome message before offering Close.
  */
 
 export interface ConsentStartRuntime {
@@ -83,7 +89,6 @@ export interface ConsentStartRuntime {
   correlations?: AttemptCorrelations | null;
 }
 
-/** The consult's JSON answer is tiny; anything bigger is not a consult response. */
 /**
  * The fail-closed same-origin navigation guard: require
  * `Sec-Fetch-Site: same-origin`, fall back to Origin/Referer header
@@ -310,8 +315,11 @@ export function makeConsentStartHandler(rt: ConsentStartRuntime) {
         return;
       }
 
+      // The attempt's single-use entry nonce: the auth-host entry URL carries
+      // it, and the portal's bind consumes it only for the signed-in owner.
+      const nonce = randomBytes(32).toString("base64url");
       const consultRequest = ConsultRequestSchema.parse({
-        identity: { kind: "user", userOid: session.user.oid },
+        identity: { kind: "user", userOid: session.user.oid, nonce },
         appSlug: slug,
         providerRef,
         openerOrigin: appOrigin,
@@ -323,10 +331,7 @@ export function makeConsentStartHandler(rt: ConsentStartRuntime) {
       // Abort the consult if the popup goes away — watching the *response*,
       // with `writableEnded` separating completion from a hang-up (the
       // fetch-proxy and connections-proxy wiring).
-      const abort = new AbortController();
-      reply.raw.on("close", () => {
-        if (!reply.raw.writableEnded) abort.abort();
-      });
+      const signal = abortOnClientGone(reply);
 
       let consult: ConsultResponse;
       try {
@@ -335,7 +340,7 @@ export function makeConsentStartHandler(rt: ConsentStartRuntime) {
           rt.internalKey,
           consultRequest,
           String(req.id),
-          abort.signal,
+          signal,
         );
       } catch {
         // No exception is recorded on the span: the fixed outcome attribute is
@@ -349,20 +354,17 @@ export function makeConsentStartHandler(rt: ConsentStartRuntime) {
 
       switch (consult.outcome) {
         case "started": {
-          // Straight to the vendor, no pre-consent
-          // click-through. The URL is the portal's assembled authorize URL;
-          // the scheme check is redirect hygiene, not OAuth client code.
+          // The auth-host consent entry is where the browser proves its
+          // identity before the vendor redirect. The consult's assembled
+          // authorize URL is read only for the OAuth state that correlates the
+          // helper's cancel; the scheme check is redirect hygiene on the
+          // provider configuration, not OAuth client code.
           const target = new URL(consult.authorizeUrl);
           if (target.protocol !== "https:") {
             setOutcome("error");
             sendCouldntStart(reply, { providerRef, attempt, appOrigin });
             return;
           }
-          // The helper's cancel names its attempt by the correlation
-          // tag, and the control plane's cancel arbitrates over the OAuth
-          // state — the edge saw both in this one exchange, so this is where
-          // the correlation is learned. State is read from the consult's own
-          // URL and validated before it is ever used as a lookup key.
           const state = target.searchParams.get("state");
           if (attempt !== undefined && state !== null) {
             const parsedState = ConsentStateSchema.safeParse(state);
@@ -374,11 +376,18 @@ export function makeConsentStartHandler(rt: ConsentStartRuntime) {
               });
             }
           }
+          const entryUrl = new URL(CONSENT_NONCE_ENTRY_PATH, publicOrigin(rt.config, "auth"));
+          entryUrl.searchParams.set("nonce", nonce);
+          if (entryUrl.protocol !== "https:") {
+            setOutcome("error");
+            sendCouldntStart(reply, { providerRef, attempt, appOrigin });
+            return;
+          }
           setOutcome("started");
           reply
             .header("cache-control", "no-store")
             .header("referrer-policy", "no-referrer")
-            .redirect(target.toString(), 302);
+            .redirect(entryUrl.toString(), 302);
           return;
         }
         case "already_connected":

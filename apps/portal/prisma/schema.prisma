@@ -661,7 +661,7 @@ model ConnectionProvider {
   /// per-tier (criterion 5); the env-literal RLS policy + env CHECK pin the row.
   env                  String   @default("prod")
   clientIdMaterial     String
-  clientAuthentication String @default("client_secret_post")
+  clientAuthentication String   @default("client_secret_post")
   clientSecretMaterial String?
   /// ADR-0004 — bumped on every sensitive mutation and delete; consumers
   /// stamp it at consent/approval filing and compare it at resolution.
@@ -742,47 +742,53 @@ model UserConnection {
 /// (single-use redeem pattern), the helper's cancel marks it, the portal sweep
 /// drops expired rows. Field list is ADR-0002's fixed list: state, PKCE
 /// verifier, identity, provider id+revision, app, env, opener origin,
-/// five-minute TTL — plus the dev journey's single-use nonce (ADR-0002
-/// §Implementation Notes) and `cancelledAt`, the marker a late completion
-/// tests so a cancelled attempt can never be claimed.
+/// five-minute TTL, plus both tiers' single-use nonce, the browser-binding
+/// hash, and `cancelledAt`, the marker a late completion tests so a cancelled
+/// attempt can never be claimed.
 ///
 /// No FKs (the ConnectionProvider precedent): attempts outlive mid-flow
 /// provider/app deletion and fail closed at claim; the five-minute sweep
 /// retires them regardless. Portal-role only — `helix_edge` holds no grant
 /// (it consults over HTTP; the strictest role split the platform has).
 model ConnectionConsentAttempt {
-  id               String    @id @default(uuid()) @db.Uuid
+  id                 String    @id @default(uuid()) @db.Uuid
   /// The OAuth `state` parameter — the callback's lookup key (unique, single-use).
-  state            String    @unique
+  state              String    @unique
   /// PKCE code verifier generated at consult; redeemed against the vendor at claim.
-  codeVerifier     String
+  codeVerifier       String
   /// The verified caller identity (`userOid`; the dev gateway's
   /// `developerOid` in the dev tier) — captured, never a request input.
-  userOid          String
-  providerId       String    @db.Uuid
+  userOid            String
+  providerId         String    @db.Uuid
   /// The provider row's revision at attempt time (ADR-0004) — completion
   /// against a since-edited provider fails closed.
-  providerRevision Int
+  providerRevision   Int
   /// The app the consent started from — the consult checked its binding.
-  appId            String    @db.Uuid
+  appId              String    @db.Uuid
   /// Partition tier: 'prod' | 'dev'. Env-literal RLS + env CHECK pin it.
-  env              String    @default("prod")
+  env                String    @default("prod")
   /// Where the completion message may be posted — the completion page's
   /// exact target origin (criterion 28); nothing else may derive it.
-  openerOrigin     String
-  /// The dev journey's single-use handoff nonce (dev-tier consults only).
-  nonce            String?   @unique
-  /// Set by the nonce entry's one-shot redemption (portal-side): the
-  /// indivisible claim that makes a replayed popup URL refuse after first
-  /// use. The row itself survives until claim or expiry — the callback still
-  /// redeems it by `state`.
-  nonceRedeemedAt  DateTime?
+  openerOrigin       String
+  /// The attempt's single-use handoff nonce (both tiers): the consent entry
+  /// URL carries it to the auth-host route, and the bind consumes it.
+  nonce              String?   @unique
+  /// Set by the bind's one-shot conditional UPDATE: the indivisible claim
+  /// that makes a replayed entry URL refuse after first use. The row itself
+  /// survives until claim or expiry; the callback still redeems it by
+  /// `state`.
+  nonceRedeemedAt    DateTime?
+  /// SHA-256 (base64url) of the per-attempt browser binding secret set at
+  /// bind; the callback's claim requires the matching proof. Nullable for
+  /// rows written before the column existed; those never match a proof and
+  /// are burned at the callback.
+  browserBindingHash String?
   /// Five-minute TTL — completion at or after this cannot establish a connection.
-  expiresAt        DateTime
+  expiresAt          DateTime
   /// Set by the helper's acknowledged cancel; a claimed-or-cancelled attempt
   /// can never complete.
-  cancelledAt      DateTime?
-  createdAt        DateTime  @default(now())
+  cancelledAt        DateTime?
+  createdAt          DateTime  @default(now())
 
   /// The portal sweep's expiry scan.
   @@index([expiresAt])

@@ -1,5 +1,12 @@
-import { test, expect, expectCoopSevered, openAppAndConnect, waitForResult } from "./lane.js";
-import type { ConnectResult } from "@azx-pbc/shared";
+import {
+  test,
+  expect,
+  expectCoopSevered,
+  openAppAndConnect,
+  resultOf,
+  signInAtIdp,
+  waitForResult,
+} from "./lane.js";
 
 /**
  * The COOP-hop journeys, browser-proven: the fixture vendor serves an
@@ -10,10 +17,6 @@ import type { ConnectResult } from "@azx-pbc/shared";
  * after the hop settles through the focus-aware cancel path.
  */
 
-function resultOf(line: string): ConnectResult {
-  return JSON.parse(line.slice(line.indexOf(":") + 1)) as ConnectResult;
-}
-
 test("COOP-hop success: a severed popup completes consent and recovers to connected via status polling", async ({
   page,
   fx,
@@ -23,6 +26,7 @@ test("COOP-hop success: a severed popup completes consent and recovers to connec
   fx.vendor.setModes({ coopHop: "interactive" });
 
   const popup = await openAppAndConnect(page, fx);
+  await signInAtIdp(popup);
   await expectCoopSevered(popup, page);
   // The hop document is still waiting for the user's continuation: consent
   // has not completed, and the helper has not settled on the false close.
@@ -68,6 +72,7 @@ test("COOP-hop manual close: closing after the severed hop acknowledges cancella
   fx.vendor.setModes({ coopHop: "interactive" });
 
   const popup = await openAppAndConnect(page, fx);
+  await signInAtIdp(popup);
   await expectCoopSevered(popup, page);
 
   // Playwright enables focus emulation, so the window-manager blur/focus pair
@@ -100,6 +105,7 @@ test("COOP-hop denial: vendor denial on the severed path collapses to cancelled"
   fx.vendor.setModes({ coopHop: "interactive", authorizeMode: "deny" });
 
   const popup = await openAppAndConnect(page, fx);
+  await signInAtIdp(popup);
   await expectCoopSevered(popup, page);
 
   await page.evaluate(() => {

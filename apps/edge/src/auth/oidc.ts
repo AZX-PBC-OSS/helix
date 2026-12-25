@@ -16,8 +16,8 @@ export interface AuthorizeParams {
   state: string;
   nonce: string;
   codeChallenge: string;
-  /** Set for silent refresh (Appendix A.5). */
-  prompt?: "none";
+  /** Set for silent refresh (Appendix A.5) or the consent wrong-account retry. */
+  prompt?: "none" | "select_account";
 }
 
 /** What a completed login tells us about the user — nothing else leaves. */

@@ -219,7 +219,7 @@ afterAll(async () => {
 });
 
 describe("the consent start route — started outcome", () => {
-  it("302s a signed-in user straight to the vendor authorize URL", async () => {
+  it("302s a signed-in user to the auth-host consent entry carrying the nonce", async () => {
     const h = buildConsentEdge();
     h.portal.response = { outcome: "started", authorizeUrl: authorizeUrl() };
     const token = await h.signIn();
@@ -229,14 +229,23 @@ describe("the consent start route — started outcome", () => {
       headers: { ...HOST, cookie: `${SESSION_COOKIE}=${token}`, ...POPUP_HEADERS },
     });
     expect(res.statusCode).toBe(302);
-    expect(res.headers.location).toBe(authorizeUrl());
+    const location = new URL(res.headers.location as string);
+    expect(location.origin).toBe("https://auth.local.helix.azxlabs.io:8080");
+    expect(location.pathname).toBe("/connections/consent/start");
+    expect([...location.searchParams.keys()]).toEqual(["nonce"]);
+    expect(location.searchParams.get("nonce")).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    // The nonce in the Location is the one the consult carried: the attempt.
+    const body = ConsultRequestSchema.parse(JSON.parse(h.portal.requests[0]!.body));
+    expect(body.identity.kind).toBe("user");
+    if (body.identity.kind !== "user") throw new Error("expected user identity");
+    expect(location.searchParams.get("nonce")).toBe(body.identity.nonce);
     // The auth-callback precedent for consent URLs.
     expect(res.headers["cache-control"]).toBe("no-store");
     expect(res.headers["referrer-policy"]).toBe("no-referrer");
     await h.app.close();
   });
 
-  it("the redirect carries the consult's state and S256 PKCE challenge", async () => {
+  it("the redirect carries no state, PKCE challenge, or vendor URL", async () => {
     const h = buildConsentEdge();
     h.portal.response = { outcome: "started", authorizeUrl: authorizeUrl() };
     const token = await h.signIn();
@@ -245,10 +254,11 @@ describe("the consent start route — started outcome", () => {
       url: START_URL,
       headers: { ...HOST, cookie: `${SESSION_COOKIE}=${token}`, ...POPUP_HEADERS },
     });
-    const location = new URL(res.headers.location as string);
-    expect(location.searchParams.get("state")).toBe(CONSULT_STATE);
-    expect(location.searchParams.get("code_challenge")).toBe(CONSULT_CHALLENGE);
-    expect(location.searchParams.get("code_challenge_method")).toBe("S256");
+    const location = res.headers.location as string;
+    expect(location).not.toContain(CONSULT_STATE);
+    expect(location).not.toContain(CONSULT_CHALLENGE);
+    expect(location).not.toContain("vendor.example");
+    expect(new URL(location).searchParams.get("state")).toBeNull();
     await h.app.close();
   });
 
@@ -265,7 +275,10 @@ describe("the consent start route — started outcome", () => {
     const seen = h.portal.requests[0]!;
     expect(seen.target).toBe("/internal/connections/consult");
     const body = ConsultRequestSchema.parse(JSON.parse(seen.body));
-    expect(body.identity).toEqual({ kind: "user", userOid: "oid-alice" });
+    expect(body.identity).toMatchObject({ kind: "user", userOid: "oid-alice" });
+    if (body.identity.kind === "user") {
+      expect(body.identity.nonce).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    }
     expect(body.appSlug).toBe(SLUG);
     expect(body.providerRef).toBe("asana");
     // The guarded app origin — the value the completion message targets.
@@ -683,6 +696,20 @@ describe("the popup pages' contract", () => {
 });
 
 describe("route discipline", () => {
+  it("refuses HEAD without starting an attempt", async () => {
+    const h = buildConsentEdge();
+    h.portal.response = { outcome: "started", authorizeUrl: authorizeUrl() };
+    const token = await h.signIn();
+    const res = await h.app.inject({
+      method: "HEAD",
+      url: START_URL,
+      headers: { ...HOST, cookie: `${SESSION_COOKIE}=${token}`, ...POPUP_HEADERS },
+    });
+    expect(res.statusCode).toBe(404);
+    expect(h.portal.requests).toHaveLength(0);
+    await h.app.close();
+  });
+
   it("is an app-host route: the auth host and platform hosts 404 it", async () => {
     const h = buildConsentEdge();
     for (const headers of [AUTH_HOST, PLATFORM_HOST]) {

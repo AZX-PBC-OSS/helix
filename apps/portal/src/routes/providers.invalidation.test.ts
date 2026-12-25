@@ -321,7 +321,7 @@ describe("sensitive PUT with acknowledgement — the one transaction", () => {
 
     // …and the consult answers not_available off the same state.
     const consult = await consultConsent(prisma, store, {
-      identity: { kind: "user", userOid: USER_OID },
+      identity: { kind: "user", userOid: USER_OID, nonce: "0123456789abcdef" },
       appSlug: slug,
       providerRef: ref,
       openerOrigin: "https://app.example.test",

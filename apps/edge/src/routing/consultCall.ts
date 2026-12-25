@@ -1,8 +1,12 @@
 import { Readable } from "node:stream";
+import { discardBody } from "@azx-pbc/shared/bodyCap";
 import {
+  BindResponseSchema,
   CancelResponseSchema,
   ConnectionStatusResponseSchema,
   ConsultResponseSchema,
+  type BindRequest,
+  type BindResponse,
   type CancelRequest,
   type CancelResponse,
   type ConnectionStatusRequest,
@@ -26,6 +30,8 @@ import type { PortalProvider } from "./portalProvider.js";
 
 /** The consult's path on the portal (apps/portal/src/routes/connectionsInternal.ts). */
 const CONSULT_TARGET = "/internal/connections/consult";
+/** The bind's path on the portal (same module). */
+const BIND_TARGET = "/internal/connections/bind";
 /** The cancel's path on the portal (same module). */
 const CANCEL_TARGET = "/internal/connections/cancel";
 /** The connection-status read's path on the portal (same module). */
@@ -50,12 +56,12 @@ export async function readCappedJson(body: Readable): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
 }
 
-/** The one POST-body plumbing both internal calls share (below). */
+/** The POST-body plumbing the internal calls share (below). */
 async function postInternal(
   portal: PortalProvider,
   internalKey: Buffer,
   target: string,
-  request: ConsultRequest | CancelRequest | ConnectionStatusRequest,
+  request: ConsultRequest | BindRequest | CancelRequest | ConnectionStatusRequest,
   correlationId: string,
   signal: AbortSignal,
 ): Promise<unknown> {
@@ -70,6 +76,9 @@ async function postInternal(
     internalToken,
   });
   if (res.status !== 200) {
+    // An unread undici body keeps its connection occupied after the caller has
+    // already failed the operation. Release it on every non-200 response.
+    discardBody(res.body);
     throw new Error("internal call did not answer 200");
   }
   return readCappedJson(res.body);
@@ -97,6 +106,30 @@ export async function callConsult(
     signal,
   );
   return ConsultResponseSchema.parse(parsed);
+}
+
+/**
+ * One bind call over the portal seam (the auth-host consent entry's bind),
+ * the same discipline as {@link callConsult}: per-call JWT, the shared
+ * BindRequest contract, the response parsed through the shared schema. Throws
+ * on every failure mode; the caller's fixed page is the operator's signal.
+ */
+export async function callBind(
+  portal: PortalProvider,
+  internalKey: Buffer,
+  bindRequest: BindRequest,
+  correlationId: string,
+  signal: AbortSignal,
+): Promise<BindResponse> {
+  const parsed = await postInternal(
+    portal,
+    internalKey,
+    BIND_TARGET,
+    bindRequest,
+    correlationId,
+    signal,
+  );
+  return BindResponseSchema.parse(parsed);
 }
 
 /**

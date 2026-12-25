@@ -10,9 +10,9 @@ import { authHeader, buildTestApp, type TestApp } from "./test/harness.js";
 const UNPUBLISHED: Record<string, string> = {
   "GET /health": "platform health contract, shared by every service",
   "GET /": "the stopgap dashboard, served only without a built SPA",
-  "GET /connections/consent/start": "a browser page in the consent popup, not an API",
-  "GET /connections/callback": "the OAuth callback page, not an API",
+  "GET /connections/callback": "the OAuth callback page, not an API, gated by the internal JWT",
   "POST /internal/connections/consult": "internal edge→portal hop, signed by internal JWT",
+  "POST /internal/connections/bind": "internal edge→portal hop, signed by internal JWT",
   "POST /internal/connections/cancel": "internal edge→portal hop, signed by internal JWT",
   "POST /internal/connections/status": "internal edge→portal hop, signed by internal JWT",
 };

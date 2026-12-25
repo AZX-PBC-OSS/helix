@@ -37,10 +37,12 @@ import { withSpan, instruments } from "../telemetry.js";
  * The route (`routes/connectionsPages.ts`) parses the query and renders the
  * pages; every state decision lives here. The order is fixed:
  *
- * 1. **Claim** the attempt by `state` — atomic single-use (a
- *    DELETE is the claim, so exactly one completion can ever win an attempt).
- *    A forged, reused, or cross-context `state` claims nothing; a cancelled or
- *    expired one refuses without being consumed.
+ * 1. **Claim** the attempt by `state` and the browser binding proof: atomic
+ *    single-use (a DELETE is the claim, so exactly one completion can ever win
+ *    an attempt). A missing or mismatched proof (including a pre-migration
+ *    null hash) burns the attempt before any exchange; a forged, reused, or
+ *    cross-context `state` claims nothing; a cancelled or expired attempt with
+ *    a matching proof refuses without being consumed.
  * 2. **Delegate** the code exchange to egress (`POST /exchange`) under
  *    a freshly minted portal→egress JWT. The portal never handles plaintext
  *    delegated tokens — egress validates the granted-permissions gate at
@@ -76,11 +78,12 @@ function count(outcome: string): void {
  * What the route renders for one callback hit.
  *
  * - `page: "refusal"` — the fixed, scriptless refusal page `pages.ts` ships,
- *   for a `state` that claims nothing: malformed, forged, reused,
- *   or cross-context. No message exists (no recorded origin), no provider is
- *   named, and every shape of nothing renders identically — a failed lookup
- *   must not become an oracle for which states exist. The span outcome is
- *   `denied`, the vocabulary's word for this class.
+ *   for a `state` that claims nothing (malformed, forged, reused, or
+ *   cross-context), and for a callback whose browser proof was absent or
+ *   mismatched (`unbound`; the attempt is burned before any exchange). No
+ *   message exists (no recorded origin), no provider is named, and every shape
+ *   of nothing renders identically: a failed lookup must not become an oracle
+ *   for which states exist.
  * - `page: "completion"` — a design page-table page. `message` +
  *   `targetOrigin` are set together (all-or-nothing): the outcome message and
  *   its exact postMessage target, the opener origin recorded on the pending
@@ -88,7 +91,7 @@ function count(outcome: string): void {
  *   nothing. Messages carry outcomes only, never credentials.
  */
 export type ConsentCompletion =
-  | { page: "refusal"; outcome: "denied" }
+  | { page: "refusal"; outcome: "denied" | "unbound" }
   | {
       page: "completion";
       outcome: ConsentCallbackOutcome;
@@ -156,6 +159,8 @@ export interface CompletionQuery {
   /** The OAuth error parameter's PRESENCE is the declined case; its value is
    * vendor-chosen text and is never read, logged, or rendered. */
   error: string | null;
+  /** The browser binding proof forwarded by the edge, or null when absent. */
+  proof: string | null;
 }
 
 /**
@@ -193,19 +198,22 @@ async function complete(
   query: CompletionQuery,
   span: Span,
 ): Promise<ConsentCompletion> {
-  // 1 — the state is the attempt's only lookup key, and its entropy is the
-  // anti-forgery property. A malformed or missing one is
-  // a probe: the fixed refusal page, nothing claimed (the same posture as
-  // the sibling redemption route — a failed lookup must not become an oracle).
+  // 1. The state is the attempt's lookup key; the browser proof below ties
+  // it to a browser. A malformed or missing state is a probe: the fixed
+  // refusal page, nothing claimed, no lookup that could become an oracle.
   const parsedState = query.state == null ? null : ConsentStateSchema.safeParse(query.state);
   if (!parsedState?.success) {
     return { page: "refusal", outcome: "denied" };
   }
   const state = parsedState.data;
 
-  // 2 — the atomic single-use claim. Every refusal below saves nothing.
-  const claim = await claimConsentAttempt(prisma, state);
+  // 2. The atomic single-use claim, requiring the browser proof. Every
+  // refusal below saves nothing; a missing/mismatched proof burns the attempt.
+  const claim = await claimConsentAttempt(prisma, state, query.proof);
   if (!claim.claimed) {
+    if (claim.reason === "unbound") {
+      return { page: "refusal", outcome: "unbound" };
+    }
     return completeRefusal(prisma, state, claim.reason, span);
   }
   const attempt = claim.attempt;
@@ -425,7 +433,12 @@ async function delegateExchange(
       body,
       signal: AbortSignal.timeout(EXCHANGE_TIMEOUT_MS),
     });
-    if (!res.ok) return exchangeFailed;
+    if (!res.ok) {
+      // A non-200 body still owns its connection; release it before collapsing
+      // the response into the fixed failure outcome.
+      await res.body?.cancel();
+      return exchangeFailed;
+    }
     const parsed = ExchangeResponseSchema.safeParse(await res.json());
     return parsed.success ? parsed.data : exchangeFailed;
   } catch {
@@ -495,7 +508,12 @@ async function saveExchangedConnection(
           appId: attempt.appId,
           actor: attempt.userOid,
           action: "connection.connected",
-          metadata: { providerRef, env: attempt.env, appId: attempt.appId },
+          metadata: {
+            providerRef,
+            env: attempt.env,
+            appId: attempt.appId,
+            binding: "browser",
+          },
         },
       });
       return true;

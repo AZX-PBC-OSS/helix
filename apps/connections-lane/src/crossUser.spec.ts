@@ -1,6 +1,14 @@
 import { findFixtureUser } from "@azx-pbc/dev-idp";
-import { test, expect, expectCoopSevered, openAppAndConnect, waitForResult } from "./lane.js";
-import type { ConnectResult } from "@azx-pbc/shared";
+import {
+  test,
+  expect,
+  expectCoopSevered,
+  contextAsUser,
+  openAppAndConnect,
+  resultOf,
+  signInAtIdp,
+  waitForResult,
+} from "./lane.js";
 
 /**
  * Cross-user status isolation, browser-proven: two real browser contexts
@@ -8,10 +16,6 @@ import type { ConnectResult } from "@azx-pbc/shared";
  * hosted app and provider. The status route is session-scoped, so one user's
  * completed connection must never satisfy the other's polling.
  */
-
-function resultOf(line: string): ConnectResult {
-  return JSON.parse(line.slice(line.indexOf(":") + 1)) as ConnectResult;
-}
 
 interface StatusAnswer {
   at: number;
@@ -43,6 +47,7 @@ test("cross-user isolation: another user's completed connection never satisfies 
 
   // Alice opens a COOP-severed flow and leaves it pending at the hop page.
   const alicePopup = await openAppAndConnect(page, fx);
+  await signInAtIdp(alicePopup);
   await expectCoopSevered(alicePopup, page);
   await world.pollUntil(
     () => Promise.resolve(aliceStatus.length > 0 ? true : null),
@@ -55,20 +60,15 @@ test("cross-user isolation: another user's completed connection never satisfies 
   // Bob, in a separate browser context, completes consent for the same app
   // and provider.
   const bob = findFixtureUser("bob@azx.dev")!;
-  const bobContext = await browser.newContext({ ignoreHTTPSErrors: true });
+  const { context: bobContext, page: bobPage } = await contextAsUser(
+    browser,
+    world,
+    fx,
+    "bob@azx.dev",
+  );
   try {
-    const bobCookie = await world.seedSession(fx.appId, bob);
-    await bobContext.addCookies([
-      {
-        name: "__Host-session",
-        value: bobCookie,
-        url: fx.appOrigin,
-        secure: true,
-        sameSite: "Lax",
-      },
-    ]);
-    const bobPage = await bobContext.newPage();
     const bobPopup = await openAppAndConnect(bobPage, fx);
+    await signInAtIdp(bobPopup, "bob@azx.dev");
     await expectCoopSevered(bobPopup, bobPage);
     await bobPopup.getByRole("link", { name: "Continue" }).click();
     expect(resultOf(await waitForResult(bobPage, "RESULT:")).outcome).toBe("connected");

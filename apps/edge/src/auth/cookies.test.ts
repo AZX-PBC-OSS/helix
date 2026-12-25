@@ -1,10 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
+  CONSENT_BINDING_COOKIE_CAP,
+  CONSENT_OIDC_COOKIE_CAP,
   FLOW_COOKIE,
   SESSION_COOKIE,
+  clearConsentCookie,
   clearFlowCookie,
   clearSessionCookie,
+  consentBindingCookieName,
+  consentCookieClearLines,
+  consentCookieHash,
+  consentOidcCookieName,
   parseCookieHeader,
+  serializeConsentCookie,
   serializeFlowCookie,
   serializeSessionCookie,
 } from "./cookies.js";
@@ -72,5 +80,95 @@ describe("serializers", () => {
     expect(() => serializeSessionCookie("evil;Path=/x", 60)).toThrow(/charset/);
     expect(() => serializeSessionCookie("a\r\nSet-Cookie: b", 60)).toThrow(/charset/);
     expect(() => serializeFlowCookie("", 60)).toThrow(/charset/);
+  });
+});
+
+describe("per-attempt consent cookies", () => {
+  it("names both families from h(state): 22 chars of base64url(SHA-256(state))", () => {
+    const state = "s".repeat(43);
+    const hash = consentCookieHash(state);
+    expect(hash).toHaveLength(22);
+    expect(hash).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(consentOidcCookieName(state)).toBe(`__Host-consent-oidc-${hash}`);
+    expect(consentBindingCookieName(state)).toBe(`__Host-consent-${hash}`);
+    // The two families never collide for the same state.
+    expect(consentOidcCookieName(state)).not.toBe(consentBindingCookieName(state));
+  });
+
+  it("serializes with the exact __Host- attribute set and no Domain", () => {
+    const name = consentBindingCookieName("s".repeat(43));
+    const line = serializeConsentCookie(name, "secret-value");
+    expect(line).toBe(`${name}=secret-value; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=300`);
+    expect(line).not.toContain("Domain");
+    expect(clearConsentCookie(name)).toBe(
+      `${name}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`,
+    );
+  });
+
+  it("refuses jws-invalid or non-consent cookie names and values", () => {
+    expect(() => serializeConsentCookie("__Host-consent-short", "x")).toThrow();
+    expect(() => serializeConsentCookie(consentOidcCookieName("s".repeat(43)), "")).toThrow();
+    expect(() =>
+      serializeConsentCookie(consentOidcCookieName("s".repeat(43)), "evil;Path=/x"),
+    ).toThrow();
+  });
+
+  it("clears excess cookies of the same family when setting a new one, bounded by the caps", () => {
+    const oidcNames = Array.from({ length: CONSENT_OIDC_COOKIE_CAP }, (_, i) =>
+      consentOidcCookieName(`state-${i}-${"x".repeat(35)}`),
+    );
+    const newName = consentOidcCookieName(`state-new-${"y".repeat(34)}`);
+    const bindingName = consentBindingCookieName("b".repeat(43));
+    const header = [...oidcNames, bindingName].map((n) => `${n}=v`).join("; ");
+    const clears = consentCookieClearLines(header, "oidc", newName, CONSENT_OIDC_COOKIE_CAP);
+    // Four existing OIDC cookies + the new one exceeds the cap of four: the
+    // earliest is cleared, and the binding family is never touched.
+    expect(clears).toEqual([`${oidcNames[0]}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`]);
+    expect(clears.join("\n")).not.toContain(bindingName);
+
+    const bindingNames = Array.from({ length: CONSENT_BINDING_COOKIE_CAP }, (_, i) =>
+      consentBindingCookieName(`bind-${i}-${"z".repeat(35)}`),
+    );
+    const newBinding = consentBindingCookieName(`bind-new-${"w".repeat(34)}`);
+    const bindingHeader = bindingNames.map((n) => `${n}=v`).join("; ");
+    const bindingClears = consentCookieClearLines(
+      bindingHeader,
+      "binding",
+      newBinding,
+      CONSENT_BINDING_COOKIE_CAP,
+    );
+    expect(bindingClears).toHaveLength(1);
+    expect(bindingClears[0]).toContain(`${bindingNames[0]}=;`);
+    // OIDC cookies are a different family and are never cleared as binding excess.
+    expect(
+      consentCookieClearLines(
+        oidcNames.map((n) => `${n}=v`).join("; "),
+        "binding",
+        newBinding,
+        CONSENT_BINDING_COOKIE_CAP,
+      ),
+    ).toEqual([]);
+  });
+
+  it("clears nothing when the family is under its cap", () => {
+    const one = consentOidcCookieName("a".repeat(43));
+    const two = consentOidcCookieName("b".repeat(43));
+    expect(consentCookieClearLines(`${one}=v`, "oidc", two, CONSENT_OIDC_COOKIE_CAP)).toEqual([]);
+  });
+
+  it("ignores malformed names in a consent family instead of throwing on hostile input", () => {
+    const valid = consentOidcCookieName("a".repeat(43));
+    const header = [
+      "__Host-consent-oidc-short=v",
+      "__Host-consent-short=v",
+      "__Host-consent-bad-alias=v",
+      `${valid}=v`,
+    ].join("; ");
+    expect(
+      consentCookieClearLines(header, "oidc", consentOidcCookieName("b".repeat(43)), 4),
+    ).toEqual([]);
+    expect(
+      consentCookieClearLines(header, "binding", consentBindingCookieName("c".repeat(43)), 8),
+    ).toEqual([]);
   });
 });

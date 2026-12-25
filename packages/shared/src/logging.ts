@@ -47,9 +47,12 @@ const SENSITIVE_PARAMS = new Set([
   // OAuth consent-flow protocol values: `state` is the pending
   // attempt's single-use lookup key — redeemable at the callback and the
   // cancel — so it is credential-class, not a harmless correlator.
+  // `nonce` is the attempt's single-use handoff value on the consent entry
+  // URL; it is needed for binding, so it must not survive into a log either.
   // `code_verifier` is the PKCE secret; it appears in URLs only in dev-tooling
   // mistakes, which is exactly when it must not survive into a log.
   "state",
+  "nonce",
   "code_verifier",
   // Third-party credential conventions, for anything app-supplied.
   "api_key",

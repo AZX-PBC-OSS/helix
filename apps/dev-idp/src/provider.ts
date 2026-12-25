@@ -1,5 +1,9 @@
 import { generateKeyPairSync, randomUUID } from "node:crypto";
-import Provider, { type Configuration, type KoaContextWithOIDC } from "oidc-provider";
+import Provider, {
+  interactionPolicy,
+  type Configuration,
+  type KoaContextWithOIDC,
+} from "oidc-provider";
 import {
   ALL_SCOPES,
   CLI_CLIENT_ID,
@@ -179,6 +183,15 @@ export function buildProvider(issuer: string, opts: DevIdpOptions = {}): Provide
     },
 
     interactions: {
+      // The login picker plus a requestable `select_account` prompt so the
+      // consent wrong-account retry link exercises the real dev IdP. The
+      // select_account prompt runs before login so a single interaction can
+      // both pick a new account and resolve the selection.
+      policy: (() => {
+        const policy = interactionPolicy.base();
+        policy.add(new interactionPolicy.Prompt({ name: "select_account", requestable: true }), 0);
+        return policy;
+      })(),
       url: (_ctx, interaction) => `/interaction/${interaction.uid}`,
     },
 

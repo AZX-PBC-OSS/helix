@@ -67,9 +67,14 @@ Rules:
 
 Several platform URLs carry a live credential in the query string: the
 Appendix A handoff `token`, the OIDC `code`, the consent flow's `state` (the
-pending attempt's single-use lookup key) and PKCE `code_verifier`, and —
-uncoverable by any name list — the fetch-proxy target's own query, which may
-hold an app's API key or an Azure SAS `sig`.
+pending attempt's single-use lookup key), its handoff `nonce` (the
+consent entry's single-use value, redacted by name under `SENSITIVE_PARAMS`),
+and PKCE `code_verifier`, plus (uncoverable by any name list) the
+fetch-proxy target's own query, which may hold an app's API key or an Azure
+SAS `sig`. The consent callback's browser binding proof travels in the
+`x-helix-consent-proof` request header rather than a URL, and it is never
+logged under any name: the proof is a credential, and only the edge may set
+it.
 
 **Log a URL under the top-level key `url`.** `loggerOption` installs a `url`
 serializer, so that field is redacted automatically. That is the positive form
@@ -106,8 +111,8 @@ outcomes (`load_failed`, not `load_fail`). Introduced by ADR-0025, which needed
 a stable field a log-based metric could count because the platform had no
 metrics channel.
 
-Registered domains: `boot`, `db`, `registry`, `auth`, `gateway`, `data`,
-`egress`, `edge`, `portal`, `secret`, `session`, `jobs`, `otel`, `log`.
+Registered domains: `boot`, `db`, `registry`, `auth`, `consent`, `gateway`, `data`,
+`egress`, `edge`, `portal`, `secret`, `session`, `jobs`, `providers`, `exchange`, `otel`, `log`.
 
 Reserved field names, never reused for anything else: `trace_id`, `span_id`,
 `reqId`, `err`, `req`, `res`, `url`, `event`, `service`.
@@ -147,7 +152,8 @@ failure mode.
 | `secret.destroy_failed` / `secret.audit_write_failed` | `apps/portal/src/routes/secrets.ts` |
 | `consent.start_consult_failed` / `consent.start_cross_site_refused` / `consent.cancel_ack_failed` | `apps/edge/src/routing/consentStart.ts`, `consentCancel.ts` — the consent-start route's consult seam failing, a navigation-guard refusal (fail closed), and the helper's cancel-acknowledgement failing (the attempt still expires at the five-minute TTL) |
 | `consent.dev_start_consult_failed` | `apps/edge/src/devGateway/consentStart.ts` — the dev-tier handoff's consult failure, mirror of the prod start route's |
-| `consent.nonce_entry_failed` | `apps/portal/src/connections/pages.ts` — the dev journey's nonce redemption failing |
+| `consent.bind_call_failed` | `apps/edge/src/routing/consentBind.ts`: the auth host's call to bind the signed-in user and browser to the attempt failing |
+| `consent.oidc_exchange_failed` | `apps/edge/src/routing/consentBind.ts`: the auth-host consent return's IdP code exchange failing or returning a non-ok outcome (fixed fields only: the event name, never state, code, nonce, token, proof, or identity) |
 | `providers.load_failed` / `providers.load_recovered` / `providers.listen_down` / `providers.row_dropped` | `apps/egress/src/providerListener.ts` — the provider cache's listener lifecycle (ADR-0011); a dropped row is one that failed the shared row parse, so the cache stays fail-closed |
 | `exchange.failed` / `exchange.rejected` | `apps/egress/src/exchange.ts` — the code-exchange operation's opaque outcomes; fixed strings only, no vendor response content |
 | `egress.renewal.failed` / `egress.renewal.row_unparseable` / `egress.renewal.permissions_lost` / `egress.renewal.uncertain_rotation` / `egress.renewal.seal_failed_after_rotation` | `apps/egress/src/renewal.ts` — the renewal taxonomy's log half (ADR-0007); the last is the rotated-out orphan whose seal failed, which the retirement sweep's ledger re-covers |

@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DevEnvelopeSecretStore } from "@azx-pbc/secret-store";
 import {
@@ -11,6 +11,7 @@ import {
 import type { PrismaClient } from "../db/client.js";
 import { buildTestApp, createTestPrisma, uniqueSlug, type TestApp } from "../test/harness.js";
 import {
+  bindConsentAttempt,
   cancelConsentAttempt,
   claimConsentAttempt,
   connectionStatus,
@@ -60,6 +61,16 @@ const prisma: PrismaClient = createTestPrisma();
 
 const prodIdentity = { kind: "user" as const, userOid };
 const otherIdentity = { kind: "user" as const, userOid: otherOid };
+const prodCancelIdentity = prodIdentity;
+const otherCancelIdentity = otherIdentity;
+const devCancelIdentity = { kind: "dev" as const, developerOid: devOid };
+
+const TEST_PROOF = "browser-binding-proof-secret";
+const otherProof = "another-browser-binding-proof";
+
+function hashOf(value: string): string {
+  return createHash("sha256").update(value).digest("base64url");
+}
 
 let seeder: TestApp;
 
@@ -106,12 +117,12 @@ const createdSlugs: string[] = [];
 async function seededReady(
   tag: string,
   env: "prod" | "dev" = "prod",
-): Promise<{ slug: string; ref: string; providerId: string }> {
+): Promise<{ slug: string; ref: string; providerId: string; appId: string }> {
   const ref = `c-${OID_TAG}-${tag}`;
   const slug = uniqueSlug("consent");
   createdRefs.push(ref);
   createdSlugs.push(slug);
-  await prisma.app.create({
+  const appRow = await prisma.app.create({
     data: {
       slug,
       displayName: `Consent fixture ${tag}`,
@@ -160,16 +171,26 @@ async function seededReady(
     headers: { authorization: "Bearer admin" },
   });
   expect(approve.statusCode).toBe(200);
-  return { slug, ref, providerId: provider.id };
+  return { slug, ref, providerId: provider.id, appId: appRow.id };
 }
+
+type TestConsultIdentity =
+  | { kind: "user"; userOid: string; nonce?: string }
+  | { kind: "dev"; developerOid: string; nonce: string };
 
 function consultRequest(
   fixture: { slug: string; ref: string },
-  env: "prod" | "dev",
-  identity: ConsultRequest["identity"],
+  _env: "prod" | "dev",
+  identity: TestConsultIdentity,
 ): ConsultRequest {
+  const withNonce =
+    identity.kind === "dev"
+      ? identity
+      : identity.nonce === undefined
+        ? { ...identity, nonce: randomBytes(16).toString("base64url") }
+        : identity;
   return ConsultRequestSchema.parse({
-    identity,
+    identity: withNonce,
     appSlug: fixture.slug,
     providerRef: fixture.ref,
     openerOrigin: OPENER_ORIGIN,
@@ -180,7 +201,7 @@ function consultRequest(
 async function consultState(
   fixture: { slug: string; ref: string },
   env: "prod" | "dev",
-  identity: ConsultRequest["identity"],
+  identity: TestConsultIdentity,
 ): Promise<string> {
   const res = await consultConsent(prisma, store, consultRequest(fixture, env, identity));
   if (res.outcome !== "started") throw new Error(`expected started, got ${res.outcome}`);
@@ -199,6 +220,20 @@ function statusRequest(
     identity,
     appSlug: fixture.slug,
     providerRef: fixture.ref,
+  });
+}
+
+/** Bind the pending attempt for `state` with the given proof secret. */
+async function bindState(
+  state: string,
+  proof = TEST_PROOF,
+  userOidOverride?: string,
+): Promise<Awaited<ReturnType<typeof bindConsentAttempt>>> {
+  const row = await prisma.connectionConsentAttempt.findUniqueOrThrow({ where: { state } });
+  return bindConsentAttempt(prisma, store, {
+    nonce: row.nonce as string,
+    userOid: userOidOverride ?? row.userOid,
+    bindingHash: hashOf(proof),
   });
 }
 
@@ -301,7 +336,7 @@ describe("consult — the three outcomes", () => {
     );
     expect(attempt.env).toBe("prod");
     expect(attempt.openerOrigin).toBe("https://app.example.test");
-    expect(attempt.nonce).toBeNull();
+    expect(attempt.nonce).toMatch(/^[A-Za-z0-9_-]{16,}$/);
     expect(attempt.cancelledAt).toBeNull();
     const ttlMs = attempt.expiresAt.getTime() - before;
     // TIMESTAMP(3) rounds, and the clock moves between `before` and the write —
@@ -445,11 +480,11 @@ describe("consult — the dev tier", () => {
 describe("connectionStatus — the read-only consult gates (ADR-0031 as amended)", () => {
   it("not_connected before any connection, then connected once a live row exists", async () => {
     const fixture = await seededReady("status-live");
-    const before = await connectionStatus(prisma, statusRequest(fixture, prodIdentity));
+    const before = await connectionStatus(prisma, statusRequest(fixture, prodCancelIdentity));
     expect(before).toEqual({ status: "not_connected" });
 
     await seedLiveConnection(userOid, fixture.providerId, "prod");
-    const after = await connectionStatus(prisma, statusRequest(fixture, prodIdentity));
+    const after = await connectionStatus(prisma, statusRequest(fixture, prodCancelIdentity));
     expect(after).toEqual({ status: "connected" });
   });
 
@@ -469,9 +504,9 @@ describe("connectionStatus — the read-only consult gates (ADR-0031 as amended)
           expiresAt: new Date(Date.now() + 3_600_000),
         },
       });
-      await expect(connectionStatus(prisma, statusRequest(fixture, prodIdentity))).resolves.toEqual(
-        { status: "not_connected" },
-      );
+      await expect(
+        connectionStatus(prisma, statusRequest(fixture, prodCancelIdentity)),
+      ).resolves.toEqual({ status: "not_connected" });
       // The collapse consumed nothing — the row is untouched for a later
       // reconnect-through-consent.
       await prisma.userConnection.deleteMany({
@@ -487,7 +522,7 @@ describe("connectionStatus — the read-only consult gates (ADR-0031 as amended)
     await expect(
       connectionStatus(
         prisma,
-        statusRequest({ slug: "no-such-app", ref: fixture.ref }, prodIdentity),
+        statusRequest({ slug: "no-such-app", ref: fixture.ref }, prodCancelIdentity),
       ),
     ).resolves.toEqual({ status: "not_available" });
 
@@ -496,24 +531,24 @@ describe("connectionStatus — the read-only consult gates (ADR-0031 as amended)
     await expect(
       connectionStatus(
         prisma,
-        statusRequest({ slug: fixture.slug, ref: unbound.ref }, prodIdentity),
+        statusRequest({ slug: fixture.slug, ref: unbound.ref }, prodCancelIdentity),
       ),
     ).resolves.toEqual({ status: "not_available" });
 
     // Provider row missing in the caller's tier (the row is dev-only).
     const devOnly = await seededReady("status-tier", "dev");
-    await expect(connectionStatus(prisma, statusRequest(devOnly, prodIdentity))).resolves.toEqual({
-      status: "not_available",
-    });
+    await expect(
+      connectionStatus(prisma, statusRequest(devOnly, prodCancelIdentity)),
+    ).resolves.toEqual({ status: "not_available" });
 
     // Stale stamps — the sensitive edit's revision bump.
     await prisma.connectionProvider.update({
       where: { id: fixture.providerId },
       data: { revision: 99 },
     });
-    await expect(connectionStatus(prisma, statusRequest(fixture, prodIdentity))).resolves.toEqual({
-      status: "not_available",
-    });
+    await expect(
+      connectionStatus(prisma, statusRequest(fixture, prodCancelIdentity)),
+    ).resolves.toEqual({ status: "not_available" });
   });
 
   it("keys the dev tier to the developer identity, never a prod row", async () => {
@@ -529,9 +564,9 @@ describe("connectionStatus — the read-only consult gates (ADR-0031 as amended)
     ).resolves.toEqual({ status: "connected" });
 
     // A prod user cannot see the dev connection through the same ref.
-    await expect(connectionStatus(prisma, statusRequest(fixture, prodIdentity))).resolves.toEqual({
-      status: "not_available",
-    });
+    await expect(
+      connectionStatus(prisma, statusRequest(fixture, prodCancelIdentity)),
+    ).resolves.toEqual({ status: "not_available" });
   });
 
   it("writes nothing: no attempt row survives any status answer", async () => {
@@ -551,9 +586,9 @@ describe("cancel — own attempts only", () => {
   it("the owning user's cancel marks the attempt cancelled", async () => {
     const fixture = await seededReady("cancel");
     const state = await consultState(fixture, "prod", prodIdentity);
-    await expect(cancelConsentAttempt(prisma, { identity: prodIdentity, state })).resolves.toEqual({
-      outcome: "cancelled",
-    });
+    await expect(
+      cancelConsentAttempt(prisma, { identity: prodCancelIdentity, state }),
+    ).resolves.toEqual({ outcome: "cancelled" });
     const attempt = await prisma.connectionConsentAttempt.findUniqueOrThrow({ where: { state } });
     expect(attempt.cancelledAt).not.toBeNull();
   });
@@ -561,14 +596,14 @@ describe("cancel — own attempts only", () => {
   it("a cancel by anyone else is refused and the attempt stays the owner's to cancel", async () => {
     const fixture = await seededReady("not-owner");
     const state = await consultState(fixture, "prod", prodIdentity);
-    await expect(cancelConsentAttempt(prisma, { identity: otherIdentity, state })).resolves.toEqual(
-      { outcome: "not_cancellable" },
-    );
+    await expect(
+      cancelConsentAttempt(prisma, { identity: otherCancelIdentity, state }),
+    ).resolves.toEqual({ outcome: "not_cancellable" });
     const attempt = await prisma.connectionConsentAttempt.findUniqueOrThrow({ where: { state } });
     expect(attempt.cancelledAt).toBeNull();
-    await expect(cancelConsentAttempt(prisma, { identity: prodIdentity, state })).resolves.toEqual({
-      outcome: "cancelled",
-    });
+    await expect(
+      cancelConsentAttempt(prisma, { identity: prodCancelIdentity, state }),
+    ).resolves.toEqual({ outcome: "cancelled" });
   });
 
   it("a dev-tier identity cannot cancel a prod attempt (env separation)", async () => {
@@ -576,7 +611,7 @@ describe("cancel — own attempts only", () => {
     const state = await consultState(fixture, "prod", prodIdentity);
     await expect(
       cancelConsentAttempt(prisma, {
-        identity: { kind: "dev", developerOid: devOid, nonce: `n-${OID_TAG}-env-single` },
+        identity: devCancelIdentity,
         state,
       }),
     ).resolves.toEqual({ outcome: "not_cancellable" });
@@ -588,7 +623,7 @@ describe("cancel — own attempts only", () => {
     await seededReady("unknown");
     await expect(
       cancelConsentAttempt(prisma, {
-        identity: prodIdentity,
+        identity: prodCancelIdentity,
         state: `no-such-state-${OID_TAG}-000000000000000000000000000`,
       }),
     ).resolves.toEqual({ outcome: "not_cancellable" });
@@ -599,16 +634,17 @@ describe("cancel — own attempts only", () => {
       where: { state },
       data: { expiresAt: new Date(Date.now() - 1_000) },
     });
-    await expect(cancelConsentAttempt(prisma, { identity: prodIdentity, state })).resolves.toEqual({
-      outcome: "not_cancellable",
-    });
+    await expect(
+      cancelConsentAttempt(prisma, { identity: prodCancelIdentity, state }),
+    ).resolves.toEqual({ outcome: "not_cancellable" });
   });
 
   it("a late completion of a cancelled attempt cannot claim it", async () => {
     const fixture = await seededReady("late");
     const state = await consultState(fixture, "prod", prodIdentity);
-    await cancelConsentAttempt(prisma, { identity: prodIdentity, state });
-    await expect(claimConsentAttempt(prisma, state)).resolves.toEqual({
+    expect(await bindState(state)).toMatchObject({ outcome: "bound" });
+    await cancelConsentAttempt(prisma, { identity: prodCancelIdentity, state });
+    await expect(claimConsentAttempt(prisma, state, TEST_PROOF)).resolves.toEqual({
       claimed: false,
       reason: "cancelled",
     });
@@ -617,13 +653,121 @@ describe("cancel — own attempts only", () => {
   });
 });
 
+describe("the bind operation", () => {
+  it("binds a matching attempt to the user and records the browser binding hash", async () => {
+    const fixture = await seededReady("bind");
+    const state = await consultState(fixture, "prod", prodIdentity);
+    const row = await prisma.connectionConsentAttempt.findUniqueOrThrow({ where: { state } });
+    const res = await bindConsentAttempt(prisma, store, {
+      nonce: row.nonce as string,
+      userOid,
+      bindingHash: hashOf(TEST_PROOF),
+    });
+    expect(res.outcome).toBe("bound");
+    if (res.outcome !== "bound") throw new Error("expected bound");
+    const url = new URL(res.authorizeUrl);
+    expect(url.origin).toBe("https://vendor.example");
+    expect(url.searchParams.get("state")).toBe(state);
+    expect(url.searchParams.get("code_challenge")).toBe(pkceChallenge(row.codeVerifier));
+    const after = await prisma.connectionConsentAttempt.findUniqueOrThrow({ where: { state } });
+    expect(after.browserBindingHash).toBe(hashOf(TEST_PROOF));
+    expect(after.nonceRedeemedAt).not.toBeNull();
+  });
+
+  it("refuses a different user, leaves the nonce unconsumed, and audits the rejection", async () => {
+    const fixture = await seededReady("bind-wrong-user");
+    const state = await consultState(fixture, "prod", prodIdentity);
+    const row = await prisma.connectionConsentAttempt.findUniqueOrThrow({ where: { state } });
+    const res = await bindConsentAttempt(prisma, store, {
+      nonce: row.nonce as string,
+      userOid: otherOid,
+      bindingHash: hashOf(TEST_PROOF),
+    });
+    expect(res).toEqual({ outcome: "refused" });
+    const after = await prisma.connectionConsentAttempt.findUniqueOrThrow({ where: { state } });
+    expect(after.nonceRedeemedAt).toBeNull();
+    expect(after.browserBindingHash).toBeNull();
+    const audit = await prisma.auditEvent.findFirstOrThrow({
+      where: { action: "connection.consent_rejected", appId: fixture.appId },
+    });
+    expect(audit.actor).toBe(otherOid);
+    expect(audit.metadata).toMatchObject({
+      providerRef: fixture.ref,
+      reason: "user_mismatch",
+    });
+  });
+
+  it("refuses a replayed nonce (single-use bind)", async () => {
+    const fixture = await seededReady("bind-replay");
+    const state = await consultState(fixture, "prod", prodIdentity);
+    expect(await bindState(state)).toMatchObject({ outcome: "bound" });
+    expect(await bindState(state)).toEqual({ outcome: "refused" });
+  });
+
+  it("refuses an expired or cancelled attempt without consuming it", async () => {
+    const fixture = await seededReady("bind-dead");
+    const expiredState = await consultState(fixture, "prod", {
+      kind: "user",
+      userOid,
+      nonce: "expired-nonce-123456",
+    });
+    await prisma.connectionConsentAttempt.update({
+      where: { state: expiredState },
+      data: { expiresAt: new Date(Date.now() - 1_000) },
+    });
+    expect(await bindState(expiredState)).toEqual({ outcome: "refused" });
+
+    const cancelledState = await consultState(fixture, "prod", {
+      kind: "user",
+      userOid,
+      nonce: "cancelled-nonce-12345",
+    });
+    await prisma.connectionConsentAttempt.update({
+      where: { state: cancelledState },
+      data: { cancelledAt: new Date() },
+    });
+    expect(await bindState(cancelledState)).toEqual({ outcome: "refused" });
+  });
+
+  it("refuses when the provider revision or env moved since the attempt", async () => {
+    const fixture = await seededReady("bind-provider");
+    const state = await consultState(fixture, "prod", prodIdentity);
+    await prisma.connectionProvider.update({
+      where: { id: fixture.providerId },
+      data: { revision: 99 },
+    });
+    expect(await bindState(state)).toEqual({ outcome: "refused" });
+  });
+
+  it("arbitrates concurrent binds to exactly one winner", async () => {
+    const fixture = await seededReady("bind-race");
+    const state = await consultState(fixture, "prod", prodIdentity);
+    const row = await prisma.connectionConsentAttempt.findUniqueOrThrow({ where: { state } });
+    const results = await Promise.all([
+      bindConsentAttempt(prisma, store, {
+        nonce: row.nonce as string,
+        userOid,
+        bindingHash: hashOf(TEST_PROOF),
+      }),
+      bindConsentAttempt(prisma, store, {
+        nonce: row.nonce as string,
+        userOid,
+        bindingHash: hashOf(otherProof),
+      }),
+    ]);
+    expect(results.filter((r) => r.outcome === "bound")).toHaveLength(1);
+    expect(results.filter((r) => r.outcome === "refused")).toHaveLength(1);
+  });
+});
+
 describe("the callback's claim-shaped probe", () => {
-  it("claims a live attempt exactly once, returning the full attempt", async () => {
+  it("claims a bound live attempt exactly once with the matching proof", async () => {
     const fixture = await seededReady("claim");
     const state = await consultState(fixture, "prod", prodIdentity);
+    expect(await bindState(state)).toMatchObject({ outcome: "bound" });
     const stored = await prisma.connectionConsentAttempt.findUniqueOrThrow({ where: { state } });
 
-    const claim = await claimConsentAttempt(prisma, state);
+    const claim = await claimConsentAttempt(prisma, state, TEST_PROOF);
     if (!claim.claimed) throw new Error(`expected claimed, got ${claim.reason}`);
     expect(claim.attempt.state).toBe(state);
     expect(claim.attempt.userOid).toBe(userOid);
@@ -636,20 +780,119 @@ describe("the callback's claim-shaped probe", () => {
 
     // Single-use: the row is gone, and a second claim is not_found.
     expect(await prisma.connectionConsentAttempt.findUnique({ where: { state } })).toBeNull();
-    await expect(claimConsentAttempt(prisma, state)).resolves.toEqual({
+    await expect(claimConsentAttempt(prisma, state, TEST_PROOF)).resolves.toEqual({
       claimed: false,
       reason: "not_found",
     });
   });
 
+  it("burns an attempt whose proof is absent or mismatched, auditing unbound_browser", async () => {
+    const fixture = await seededReady("claim-unbound");
+    const missingState = await consultState(fixture, "prod", {
+      kind: "user",
+      userOid,
+      nonce: "missing-proof-nonce-1",
+    });
+    expect(await bindState(missingState)).toMatchObject({ outcome: "bound" });
+    await expect(claimConsentAttempt(prisma, missingState, null)).resolves.toEqual({
+      claimed: false,
+      reason: "unbound",
+    });
+    expect(
+      await prisma.connectionConsentAttempt.findUnique({ where: { state: missingState } }),
+    ).toBeNull();
+
+    const wrongState = await consultState(fixture, "prod", {
+      kind: "user",
+      userOid,
+      nonce: "wrong-proof-nonce-12",
+    });
+    expect(await bindState(wrongState)).toMatchObject({ outcome: "bound" });
+    await expect(claimConsentAttempt(prisma, wrongState, otherProof)).resolves.toEqual({
+      claimed: false,
+      reason: "unbound",
+    });
+    expect(
+      await prisma.connectionConsentAttempt.findUnique({ where: { state: wrongState } }),
+    ).toBeNull();
+
+    const audits = await prisma.auditEvent.findMany({
+      where: { action: "connection.consent_rejected", appId: fixture.appId },
+    });
+    expect(audits).toHaveLength(2);
+    for (const audit of audits) {
+      expect(audit.metadata).toMatchObject({ reason: "unbound_browser", providerRef: fixture.ref });
+    }
+  });
+
+  it("deletes a cancelled or expired attempt without proof without auditing unbound_browser", async () => {
+    const fixture = await seededReady("claim-dead-null-proof");
+    const cancelledState = await consultState(fixture, "prod", {
+      kind: "user",
+      userOid,
+      nonce: "cancelled-null-proof1",
+    });
+    expect(await bindState(cancelledState)).toMatchObject({ outcome: "bound" });
+    await prisma.connectionConsentAttempt.update({
+      where: { state: cancelledState },
+      data: { cancelledAt: new Date() },
+    });
+
+    await expect(claimConsentAttempt(prisma, cancelledState, null)).resolves.toEqual({
+      claimed: false,
+      reason: "unbound",
+    });
+    expect(
+      await prisma.connectionConsentAttempt.findUnique({ where: { state: cancelledState } }),
+    ).toBeNull();
+
+    const expiredState = await consultState(fixture, "prod", {
+      kind: "user",
+      userOid,
+      nonce: "expired-null-proof-12",
+    });
+    expect(await bindState(expiredState)).toMatchObject({ outcome: "bound" });
+    await prisma.connectionConsentAttempt.update({
+      where: { state: expiredState },
+      data: { expiresAt: new Date(Date.now() - 1_000) },
+    });
+
+    await expect(claimConsentAttempt(prisma, expiredState, null)).resolves.toEqual({
+      claimed: false,
+      reason: "unbound",
+    });
+    expect(
+      await prisma.connectionConsentAttempt.findUnique({ where: { state: expiredState } }),
+    ).toBeNull();
+
+    const audits = await prisma.auditEvent.findMany({
+      where: { action: "connection.consent_rejected", appId: fixture.appId },
+    });
+    expect(audits).toHaveLength(0);
+  });
+
+  it("refuses and burns a pre-migration null-hash row for any proof", async () => {
+    const fixture = await seededReady("claim-null-hash");
+    const state = await consultState(fixture, "prod", prodIdentity);
+    const row = await prisma.connectionConsentAttempt.findUniqueOrThrow({ where: { state } });
+    // A row created before the browser-binding column existed.
+    expect(row.browserBindingHash).toBeNull();
+    await expect(claimConsentAttempt(prisma, state, TEST_PROOF)).resolves.toEqual({
+      claimed: false,
+      reason: "unbound",
+    });
+    expect(await prisma.connectionConsentAttempt.findUnique({ where: { state } })).toBeNull();
+  });
+
   it("refuses an expired attempt at/after the TTL and leaves it for the sweep", async () => {
     const fixture = await seededReady("expired-claim");
     const state = await consultState(fixture, "prod", prodIdentity);
+    expect(await bindState(state)).toMatchObject({ outcome: "bound" });
     await prisma.connectionConsentAttempt.update({
       where: { state },
       data: { expiresAt: new Date(Date.now() - 1) },
     });
-    await expect(claimConsentAttempt(prisma, state)).resolves.toEqual({
+    await expect(claimConsentAttempt(prisma, state, TEST_PROOF)).resolves.toEqual({
       claimed: false,
       reason: "expired",
     });
@@ -659,22 +902,36 @@ describe("the callback's claim-shaped probe", () => {
   it("arbitrates concurrent claims to exactly one winner", async () => {
     const fixture = await seededReady("claim-race");
     const state = await consultState(fixture, "prod", prodIdentity);
+    expect(await bindState(state)).toMatchObject({ outcome: "bound" });
     const [a, b] = await Promise.all([
-      claimConsentAttempt(prisma, state),
-      claimConsentAttempt(prisma, state),
+      claimConsentAttempt(prisma, state, TEST_PROOF),
+      claimConsentAttempt(prisma, state, TEST_PROOF),
     ]);
     const winners = [a, b].filter((c) => c.claimed);
     expect(winners).toHaveLength(1);
     expect(winners[0]).toMatchObject({ claimed: true, attempt: { state } });
+  });
+
+  it("burns on a bad proof racing a good one: at most one claim can win", async () => {
+    const fixture = await seededReady("claim-bad-race");
+    const state = await consultState(fixture, "prod", prodIdentity);
+    expect(await bindState(state)).toMatchObject({ outcome: "bound" });
+    const [good, bad] = await Promise.all([
+      claimConsentAttempt(prisma, state, TEST_PROOF),
+      claimConsentAttempt(prisma, state, otherProof),
+    ]);
+    expect([good, bad].filter((c) => c.claimed).length).toBeLessThanOrEqual(1);
+    expect(await prisma.connectionConsentAttempt.findUnique({ where: { state } })).toBeNull();
   });
 });
 
 describe("the expiry sweep", () => {
   it("removes expired rows without touching live ones", async () => {
     const fixture = await seededReady("sweep");
-    const liveState = await consultState(fixture, "prod", prodIdentity);
-    const expiredState = await consultState(fixture, "prod", prodIdentity);
-    const cancelledState = await consultState(fixture, "prod", prodIdentity);
+    const fresh = (nonce: string) => ({ kind: "user" as const, userOid, nonce });
+    const liveState = await consultState(fixture, "prod", fresh("sweep-live-nonce-1234"));
+    const expiredState = await consultState(fixture, "prod", fresh("sweep-expired-nonce-1"));
+    const cancelledState = await consultState(fixture, "prod", fresh("sweep-cancel-nonce-12"));
     await prisma.connectionConsentAttempt.update({
       where: { state: expiredState },
       data: { expiresAt: new Date(Date.now() - 60_000) },

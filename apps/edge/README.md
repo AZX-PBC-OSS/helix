@@ -42,12 +42,16 @@ a worker that clears its cache and unregisters itself.
 
 Reserved platform routes never fall through to Blob. Platform hosts expose
 `GET /health` and an "about this site" page at `GET /` (also on the auth host;
-see `docs/features/platform-settings.md`); the auth host also handles `/start` and `/callback` — and
-proxies `/connections/*` to the portal: the consent
+see `docs/features/platform-settings.md`); the auth host also handles `/start` and `/callback`, serves
+the consent entry `GET /connections/consent/start` directly (the route where a connect popup
+starts proving its identity before the vendor redirect, ADR-0031 as amended), and
+proxies the remaining `/connections/*` paths to the portal: the vendor
 callback and the portal-rendered completion pages are control-plane surfaces
 reached at the auth host through one narrow reverse proxy. The proxy carries a
 per-call internal JWT (`aud: portal`), strips any inbound version of that
-header, forwards only a three-name header safelist, and 503s fail-closed when
+header, forwards only a three-name header safelist plus, on the
+`GET /connections/callback` path only, the `x-helix-consent-proof` value it
+lifts from the per-attempt binding cookie, and 503s fail-closed when
 `EDGE_PORTAL_URL` is unset. On app hosts `/connections/` stays an ordinary
 asset path.
 
@@ -103,7 +107,7 @@ Structured JSON to stdout (pino via Fastify), off under `NODE_ENV=test`. Several
 
 Two rules:
 
-- **By parameter name**, on every route — not just the auth ones, since a probe or misroute carrying the same query gets logged too. The list covers the platform's own (`token`, `code`, `id_token`, `access_token`, `refresh_token`, `session`, `sid`) plus the third-party conventions an app might put on a proxied URL (`api_key`, `key`, `sig`, `signature`, `secret`, `client_secret`, `password`, …) and `error_description` (IdP-chosen free text). Names match case-insensitively and after percent-decoding; the scan treats `&`, `;` and `#` as separators, so there is no unscanned window. Everything else is byte-identical.
+- **By parameter name**, on every route, not just the auth ones, since a probe or misroute carrying the same query gets logged too. The list covers the platform's own (`token`, `code`, `id_token`, `access_token`, `refresh_token`, `session`, `sid`, `state`, `nonce`, `code_verifier`) plus the third-party conventions an app might put on a proxied URL (`api_key`, `key`, `sig`, `signature`, `secret`, `client_secret`, `password`, …) and `error_description` (IdP-chosen free text). Names match case-insensitively and after percent-decoding; the scan treats `&`, `;` and `#` as separators, so there is no unscanned window. Everything else is byte-identical.
 - **`/_api/fetch/<target>` is special-cased**, because a name list can't cover an arbitrary upstream: the shim splices the target in unencoded (`PREFIX + u.href`), so _its_ query becomes ours, and a percent-encoded target hides the whole thing in the path. The rule is origin + path, target query dropped wholesale — `/_api/fetch/https://api.example.com/v1?REDACTED`. `origin` also drops `user:pass@` userinfo, and an unparseable target is dropped entirely. The `gateway_calls` ledger already records the origin, so nothing is lost.
 
 **What this does not cover.** The guarantee is scoped to the `req.url` **field**. Fastify itself interpolates the raw URL into two log _messages_ (`lib/reply.js` — `FST_ERR_REP_ALREADY_SENT` and the double-send warning), both of which need a bug in one of our own handlers to fire; and any hand-rolled log call must pass `redactUrl(req.url)` itself. Tests: `packages/shared/src/logging.test.ts` (the rules) and `src/logging.test.ts` (a real pino round-trip on the request and error paths).

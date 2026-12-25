@@ -35,8 +35,9 @@ export const startConnection = appRoute({
   description:
     "The entry to the consent popup: a same-origin browser navigation, not a `fetch`. Open " +
     "it in a popup (the `window.helix.connect` helper does). With a usable session and a " +
-    "provider the app binds, the popup is redirected to the provider's authorize URL; every " +
-    "other outcome renders a terminal page that posts its outcome to the opener.\n\n" +
+    "provider the app binds, the popup is redirected to the auth-host consent entry, which " +
+    "signs the browser in and then sends it to the provider's authorize URL; every other " +
+    "outcome renders a terminal page that posts its outcome to the opener.\n\n" +
     "The navigation must be same-origin: `Sec-Fetch-Site`, when sent, must be `same-origin`, " +
     "and `Origin` or `Referer` must name the app's own origin. A shared-password session " +
     "cannot connect accounts and is treated as signed out.",
@@ -51,9 +52,14 @@ export const startConnection = appRoute({
       `The caller is already connected, or the connection is not available to this app. ${TERMINAL_PAGE}`,
     ),
     302: {
-      description: "The consent attempt started; the popup goes to the provider's authorize URL.",
+      description:
+        "The consent attempt started; the popup goes to the auth-host consent entry " +
+        "(`https://auth.<base>/connections/consent/start?nonce=…`), which signs the browser in " +
+        "and then sends it to the provider's authorize URL.",
       headers: z.object({
-        location: z.string().meta({ description: "The provider's authorize URL (https)." }),
+        location: z
+          .string()
+          .meta({ description: "The auth-host consent entry URL carrying the attempt's nonce." }),
       }),
     },
     400: plainText("The `attempt` tag is malformed or repeated."),

@@ -17,6 +17,8 @@ import {
   type DevOAuthVendorOptions,
 } from "@azx-pbc/dev-oauth-vendor";
 import {
+  EDGE_CLIENT_ID,
+  EDGE_CLIENT_SECRET_DEFAULT,
   startDevIdp,
   type RunningDevIdp,
   type FixtureUser,
@@ -33,13 +35,14 @@ import {
   HttpEgressProvider,
   HttpPortalProvider,
   LiveRegistry,
+  OpenIdConnectClient,
   PgSessionStore,
   PgUsageStore,
   deriveInstructionKey,
   hashSessionToken,
   newSessionId,
 } from "@azx-pbc/edge/test/support";
-import { FakeBlobReader, FakeOidcClient } from "@azx-pbc/edge/test/fakes";
+import { FakeBlobReader } from "@azx-pbc/edge/test/fakes";
 import { testAuthConfig, testEdgeConfig } from "@azx-pbc/edge/test/config";
 import { appPageHtml } from "./appFixture.js";
 
@@ -82,15 +85,6 @@ const AUTH_HOST = `auth.${BASE}`;
 const USER = findFixtureUser("alice@azx.dev")!;
 
 const OWNER_URL = process.env.TEST_DATABASE_URL ?? "postgresql://helix:helix@db:5432/helix_test";
-const LANE_DB = "helix_lane_test";
-const LANE_URL = OWNER_URL.replace(/\/[^/]+$/, `/${LANE_DB}`);
-
-function roleUrl(role: string): string {
-  const u = new URL(LANE_URL);
-  u.username = role;
-  u.password = role;
-  return u.toString();
-}
 
 /** Dev-only well-known values (the devcontainer's), defaulted so the lane runs
  * with zero env setup; CI sets the same values explicitly. */
@@ -255,6 +249,7 @@ export class LaneWorld {
   #edgeHttpPort = 0;
   #portalPort = 0;
   #idp: RunningDevIdp | null = null;
+  #oidc: OpenIdConnectClient | null = null;
   #portal: TestApp | null = null;
   #edge: FastifyInstance | null = null;
   #registry: LiveRegistry | null = null;
@@ -275,6 +270,16 @@ export class LaneWorld {
   readonly portalCustody: SecretStore = createSecretStore({ devMasterKey: randomBytes(32) });
   readonly delegatedCustody: SecretStore = createSecretStore({ devMasterKey: randomBytes(32) });
 
+  readonly #laneDb = `helix_lane_test_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  readonly #laneUrl = OWNER_URL.replace(/\/[^/]+$/, `/${this.#laneDb}`);
+
+  #roleUrl(role: string): string {
+    const u = new URL(this.#laneUrl);
+    u.username = role;
+    u.password = role;
+    return u.toString();
+  }
+
   /** The portal's own client — the lane's arrange + assertion surface. */
   prisma: PrismaClient | null = null;
 
@@ -292,11 +297,24 @@ export class LaneWorld {
     return this.#idp.issuer;
   }
 
-  /** The callback URL every plane derives: the edge builds it from its config
-   * (publicOrigin(config, "auth")), the portal from APP_PUBLIC_BASE — the lane
-   * sets both to this one value. */
+  /** Test knob forwarded to the in-process dev IdP: when enabled, its
+   * interaction document carries `Cross-Origin-Opener-Policy: same-origin`, so
+   * the popup loses its opener at the IdP hop before reaching the vendor. */
+  setIdpInteractionCoop(enabled: boolean): void {
+    if (!this.#idp) throw new Error("lane world not started");
+    this.#idp.setInteractionCoop(enabled);
+  }
+
+  /** The vendor callback URL every plane derives: the edge builds it from its
+   * config (publicOrigin(config, "auth")), the portal from APP_PUBLIC_BASE;
+   * the lane sets both to this one value. */
   get callbackUrl(): string {
     return `https://${AUTH_HOST}:${this.edgeTlsPort}${CONNECTIONS_CALLBACK_PATH}`;
+  }
+
+  /** The auth-host OIDC redirect URI (the existing login `/callback` route). */
+  get oidcCallbackUrl(): string {
+    return `https://${AUTH_HOST}:${this.edgeTlsPort}/callback`;
   }
 
   appHost(slug: string): string {
@@ -345,7 +363,9 @@ export class LaneWorld {
         }
         pending.push(chunk);
         if (pending.length === 1) {
-          const u = tcpConnect(vendor.port, "127.0.0.1", () => {
+          // The vendor binds dual-stack. Dial its IPv6 loopback explicitly:
+          // an unrelated IPv4-only listener can hold the same port number.
+          const u = tcpConnect(vendor.port, "::1", () => {
             for (const b of pending) u.write(b);
             u.pipe(client);
           });
@@ -385,6 +405,21 @@ export class LaneWorld {
   }
 
   async start(): Promise<void> {
+    try {
+      await this.#start();
+    } catch (err) {
+      try {
+        await this.stop();
+      } catch (cleanupErr) {
+        throw Object.assign(new Error("lane world startup and cleanup failed", { cause: err }), {
+          cleanupError: cleanupErr,
+        });
+      }
+      throw new Error("lane world startup failed", { cause: err });
+    }
+  }
+
+  async #start(): Promise<void> {
     // The My Connections leg drives the REAL portal SPA — build it (fast, and
     // always fresh: the portal serves apps/portal-web/dist by default).
     const repoRoot = join(import.meta.dirname, "../..");
@@ -392,20 +427,20 @@ export class LaneWorld {
 
     // ── Scratch database, from the same migrations ──
     const adminUrl = OWNER_URL.replace(/\/[^/]+$/, "/helix");
-    execSync(`psql "${adminUrl}" -c "DROP DATABASE IF EXISTS ${LANE_DB} WITH (FORCE)"`, {
+    execSync(`psql "${adminUrl}" -c "DROP DATABASE IF EXISTS ${this.#laneDb} WITH (FORCE)"`, {
       stdio: "pipe",
     });
-    execSync(`psql "${adminUrl}" -c "CREATE DATABASE ${LANE_DB}"`, { stdio: "pipe" });
+    execSync(`psql "${adminUrl}" -c "CREATE DATABASE ${this.#laneDb}"`, { stdio: "pipe" });
     execSync("pnpm --filter @azx-pbc/portal exec prisma migrate deploy", {
       stdio: "pipe",
-      env: { ...process.env, DATABASE_URL: LANE_URL },
+      env: { ...process.env, DATABASE_URL: this.#laneUrl },
     });
 
     // The runtime roles are REQUIRED — an unprovisioned green run is not
     // evidence (the role-split suites' discipline).
     const missing: string[] = [];
     for (const role of ["helix_edge", "helix_egress", "helix_dev"]) {
-      const probe = new Pool({ connectionString: roleUrl(role), max: 1 });
+      const probe = new Pool({ connectionString: this.#roleUrl(role), max: 1 });
       try {
         await probe.query("SELECT 1");
       } catch {
@@ -461,10 +496,31 @@ export class LaneWorld {
     this.#portalPort = (reserved.address() as AddressInfo).port;
     await new Promise<void>((resolve) => reserved.close(() => resolve()));
 
-    // ── Dev IdP: the real OIDC issuer, registered with the SPA's redirect ──
+    // ── Dev IdP: the real OIDC issuer, registered with the edge's and SPA's
+    // redirect URIs ──
     this.#idp = await startDevIdp({
       webRedirectUris: [`${this.portalOrigin}/auth/callback`],
+      edgeRedirectUris: [this.oidcCallbackUrl],
     });
+
+    // The edge's OIDC client against that real issuer: the consent popup
+    // proves identity at the IdP before it reaches the vendor.
+    const auth = testAuthConfig({
+      issuerUrl: this.#idp.issuer,
+      clientId: EDGE_CLIENT_ID,
+      credential: { kind: "secret", clientSecret: EDGE_CLIENT_SECRET_DEFAULT },
+      allowInsecureIdp: true,
+    });
+    const oidc = new OpenIdConnectClient(auth, this.oidcCallbackUrl, {
+      info: () => {},
+      warn: (...args) => console.warn("[lane oidc]", ...args),
+    });
+    await oidc.start();
+    if (!oidc.isReady()) {
+      oidc.stop();
+      throw new Error("edge OIDC discovery against dev-idp did not complete");
+    }
+    this.#oidc = oidc;
 
     // ── Topology + auth env, before the control plane boots. The portal's
     // env-built verifier chain is the REAL one: an OIDC verifier over the dev
@@ -487,10 +543,10 @@ export class LaneWorld {
     process.env.EDGE_PUBLIC_PORT = String(this.edgeTlsPort);
 
     // ── Egress: the delegated wiring on the helix_egress role ──
-    const delegatedPool = new Pool({ connectionString: roleUrl("helix_egress"), max: 6 });
+    const delegatedPool = new Pool({ connectionString: this.#roleUrl("helix_egress"), max: 6 });
     this.#delegatedPool = delegatedPool;
     const providers = new LiveProviders({
-      databaseUrl: roleUrl("helix_egress"),
+      databaseUrl: this.#roleUrl("helix_egress"),
       reconcileIntervalMs: 5_000,
       log: { info: () => {}, warn: () => {}, error: () => {} },
     });
@@ -500,7 +556,7 @@ export class LaneWorld {
       config: {
         port: 0,
         host: "127.0.0.1",
-        databaseUrl: roleUrl("helix_egress"),
+        databaseUrl: this.#roleUrl("helix_egress"),
         statementTimeoutMs: 5_000,
         providersReconcileIntervalMs: 60_000,
         retireSweepIntervalMs: 60_000,
@@ -548,7 +604,7 @@ export class LaneWorld {
     // ── Portal: the real control plane on the scratch DB, serving the built
     // SPA (the My Connections leg drives the real page) ──
     const portal = buildTestApp({
-      prisma: createPrismaClient(LANE_URL),
+      prisma: createPrismaClient(this.#laneUrl),
       secretStore: this.portalCustody,
       // Empty auth opts = the env-built verifier chain (the real OIDC verifier
       // + the dev-token arrange verifier), resolved from the env above.
@@ -562,16 +618,16 @@ export class LaneWorld {
 
     // ── Edge: the real data plane, the browser boundary in front of it ──
     const registry = new LiveRegistry({
-      databaseUrl: roleUrl("helix_edge"),
+      databaseUrl: this.#roleUrl("helix_edge"),
       reconcileIntervalMs: 60_000,
       log: { info: () => {}, warn: () => {}, error: () => {} },
     });
     await registry.start();
     this.#registry = registry;
-    this.#sessionStore = new PgSessionStore(roleUrl("helix_edge"), { max: 4 });
+    this.#sessionStore = new PgSessionStore(this.#roleUrl("helix_edge"), { max: 4 });
     const edge = buildEdgeApp({
       config: testEdgeConfig({
-        auth: testAuthConfig({ allowInsecureIdp: true }),
+        auth,
         allowUnauthenticated: false,
         publicPort: this.edgeTlsPort,
         fetch: {
@@ -586,8 +642,8 @@ export class LaneWorld {
       registry,
       blob: this.#blob,
       sessions: this.#sessionStore,
-      oidc: new FakeOidcClient(),
-      usage: new PgUsageStore(roleUrl("helix_edge"), { max: 4 }),
+      oidc,
+      usage: new PgUsageStore(this.#roleUrl("helix_edge"), { max: 4 }),
       egress: new HttpEgressProvider(process.env.PORTAL_EGRESS_URL as string, {
         timeoutMs: 10_000,
       }),
@@ -601,33 +657,49 @@ export class LaneWorld {
   }
 
   async stop(): Promise<void> {
-    await this.#sweep?.stop();
-    await this.#providers?.stop();
-    await this.#delegatedPool?.end();
-    await this.#egress?.close();
-    await this.#sessionStore?.close();
-    await this.#edge?.close();
-    await this.#portal?.close();
-    for (const vendor of this.#vendors) await vendor.close();
+    const errors: unknown[] = [];
+    const attempt = async (action: () => void | Promise<void>): Promise<void> => {
+      try {
+        await action();
+      } catch (err) {
+        errors.push(err);
+      }
+    };
+
+    await attempt(() => this.#sweep?.stop());
+    await attempt(() => this.#providers?.stop());
+    await attempt(() => this.#delegatedPool?.end());
+    await attempt(() => this.#egress?.close());
+    await attempt(() => this.#sessionStore?.close());
+    await attempt(() => this.#edge?.close());
+    await attempt(() => this.#portal?.close());
+    for (const vendor of this.#vendors) await attempt(() => vendor.close());
     this.#vendors = [];
-    for (const closer of this.#vendorClosers) await closer();
+    for (const closer of this.#vendorClosers) await attempt(closer);
     this.#vendorClosers = [];
     // Drop keep-alive browser sockets, then the listener.
     for (const s of this.#edgeTerminatorSockets) s.destroy();
-    await new Promise<void>((resolve) => this.#edgeTerminator?.close(() => resolve()));
-    await this.#idp?.close();
+    const terminator = this.#edgeTerminator;
+    if (terminator) {
+      await attempt(() => new Promise<void>((resolve) => terminator.close(() => resolve())));
+    }
+    await attempt(() => this.#oidc?.stop());
+    await attempt(() => this.#idp?.close());
     delete process.env.PORTAL_EGRESS_URL;
     delete process.env.APP_PUBLIC_BASE;
     delete process.env.EDGE_PUBLIC_PORT;
-    rmSync(this.#certDir, { recursive: true, force: true });
+    await attempt(() => {
+      rmSync(this.#certDir, { recursive: true, force: true });
+    });
     try {
       execSync(
-        `psql "${OWNER_URL.replace(/\/[^/]+$/, "/helix")}" -c "DROP DATABASE ${LANE_DB} WITH (FORCE)"`,
+        `psql "${OWNER_URL.replace(/\/[^/]+$/, "/helix")}" -c "DROP DATABASE ${this.#laneDb} WITH (FORCE)"`,
         { stdio: "pipe" },
       );
     } catch {
       // A dropped-later scratch database is not a lane failure.
     }
+    if (errors.length > 0) throw errors[0];
   }
 
   // ── Arrange (through real surfaces) ────────────────────────────────────────
@@ -637,7 +709,7 @@ export class LaneWorld {
     sql: string,
     values: unknown[] = [],
   ): Promise<T[]> {
-    const pool = new Pool({ connectionString: LANE_URL, max: 1 });
+    const pool = new Pool({ connectionString: this.#laneUrl, max: 1 });
     try {
       return (await pool.query<T>(sql, values)).rows;
     } finally {

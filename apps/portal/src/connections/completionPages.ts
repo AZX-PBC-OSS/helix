@@ -7,11 +7,10 @@ import { sendConsentRefusalPage } from "./pages.js";
  * The callback's completion pages (the page table is the content contract):
  * the popup's terminal
  * surfaces, portal-served through the edge's `/connections/*` reverse proxy.
- * Siblings of `pages.ts`'s nonce-entry pages, with one difference the design
- * fixes: these pages carry a script, because a completion page POSTS the
- * outcome message to the opener (the exact target origin recorded on the
- * pending attempt) and the connected page then
- * closes itself.
+ * Unlike `pages.ts`'s fixed scriptless refusal page, these pages carry a
+ * script, because a completion page POSTS the outcome message to the opener
+ * (the exact target origin recorded on the pending attempt) and the connected
+ * page then closes itself.
  *
  * Content discipline: every line is a platform constant — the only
  * interpolation is the provider's display name (admin-chosen, HTML-escaped),

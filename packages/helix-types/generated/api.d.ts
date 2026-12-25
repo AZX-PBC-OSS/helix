@@ -260,7 +260,7 @@ export interface paths {
     };
     /**
      * Open the consent flow for a provider
-     * @description The entry to the consent popup: a same-origin browser navigation, not a `fetch`. Open it in a popup (the `window.helix.connect` helper does). With a usable session and a provider the app binds, the popup is redirected to the provider's authorize URL; every other outcome renders a terminal page that posts its outcome to the opener.
+     * @description The entry to the consent popup: a same-origin browser navigation, not a `fetch`. Open it in a popup (the `window.helix.connect` helper does). With a usable session and a provider the app binds, the popup is redirected to the auth-host consent entry, which signs the browser in and then sends it to the provider's authorize URL; every other outcome renders a terminal page that posts its outcome to the opener.
      *
      *     The navigation must be same-origin: `Sec-Fetch-Site`, when sent, must be `same-origin`, and `Origin` or `Referer` must name the app's own origin. A shared-password session cannot connect accounts and is treated as signed out.
      *
@@ -2765,10 +2765,10 @@ export interface operations {
           "text/html": unknown;
         };
       };
-      /** @description The consent attempt started; the popup goes to the provider's authorize URL. */
+      /** @description The consent attempt started; the popup goes to the auth-host consent entry (`https://auth.<base>/connections/consent/start?nonce=…`), which signs the browser in and then sends it to the provider's authorize URL. */
       302: {
         headers: {
-          /** @description The provider's authorize URL (https). */
+          /** @description The auth-host consent entry URL carrying the attempt's nonce. */
           location: string;
           [name: string]: unknown;
         };

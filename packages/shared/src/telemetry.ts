@@ -203,8 +203,8 @@ export const ATTR_DEPLOY_FILE_COUNT = "helix.deploy.file_count";
 export const ATTR_DEPLOY_WARNING_COUNT = "helix.deploy.warning_count";
 /**
  * Which consent-flow operation a signal is about — `consult`, `cancel`,
- * `claim`, `sweep`, `redeem`, `callback`, or `status` (`redeem`
- * is the dev journey's nonce redemption; `callback` is the completion
+ * `bind`, `claim`, `sweep`, `callback`, or `status` (`bind` is the auth-host
+ * consent entry's user/browser binding; `callback` is the completion
  * state machine the vendor redirect lands in; `status` is the
  * read-only connection-status read, ADR-0031 as amended). Bounded to those
  * seven; the identity the operation is for is never a dimension.
@@ -251,7 +251,10 @@ export const SPAN_CONSENT_SWEEP = "helix.consent.sweep";
 export const SPAN_CONSENT_CALLBACK = "helix.consent.callback";
 export const SPAN_CONSENT_START = "helix.consent.start";
 export const SPAN_CONSENT_START_DEV = "helix.consent.start.dev";
-export const SPAN_CONSENT_REDEEM = "helix.consent.redeem";
+/** The auth-host consent entry (the OIDC round-trip both journeys share). */
+export const SPAN_CONSENT_ENTRY = "helix.consent.entry";
+/** The portal bind operation: the signed-in user returning from the IdP entry. */
+export const SPAN_CONSENT_BIND = "helix.consent.bind";
 /** The app-facing connection-status read (ADR-0031 as amended) — the portal's
  * read-only decision behind the edge's `.status.edge` / `.status.dev` routes. */
 export const SPAN_CONSENT_STATUS = "helix.consent.status";
@@ -1088,15 +1091,19 @@ export type DataListDenialReason = (typeof DATA_LIST_DENIAL_REASONS)[number];
  *   expired, finished, or not the caller's attempt — indistinguishable on the
  *   wire), `error`.
  * - claim: `claimed` (single-use redeem won), or the refusal reason the
- *   callback renders — `expired`, `cancelled`, `not_found` — plus `error`.
+ *   callback renders (`unbound`, `expired`, `cancelled`, `not_found`), plus
+ *   `error`.
+ * - bind: `bound` (nonce bound to the signed-in user + browser hash and the
+ *   vendor authorize URL re-derived), `refused` (wrong user, replay, expired,
+ *   cancelled, provider moved), `error`.
  * - sweep: `ok` (cycle ran; the removed count rides the span) or `failed`.
  */
 export const CONSENT_OPERATIONS = [
   "consult",
   "cancel",
+  "bind",
   "claim",
   "sweep",
-  "redeem",
   "callback",
   "status",
 ] as const;
@@ -1110,28 +1117,21 @@ export const CONSENT_CONSULT_OUTCOMES_TELEMETRY = [
 export const CONSENT_CANCEL_OUTCOMES_TELEMETRY = ["cancelled", "not_cancellable", "error"] as const;
 export const CONSENT_CLAIM_OUTCOMES_TELEMETRY = [
   "claimed",
+  "unbound",
   "expired",
   "cancelled",
   "not_found",
   "error",
 ] as const;
+export const CONSENT_BIND_OUTCOMES_TELEMETRY = ["bound", "refused", "error"] as const;
 export const CONSENT_SWEEP_OUTCOMES_TELEMETRY = ["ok", "failed"] as const;
-export const CONSENT_REDEEM_OUTCOMES_TELEMETRY = [
-  "redeemed",
-  "not_found",
-  "replayed",
-  "expired",
-  "cancelled",
-  "provider_changed",
-  "error",
-] as const;
 
 /**
  * Why the connect callback answered as it did — the
  * `helix.outcome` values on the `helix.consent.callback` span and the
  * `helix.consent.operations` counter's `callback` operation. This is the
- * ten-word vocabulary, verbatim: the terminal
- * outcomes the callback's completion pages render.
+ * bounded vocabulary, verbatim: the terminal outcomes the callback's
+ * completion pages render.
  *
  * - `connected` — the exchange succeeded and the row saved (CAS winner).
  * - `already_connected` — in the vocabulary for the design's completeness; the
@@ -1141,6 +1141,9 @@ export const CONSENT_REDEEM_OUTCOMES_TELEMETRY = [
  * - `denied` — the vendor returned an OAuth error (the declined page), or the
  *   `state` claimed nothing (forged, reused, cross-context — unknown states
  *   render the fixed refusal page; there is no not-found word to emit).
+ * - `unbound`: the callback carried no browser proof or one whose hash did
+ *   not match the attempt (including a pre-migration null hash); the attempt
+ *   is burned before any exchange and the fixed refusal page renders.
  * - `expired` / `cancelled` / `disconnected` — the attempt refused or the
  *   connection row's state says this attempt can no longer establish anything.
  * - `failed_permissions` / `failed_provider` / `failed_service` — the egress
@@ -1151,6 +1154,7 @@ export const CONSENT_CALLBACK_OUTCOMES = [
   "connected",
   "already_connected",
   "denied",
+  "unbound",
   "expired",
   "conflict",
   "cancelled",
@@ -1197,6 +1201,37 @@ export const CONSENT_START_DEV_OUTCOMES = [
   "error",
 ] as const;
 export type ConsentStartDevOutcome = (typeof CONSENT_START_DEV_OUTCOMES)[number];
+
+/**
+ * Why the auth-host consent entry answered as it did: the `helix.outcome`
+ * values on the `helix.consent.entry` span: `redirected` (valid nonce, IdP
+ * redirect minted), `invalid` (malformed or repeated nonce/prompt),
+ * `unconfigured` (no auth stack or portal seam on this edge), `error`.
+ */
+export const CONSENT_ENTRY_OUTCOMES = ["redirected", "invalid", "unconfigured", "error"] as const;
+export type ConsentEntryOutcome = (typeof CONSENT_ENTRY_OUTCOMES)[number];
+
+/**
+ * Why the auth-host consent-return `/callback` branch answered as it did:
+ * the `helix.outcome` values on the `helix.auth.oidc.callback` span:
+ * `redirected` (bound and 303'd to the vendor authorize URL),
+ * `invalid_flow` (missing, invalid, expired, or state-mismatched consent
+ * OIDC flow cookie), `idp_error` (the IdP returned an `error` query
+ * parameter), `exchange_failed` (the code exchange threw or returned a
+ * non-`ok` outcome), `bind_refused` (the portal bind returned `refused`),
+ * `unconfigured` (no auth stack or portal seam on this edge), `error` (the
+ * portal bind call failed or the bound redirect URL was unusable).
+ */
+export const CONSENT_RETURN_OUTCOMES = [
+  "redirected",
+  "invalid_flow",
+  "idp_error",
+  "exchange_failed",
+  "bind_refused",
+  "unconfigured",
+  "error",
+] as const;
+export type ConsentReturnOutcome = (typeof CONSENT_RETURN_OUTCOMES)[number];
 
 /**
  * Why the app-facing connection-status read answered as it did (ADR-0031 as

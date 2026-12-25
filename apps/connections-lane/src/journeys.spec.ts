@@ -1,19 +1,23 @@
-import { test, expect, openAppAndConnect, waitForResult } from "./lane.js";
-import type { ConnectResult } from "@azx-pbc/shared";
+import {
+  test,
+  expect,
+  openAppAndConnect,
+  resultOf,
+  signInAtIdp,
+  waitForResult,
+  waitForResultNumber,
+} from "./lane.js";
 
 /**
  * The assembled consent journeys, browser-proven: a real Chromium opens a
  * hosted app the REAL edge serves, selects
- * Connect, and the popup travels start route → consult → fixture vendor →
- * callback through the reverse proxy → egress exchange + seal → connection row
+ * Connect, and the popup travels start route → consult → auth-host consent
+ * entry → dev-IdP sign-in → portal bind → fixture vendor → callback through
+ * the reverse proxy → egress exchange + seal → connection row
  * → completion message → the app's own retry — the architecture.md §Assembly
  * list, end to end, with the delegated call observed at the fixture's API
  * destination in both configured placements.
  */
-
-function resultOf(line: string): ConnectResult {
-  return JSON.parse(line.slice(line.indexOf(":") + 1)) as ConnectResult;
-}
 
 /** A CALL line's halves ("CALL:200:{…}" — the body may itself contain colons). */
 function callOf(line: string): { status: string; body: string } {
@@ -29,6 +33,7 @@ test("explicit successful consent — the full journey, Bearer placement", async
   net,
 }) => {
   const popup = await openAppAndConnect(page, fx);
+  await signInAtIdp(popup);
 
   // The app's wait ends with the real completion message — outcome connected,
   // provider named, the attempt tag carried back (the message contract,
@@ -69,9 +74,9 @@ test("explicit successful consent — the full journey, Bearer placement", async
   // retry that just succeeded was keyboard-driven after the popup closed.
   await page.getByTestId("call").focus();
   await page.keyboard.press("Enter");
-  const again = callOf(await waitForResult(page, "CALL:"));
+  const again = callOf(await waitForResultNumber(page, "CALL:", 2));
   expect(again.status).toBe("200");
-  expect(net.requested("/_api/fetch/")).toHaveLength(2);
+  await expect.poll(() => net.requested("/_api/fetch/").length).toBe(2);
 });
 
 test("explicit successful consent — named-header placement reaches the API destination", async ({
@@ -97,6 +102,7 @@ test("explicit successful consent — named-header placement reaches the API des
   ]);
 
   const popup = await openAppAndConnect(page, fx);
+  await signInAtIdp(popup);
   const line = await waitForResult(page, "RESULT:");
   expect(resultOf(line).outcome).toBe("connected");
   await expect.poll(async () => popup.isClosed()).toBe(true);
@@ -130,7 +136,8 @@ test("blocked opening — the REAL popup blocker returns `blocked` for the gestu
   // from denied with nothing saved.
   fx.vendor.setModes({ authorizeMode: "deny" });
 
-  await openAppAndConnect(page, fx, "connect-twice");
+  const popup = await openAppAndConnect(page, fx, "connect-twice");
+  await signInAtIdp(popup);
   expect(resultOf(await waitForResult(page, "FIRST:")).outcome).toBe("denied");
   const second = resultOf(await waitForResult(page, "SECOND:"));
   expect(second).toMatchObject({ outcome: "blocked", provider: fx.ref });
@@ -156,6 +163,7 @@ test("denial — distinct outcome, keyboard-completable popup with managed focus
   fx.vendor.setModes({ authorizeMode: "deny" });
 
   const popup = await openAppAndConnect(page, fx);
+  await signInAtIdp(popup);
   const line = await waitForResult(page, "RESULT:");
   expect(resultOf(line)).toMatchObject({ outcome: "denied", provider: fx.ref });
 
@@ -193,6 +201,7 @@ test("cancellation — closing the popup mid-journey acknowledges the cancel and
   // the closure without a completion message.
   fx.front.armHold();
   const popup = await openAppAndConnect(page, fx);
+  await signInAtIdp(popup);
   await fx.front.heldRequest();
 
   // Playwright enables focus emulation on every page, so the popup opening and

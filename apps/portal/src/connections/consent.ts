@@ -5,6 +5,8 @@ import {
   CapabilitiesSchema,
   ConnectionProviderSchema,
   CONSENT_ATTEMPT_TTL_SECONDS,
+  type BindRequest,
+  type BindResponse,
   type CancelRequest,
   type CancelResponse,
   type ConnectionStatusRequest,
@@ -26,13 +28,14 @@ import {
   ATTR_PROVIDER_REF,
   SPAN_CONSENT_CANCEL,
   SPAN_CONSENT_CLAIM,
+  SPAN_CONSENT_BIND,
   SPAN_CONSENT_CONSULT,
-  SPAN_CONSENT_REDEEM,
   SPAN_CONSENT_STATUS,
   SPAN_CONSENT_SWEEP,
 } from "@azx-pbc/shared/telemetry";
 import type { SecretStore } from "@azx-pbc/secret-store";
 import { Prisma, type PrismaClient } from "../db/client.js";
+import { connectionsCallbackUrl } from "../deployment.js";
 import { AppError } from "../plugins/errors.js";
 import { isUniqueViolation } from "../db/errors.js";
 import { withSpan, instruments } from "../telemetry.js";
@@ -41,9 +44,9 @@ import { withSpan, instruments } from "../telemetry.js";
  * The consent-flow state machine (ADR-0031 amendment item 6 — the control
  * plane owns all
  * consent-flow state): the start consult the edge's start route and the dev
- * gateway call, the own-attempts-only cancel the helper's acknowledgement
- * rides, the claim-shaped probe the callback redeems an attempt with, the dev
- * journey's nonce redemption, the expiry sweep, and the read-only
+ * gateway call, the bind the auth-host OIDC entry calls, the own-attempts-only
+ * cancel the helper's acknowledgement rides, the claim-shaped probe the
+ * callback redeems an attempt with, the expiry sweep, and the read-only
  * connection-status read the app-facing status route forwards to (ADR-0031 as
  * amended — consult gates 1–4, no attempt write, no custody open). The routes
  * (`routes/connectionsInternal.ts`, `routes/connectionsPages.ts`) authorize
@@ -70,9 +73,14 @@ function identityOid(
   return identity.kind === "dev" ? identity.developerOid : identity.userOid;
 }
 
+/** SHA-256 of a browser proof or secret, base64url: the stored binding hash. */
+function sha256Base64url(value: string): string {
+  return createHash("sha256").update(value).digest("base64url");
+}
+
 /** One counter add for a consent operation — bounded dims, never identity. */
 function count(
-  operation: "consult" | "cancel" | "claim" | "sweep" | "redeem" | "status",
+  operation: "consult" | "cancel" | "bind" | "claim" | "sweep" | "status",
   outcome: string,
 ): void {
   instruments().consentOperations.add(1, {
@@ -96,8 +104,8 @@ export function pkceChallenge(verifier: string): string {
 /**
  * Assemble the vendor authorize URL from a provider's configuration plus the
  * attempt's protocol state — the ONE assembly both the consult (below) and
- * the dev journey's nonce redemption
- * use, so the two cannot drift. Only OAuth protocol parameters ride it: the
+ * the bind's authorize-URL re-derivation use, so the two cannot drift. Only
+ * OAuth protocol parameters ride it: the
  * client secret stays sealed, the PKCE verifier stays server-side (only its
  * S256 challenge enters the URL), and no token or bearer material is ever
  * appended.
@@ -267,7 +275,7 @@ async function consult(
   // duplicate flow (the concurrency concern).
   const state = randomBytes(FRESH_BYTES).toString("base64url");
   const codeVerifier = newVerifier();
-  const nonce = req.identity.kind === "dev" ? req.identity.nonce : null;
+  const nonce = req.identity.nonce;
   const expiresAt = new Date(Date.now() + CONSENT_ATTEMPT_TTL_SECONDS * 1000);
 
   let inserted: Array<{ id: string }>;
@@ -288,7 +296,7 @@ async function consult(
     );
   } catch (err) {
     // A repeated `state` cannot occur (256-bit fresh); a repeated nonce can —
-    // it is the dev journey's single-use value, so a replayed consult is a
+    // it is the attempt's single-use entry value, so a replayed consult is a
     // conflict, not a second attempt.
     if (isUniqueViolation(err)) {
       throw new AppError("conflict", "consent attempt could not be created (replayed handoff)");
@@ -462,7 +470,7 @@ export async function cancelConsentAttempt(
 }
 
 /** The claim's refusal reasons — what the callback's terminal pages key on. */
-export type ConsentAttemptClaimRefusal = "not_found" | "expired" | "cancelled";
+export type ConsentAttemptClaimRefusal = "not_found" | "expired" | "cancelled" | "unbound";
 
 /** The claimed attempt: everything the callback's completion flow needs. */
 export interface ClaimedConsentAttempt {
@@ -484,44 +492,111 @@ export type ConsentAttemptClaim =
   | { claimed: false; reason: ConsentAttemptClaimRefusal };
 
 /**
+ * Record a `connection.consent_rejected` audit event for a refused attempt.
+ * Bounded metadata only: never the browser proof, nonce, or state.
+ */
+async function auditConsentRejected(
+  prisma: PrismaClient,
+  row: { providerId: string; appId: string; env: string; userOid: string },
+  reason: "user_mismatch" | "unbound_browser",
+  actor: string,
+): Promise<void> {
+  const provider = await prisma.connectionProvider.findUnique({
+    where: { id: row.providerId },
+    select: { ref: true },
+  });
+  await prisma.auditEvent.create({
+    data: {
+      appId: row.appId,
+      actor,
+      action: "connection.consent_rejected",
+      metadata: {
+        providerRef: provider?.ref ?? null,
+        env: row.env === "dev" ? "dev" : "prod",
+        appId: row.appId,
+        reason,
+      },
+    },
+  });
+}
+
+/**
  * The callback's claim-shaped probe (the callback route calls this): redeem an
- * attempt by `state`, atomically and single-use — the DELETE is the claim, so
- * exactly one concurrent completion can ever win, and the winner takes the
- * row with it. A cancelled or expired attempt (at/after the five-minute TTL)
- * refuses WITHOUT being deleted — "cancelled" / "expired" are the states the
- * callback renders — and an unknown or already-claimed state refuses as
- * "not_found". `openerOrigin` travels on the claimed attempt: the completion
- * message's target origin is the consult-recorded value and is derived by
- * nothing else.
+ * attempt by `state`, atomically and single-use, requiring the browser proof.
+ * The attempt stores the hash of the per-attempt binding secret the browser
+ * held; the callback carries that secret over the internal seam. A missing or
+ * mismatched proof, including a pre-migration row whose hash is null, burns
+ * the attempt before any exchange and answers `unbound`; the burn is a
+ * conditional DELETE so exactly one concurrent completion can ever win. A
+ * cancelled or expired attempt with a matching proof refuses WITHOUT being
+ * deleted ("cancelled" / "expired" are the states the callback renders), and
+ * an unknown or already-claimed state refuses as "not_found".
  */
 export async function claimConsentAttempt(
   prisma: PrismaClient,
   state: string,
+  proof: string | null,
 ): Promise<ConsentAttemptClaim> {
   return withSpan(SPAN_CONSENT_CLAIM, { [ATTR_CONSENT_OPERATION]: "claim" }, async (span) => {
     let claim: ConsentAttemptClaim;
     try {
-      const rows = await prisma.$queryRaw<Array<ClaimedConsentAttempt>>(
-        Prisma.sql`DELETE FROM connection_consent_attempts
-          WHERE state = ${state} AND "cancelledAt" IS NULL AND "expiresAt" > now()
-          RETURNING id, state, "codeVerifier", "userOid", "providerId",
-                    "providerRevision", "appId", env, "openerOrigin", nonce`,
-      );
-      if (rows.length > 0) {
-        const row = rows[0]!;
-        claim = {
-          claimed: true,
-          attempt: { ...row, env: row.env === "dev" ? "dev" : "prod" },
-        };
+      const proofHash = proof === null ? null : sha256Base64url(proof);
+      type BurnedRow = {
+        userOid: string;
+        providerId: string;
+        appId: string;
+        env: string;
+        live: boolean;
+      };
+      const burned = await (proofHash === null
+        ? prisma.$queryRaw<Array<BurnedRow>>(
+            Prisma.sql`DELETE FROM connection_consent_attempts
+              WHERE state = ${state}
+              RETURNING "userOid", "providerId", "appId", env,
+                        ("cancelledAt" IS NULL AND "expiresAt" > now()) AS live`,
+          )
+        : prisma.$queryRaw<Array<BurnedRow>>(
+            Prisma.sql`DELETE FROM connection_consent_attempts
+              WHERE state = ${state}
+                AND ("browserBindingHash" IS NULL OR "browserBindingHash" <> ${proofHash})
+              RETURNING "userOid", "providerId", "appId", env,
+                        ("cancelledAt" IS NULL AND "expiresAt" > now()) AS live`,
+          ));
+      if (burned.length > 0) {
+        const row = burned[0]!;
+        // The burn commits before the audit write on purpose: a failed audit
+        // insert must never roll back the single-use delete. A cancelled or
+        // expired row is removed silently, since no live attempt was rejected.
+        if (row.live) {
+          await auditConsentRejected(prisma, row, "unbound_browser", row.userOid);
+        }
+        claim = { claimed: false, reason: "unbound" };
+      } else if (proofHash === null) {
+        claim = { claimed: false, reason: "not_found" };
       } else {
-        // Best-effort reason: a sweep racing this read turns "expired" into
-        // "not_found". Both refuse, so the race only ever narrows a page's
-        // wording, never widens an outcome.
-        const row = await prisma.connectionConsentAttempt.findUnique({ where: { state } });
-        claim = {
-          claimed: false,
-          reason: !row ? "not_found" : row.cancelledAt ? "cancelled" : "expired",
-        };
+        const rows = await prisma.$queryRaw<Array<ClaimedConsentAttempt>>(
+          Prisma.sql`DELETE FROM connection_consent_attempts
+            WHERE state = ${state} AND "browserBindingHash" = ${proofHash}
+              AND "cancelledAt" IS NULL AND "expiresAt" > now()
+            RETURNING id, state, "codeVerifier", "userOid", "providerId",
+                      "providerRevision", "appId", env, "openerOrigin", nonce`,
+        );
+        if (rows.length > 0) {
+          const row = rows[0]!;
+          claim = {
+            claimed: true,
+            attempt: { ...row, env: row.env === "dev" ? "dev" : "prod" },
+          };
+        } else {
+          // Best-effort reason: a sweep racing this read turns "expired" into
+          // "not_found". Both refuse, so the race only ever narrows a page's
+          // wording, never widens an outcome.
+          const row = await prisma.connectionConsentAttempt.findUnique({ where: { state } });
+          claim = {
+            claimed: false,
+            reason: !row ? "not_found" : row.cancelledAt ? "cancelled" : "expired",
+          };
+        }
       }
     } catch (err) {
       span.setAttributes({ [ATTR_OUTCOME]: "error" });
@@ -534,77 +609,50 @@ export async function claimConsentAttempt(
   });
 }
 
-/** The nonce redemption's refusal reasons — what the entry page keys on. */
-export type ConsentNonceRedeemRefusal =
-  | "not_found"
-  | "replayed"
-  | "expired"
-  | "cancelled"
-  | "provider_changed";
-
-export type ConsentNonceRedemption =
-  | { redeemed: true; authorizeUrl: string }
-  | { redeemed: false; reason: ConsentNonceRedeemRefusal };
-
 /**
- * The dev journey's one-time handoff redemption (the nonce entry on the auth
- * host, proxied, redeemed
- * portal-side). The popup URL carries only the nonce; this is where it buys
- * the vendor redirect.
+ * The auth-host consent entry's bifold bind (the edge calls this after the
+ * browser proves its identity through the platform OIDC client): consume the
+ * single-use nonce only when it names an attempt owned by the signed-in user,
+ * and record the hash of the browser's per-attempt binding secret in the same
+ * conditional UPDATE. The vendor authorize URL is then re-derived from the
+ * portal's stored attempt data: the attempt row (state, PKCE verifier,
+ * provider id+revision) plus the provider row's configuration, through the
+ * one shared {@link assembleAuthorizeUrl}.
  *
- * **The redeem is one conditional UPDATE** — the indivisible claim rule: the
- * statement marks `nonceRedeemedAt` and returns the attempt in the same
- * breath, so exactly one concurrent redemption can ever win and a replayed
- * popup URL is refused after first use (the redemption's security property).
- * A cancelled or expired attempt refuses WITHOUT being redeemed, the same
- * posture the claim probe holds — a refusal consumes nothing that could
- * still complete.
- *
- * The vendor authorize URL is then **re-derived from the portal's stored
- * attempt data** — the attempt row (state, PKCE verifier, provider
- * id+revision) plus the provider row's configuration — through the one
- * shared {@link assembleAuthorizeUrl}. The URL is deliberately not stored on
- * the attempt: the verifier stays server-side and only its S256 challenge
- * enters the re-derived URL. A provider deleted or
- * edited since the attempt refuses (`provider_changed`) — an attempt
- * recorded against a revision must not send the user through configuration
- * that attempt never saw.
- *
- * `callbackUrl` is the caller's (the portal's own convention-derived value,
- * `deployment.ts connectionsCallbackUrl`): the redemption has no edge call
- * to supply it, and the reserved-subdomain derivation is the value the
- * consistency session test-pins to the edge's topology.
+ * Zero rows is a refusal: the attempt is not this user's, already bound,
+ * cancelled, expired, or unknown. Only a wrong-account refusal leaves the
+ * nonce available for a retry with a different account; the other refusals
+ * need a fresh Connect from the app. When the row exists for a different user
+ * the refusal is audited. A provider deleted or edited since the attempt
+ * refuses too (`refused`): an attempt recorded against a revision must not
+ * send the user through configuration that attempt never saw.
  */
-export async function redeemConsentNonce(
+export async function bindConsentAttempt(
   prisma: PrismaClient,
   secretStore: SecretStore,
-  nonce: string,
-  callbackUrl: string,
-): Promise<ConsentNonceRedemption> {
-  return withSpan(SPAN_CONSENT_REDEEM, { [ATTR_CONSENT_OPERATION]: "redeem" }, async (span) => {
-    let result: ConsentNonceRedemption;
+  req: BindRequest,
+): Promise<BindResponse> {
+  return withSpan(SPAN_CONSENT_BIND, { [ATTR_CONSENT_OPERATION]: "bind" }, async (span) => {
+    let result: BindResponse;
     try {
-      result = await redeem(prisma, secretStore, nonce, callbackUrl, span);
-      const outcome = result.redeemed ? "redeemed" : result.reason;
-      span.setAttributes({ [ATTR_OUTCOME]: outcome });
-      count("redeem", outcome);
+      result = await bind(prisma, secretStore, req, span);
+      span.setAttributes({ [ATTR_OUTCOME]: result.outcome });
+      count("bind", result.outcome);
       return result;
     } catch (err) {
       span.setAttributes({ [ATTR_OUTCOME]: "error" });
-      count("redeem", "error");
+      count("bind", "error");
       throw err;
     }
   });
 }
 
-async function redeem(
+async function bind(
   prisma: PrismaClient,
   secretStore: SecretStore,
-  nonce: string,
-  callbackUrl: string,
+  req: BindRequest,
   span: Span,
-): Promise<ConsentNonceRedemption> {
-  // 1 — the indivisible claim (above).
+): Promise<BindResponse> {
   const rows = await prisma.$queryRaw<
     Array<{
       state: string;
@@ -615,49 +663,40 @@ async function redeem(
     }>
   >(
     Prisma.sql`UPDATE connection_consent_attempts
-      SET "nonceRedeemedAt" = now()
-      WHERE nonce = ${nonce} AND "nonceRedeemedAt" IS NULL
+      SET "nonceRedeemedAt" = now(), "browserBindingHash" = ${req.bindingHash}
+      WHERE nonce = ${req.nonce} AND "userOid" = ${req.userOid}
+        AND "nonceRedeemedAt" IS NULL
         AND "cancelledAt" IS NULL AND "expiresAt" > now()
       RETURNING state, "codeVerifier", "providerId", "providerRevision", env`,
   );
   if (rows.length === 0) {
-    // Best-effort reason (the claim probe's posture): a sweep racing this
-    // read turns "expired" into "not_found". Every reason refuses, so the
-    // race only ever narrows the operator's signal, never the page.
     const row = await prisma.connectionConsentAttempt.findUnique({
-      where: { nonce },
-      select: { nonceRedeemedAt: true, cancelledAt: true, expiresAt: true },
+      where: { nonce: req.nonce },
+      select: { userOid: true, appId: true, providerId: true, env: true },
     });
-    const reason: ConsentNonceRedeemRefusal = !row
-      ? "not_found"
-      : row.nonceRedeemedAt
-        ? "replayed"
-        : row.cancelledAt
-          ? "cancelled"
-          : row.expiresAt.getTime() <= Date.now()
-            ? "expired"
-            : "not_found";
-    return { redeemed: false, reason };
+    if (row && row.userOid !== req.userOid) {
+      await auditConsentRejected(prisma, row, "user_mismatch", req.userOid);
+    }
+    return { outcome: "refused" };
   }
   const attempt = rows[0]!;
 
-  // 2 — the provider row as of NOW, through its one shared definition. The
-  // env must still match the attempt's tier: defense in depth behind the
-  // consult's env-pinned resolution (a dev attempt must never redirect
-  // through a prod registration, whatever row reorganization happens).
+  // The provider row as of NOW, through its one shared definition. The env
+  // must still match the attempt's tier: defense in depth behind the consult's
+  // env-pinned resolution.
   const providerRow = await prisma.connectionProvider.findUnique({
     where: { id: attempt.providerId },
   });
   const provider = providerRow ? parseProviderRow(providerRow) : null;
   if (!provider || provider.revision !== attempt.providerRevision || provider.env !== attempt.env) {
-    return { redeemed: false, reason: "provider_changed" };
+    return { outcome: "refused" };
   }
   span.setAttributes({ [ATTR_PROVIDER_REF]: provider.ref });
 
-  // 3 — the client id is OAuth protocol state; the client secret stays
-  // sealed and is never opened here. Opened AFTER the claim: a custody
-  // failure burns this nonce (fail-closed) but can never race a second
-  // redemption into a second redirect.
+  // The client id is OAuth protocol state; the client secret stays sealed and
+  // is never opened here. Opened AFTER the bind: a custody failure burns this
+  // nonce (fail-closed) but can never race a second bind into a second
+  // redirect.
   const clientId = await secretStore.open(provider.clientIdMaterial);
 
   const authorizeUrl = assembleAuthorizeUrl({
@@ -666,9 +705,9 @@ async function redeem(
     requestedScopes: provider.requestedScopes,
     codeVerifier: attempt.codeVerifier,
     state: attempt.state,
-    callbackUrl,
+    callbackUrl: connectionsCallbackUrl(),
   });
-  return { redeemed: true, authorizeUrl };
+  return { outcome: "bound", authorizeUrl };
 }
 
 /**

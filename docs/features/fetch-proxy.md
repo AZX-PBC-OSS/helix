@@ -343,17 +343,24 @@ GET /_api/connections/:ref/start          optionally ?attempt=<correlation tag>
 
 The start is a same-origin navigation on the app host — it runs the app's
 session gates, so it must ride the app's own cookies; cross-site navigations
-are refused. With a session, the popup is redirected straight to the provider's
-consent screen. Every other outcome renders a platform page that posts the
-outcome message (below) before offering Close.
+are refused. On `started` the popup is **not** sent to the vendor directly: it
+is redirected to the auth host's consent entry (`/connections/consent/start`)
+with a single-use nonce, where the user confirms the signed-in account before
+continuing to the provider's consent screen. The completing browser must prove
+that it belongs to the user who started the attempt (see
+[connection-providers.md](./connection-providers.md#consent-is-bound-to-the-user-and-browser-who-started-it)).
+Every other outcome renders a platform page that posts the outcome message
+(below) before offering Close.
 
 On the dev tier the entry is a POST — the dev token must never ride a popup
 URL: `POST /<slug>/_api/connections/:ref/start` with the bearer token answers
-`{outcome: "started", popupUrl}` (open the returned single-use URL on the auth
-host), or a terminal `already_connected` / `not_available`.
+`{outcome: "started", popupUrl}` (open the returned URL on the auth host,
+where the signed-in developer is confirmed before the vendor's consent screen;
+a successful bind consumes its nonce), or a terminal `already_connected` /
+`not_available`.
 
-**The completion message.** Every platform page in the popup posts one message
-to its opener before closing:
+**The completion message.** A platform terminal page that reports an outcome
+to the opener posts one message of this shape before offering Close:
 
 ```json
 {
@@ -369,7 +376,9 @@ to its opener before closing:
 `attempt` is your correlation tag, echoed when the sender knows it (the
 start-route pages echo it; the auth-host completion pages do not) — present
 only when the start URL carried one. `outcome` uses the same vocabulary as the
-helper's result; `reason` is `null` unless the outcome is `error`.
+helper's result; `reason` is `null` unless the outcome is `error`. Fixed
+refusal pages for an invalid consent return or an unbound callback do not post
+a message; a wrong-account bind refusal offers its account retry instead.
 
 **Verify a message before trusting it** — a message is a notification, never
 an authorization grant (it carries no token), and any window on the web can
@@ -385,8 +394,9 @@ an authorization grant (it carries no token), and any window on the web can
    message carries one — matches the tag you put on the start URL.
 
 Discard everything else. The helper implements exactly these checks; an app on
-the raw entry must too. On a COOP-severed popup no message can reach the
-opener at all, so a raw-entry app must fall back to the status check below.
+the raw entry must too. If the popup closes without a completion message,
+including on a COOP-severed path where no message can reach the opener, a
+raw-entry app must fall back to the status check below.
 
 ### The connection-status check
 
@@ -523,7 +533,8 @@ build well:
 - `apps/edge/src/routing/connectionStatus.ts` — the app-facing connection-status read.
 - `apps/edge/src/serving/shim.ts` + `assets.ts` — the shim script + serve-time injection.
 - `apps/edge/src/serving/connectHelper.ts` — the `window.helix.connect` helper script.
-- `apps/edge/src/routing/consentStart.ts` — the raw consent entry route + its terminal pages.
+- `apps/edge/src/routing/consentStart.ts`: the app-host consent start route: the session/same-origin gates, the consult, and the redirect to the auth-host consent entry.
+- `apps/edge/src/routing/consentBind.ts`: the auth-host consent entry and the consent branch of the OIDC return: the identity proof, the bind call, and the vendor redirect.
 - `apps/edge/src/gateway/instruction.ts` — mints the attested instruction.
 - `apps/egress/src/{proxy,ssrf,instruction}.ts` — the mechanism plane: verify, inject, SSRF, stream.
 - `apps/egress/src/delegated.ts` — delegated-call resolution: the caller's connection, renewal, and the error taxonomy.
